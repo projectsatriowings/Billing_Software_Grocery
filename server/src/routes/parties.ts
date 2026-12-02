@@ -1,4 +1,4 @@
-import { requirePerm } from '../auth.ts';
+import { assertAnyFeatureAccess, requireFeature, requirePerm } from '../auth.ts';
 import { bad, conflict, notFound, V, type Router } from '../http.ts';
 import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
@@ -76,6 +76,9 @@ export function registerParties(r: Router) {
     const tenantId = ctx.user!.tenantId;
     const scope = await resolveBranchScope(ctx);
     const type = ctx.query.type || ctx.query.kind; // customer or supplier
+    if (type === 'supplier') {
+      await assertAnyFeatureAccess(ctx, ['suppliers', 'purchases']);
+    }
     const q = (ctx.query.q ?? '').trim().toLowerCase();
     const includeInactive = ctx.query.includeInactive === '1' || ctx.query.includeInactive === 'true';
 
@@ -493,7 +496,7 @@ export function registerParties(r: Router) {
   });
 
   // Adjust loyalty points directly
-  r.post('/api/parties/:id/points', requirePerm('parties.write'), async (ctx) => {
+  r.post('/api/parties/:id/points', requireFeature('loyalty'), requirePerm('parties.write'), async (ctx) => {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
     const scope = await resolveBranchScope(ctx);

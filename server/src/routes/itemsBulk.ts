@@ -231,21 +231,29 @@ export function registerItemsBulk(r: Router) {
     if (b.rows.length === 0) throw bad('rows array is empty', 'VALIDATION', { field: 'rows' });
     if (b.rows.length > 500) throw bad('Cannot import more than 500 products at a time', 'VALIDATION', { field: 'rows' });
 
-    // ── Supplier validation (Global supplier selection is mandatory) ────────
+    // ── Supplier validation (Optional global supplier + invoice/GST/date) ──
     const supplierId = toStr(b.supplierId || b.partyId);
-    if (!supplierId) {
-      throw bad('Supplier is required for bulk product import. Please select a supplier.', 'VALIDATION', { field: 'supplierId' });
+    let supplier: { id: string; name: string; type: string; active: boolean; gstin: string | null } | null = null;
+    if (supplierId) {
+      supplier = await ctx.db.one<{ id: string; name: string; type: string; active: boolean; gstin: string | null }>(
+        `SELECT id, name, type, active, gstin FROM parties WHERE id = ? AND tenant_id = ? AND type = 'supplier'`,
+        [supplierId, tenantId],
+      ) ?? null;
+      if (!supplier) {
+        throw bad('Selected supplier was not found or is invalid', 'VALIDATION', { field: 'supplierId' });
+      }
+      if (!supplier.active) {
+        throw bad(`Supplier "${supplier.name}" is deactivated. Please select an active supplier.`, 'VALIDATION', { field: 'supplierId' });
+      }
     }
-    const supplier = await ctx.db.one<{ id: string; name: string; type: string; active: boolean; gstin: string | null }>(
-      `SELECT id, name, type, active, gstin FROM parties WHERE id = ? AND tenant_id = ? AND type = 'supplier'`,
-      [supplierId, tenantId],
-    );
-    if (!supplier) {
-      throw bad('Selected supplier was not found or is invalid', 'VALIDATION', { field: 'supplierId' });
-    }
-    if (!supplier.active) {
-      throw bad(`Supplier "${supplier.name}" is deactivated. Please select an active supplier.`, 'VALIDATION', { field: 'supplierId' });
-    }
+
+    const supplierInvoiceNumber = toStr(b.supplierInvoiceNumber)?.toUpperCase() || null;
+    const gstAmountMinor = Math.max(0, Math.round(Number(b.gstAmountMinor ?? 0) || 0));
+    const rawPurchaseDate = toStr(b.purchaseDate);
+    const effectivePurchaseDate =
+      rawPurchaseDate && /^\d{4}-\d{2}-\d{2}$/.test(rawPurchaseDate)
+        ? rawPurchaseDate
+        : new Date().toISOString().slice(0, 10);
 
     // ── Idempotency check ───────────────────────────────────────────────────
     const importBatchId = b.importBatchId ? String(b.importBatchId).trim() : null;
@@ -551,11 +559,102 @@ export function registerItemsBulk(r: Router) {
     );
     const seenImportBarcodes = new Set<string>();
 
+    // ── Step 5.5: Pre-fetch unreconciled temporary non-inventory sales matching Supplier Inv # ─
+    const pendingTempSales = supplierInvoiceNumber
+      ? await ctx.db.query<any>(
+          `SELECT * FROM temporary_product_sales
+           WHERE tenant_id = ?
+             AND upper(trim(supplier_invoice_number)) = ?
+             AND reconciliation_status != 'reconciled'
+           ORDER BY created_at ASC`,
+          [tenantId, supplierInvoiceNumber],
+        )
+      : [];
+
+    const normalizeTempNameKey = (s: string) => s.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+
+    const reconcileTempSalesForProduct = async (
+      q: any,
+      args: { itemId: string; itemName: string; importedQtyMilli: number; purchaseId: string | null }
+    ): Promise<{ effectiveStockMilli: number; reconciledQtyMilli: number; reconciledCount: number }> => {
+      if (!pendingTempSales.length || args.importedQtyMilli <= 0) {
+        return { effectiveStockMilli: args.importedQtyMilli, reconciledQtyMilli: 0, reconciledCount: 0 };
+      }
+      const rowKey = normalizeTempNameKey(args.itemName);
+      let remainingImportMilli = args.importedQtyMilli;
+      let totalReconciledMilli = 0;
+      let reconciledCount = 0;
+
+      for (const ts of pendingTempSales) {
+        if (remainingImportMilli <= 0) break;
+        const tsRemainingMilli = Number(ts._remainingMilli ?? ts.remainingQtyMilli ?? ts.remaining_qty_milli ?? Math.round(Number(ts.remainingQuantity ?? ts.remaining_quantity ?? 0) * 1000));
+        if (tsRemainingMilli <= 0) continue;
+
+        const tsNameKey = normalizeTempNameKey(ts.normalizedName || ts.normalized_name || ts.productName || ts.product_name || '');
+        if (!tsNameKey || tsNameKey !== rowKey) continue;
+
+        const matchMilli = Math.min(remainingImportMilli, tsRemainingMilli);
+        const newRemainingMilli = Math.max(0, tsRemainingMilli - matchMilli);
+        const prevReconciledMilli = Number(ts._reconciledMilli ?? ts.reconciledQtyMilli ?? ts.reconciled_qty_milli ?? Math.round(Number(ts.reconciledQuantity ?? ts.reconciled_quantity ?? 0) * 1000));
+        const nextReconciledMilli = prevReconciledMilli + matchMilli;
+        const newStatus = newRemainingMilli <= 0 ? 'reconciled' : 'partially_reconciled';
+
+        ts._remainingMilli = newRemainingMilli;
+        ts._reconciledMilli = nextReconciledMilli;
+        remainingImportMilli -= matchMilli;
+        totalReconciledMilli += matchMilli;
+        reconciledCount++;
+
+        await q.exec(
+          `UPDATE temporary_product_sales
+           SET reconciled_quantity = ?,
+               reconciled_qty_milli = ?,
+               remaining_quantity = ?,
+               remaining_qty_milli = ?,
+               reconciliation_status = ?,
+               matched_item_id = ?,
+               reconciled_purchase_id = COALESCE(?, reconciled_purchase_id),
+               reconciled_at = now(),
+               updated_at = now()
+           WHERE id = ? AND tenant_id = ?`,
+          [
+            Number((nextReconciledMilli / 1000).toFixed(3)),
+            nextReconciledMilli,
+            Number((newRemainingMilli / 1000).toFixed(3)),
+            newRemainingMilli,
+            newStatus,
+            args.itemId,
+            args.purchaseId,
+            ts.id,
+            tenantId,
+          ],
+        );
+
+        const lineId = ts.invoiceLineId ?? ts.invoice_line_id;
+        if (lineId) {
+          await q.exec(
+            `UPDATE invoice_lines
+             SET item_id = ?
+             WHERE id = ? AND tenant_id = ? AND item_id IS NULL`,
+            [args.itemId, lineId, tenantId],
+          );
+        }
+      }
+
+      return {
+        effectiveStockMilli: Math.max(0, args.importedQtyMilli - totalReconciledMilli),
+        reconciledQtyMilli: totalReconciledMilli,
+        reconciledCount,
+      };
+    };
+
     // ── Step 6: Atomic transaction for all restocks and new products ──────────
     let created = 0;
     let restocked = 0;
     let skipped = results.filter((r) => r.status === 'skipped').length;
     let barcodesSaved = 0;
+    let totalReconciledCount = 0;
+    let totalReconciledQtyMilli = 0;
     let purchaseId: string | null = null;
     let purchaseNumber: string | null = null;
 
@@ -581,12 +680,10 @@ export function registerItemsBulk(r: Router) {
       }
 
       // ── Step 6.1: Initialize Purchase record for inward stock & restock shipments ──
-      const todayStr = new Date().toISOString().slice(0, 10);
-
       const hasIncomingStock = validRestocks.some((r) => (r.openingQtyMilli ?? 0) > 0) ||
         rowsReadyForInsert.some((r) => (r.openingQtyMilli ?? 0) > 0);
 
-      if (hasIncomingStock) {
+      if (hasIncomingStock && supplierId && supplier) {
         purchaseId = newId('pur');
         const seriesRow = await q.one<{ assignedNo?: number; assigned_no?: number }>(
           `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
@@ -597,6 +694,7 @@ export function registerItemsBulk(r: Router) {
         );
         const seqNo = Number(seriesRow?.assignedNo ?? seriesRow?.assigned_no ?? 1);
         purchaseNumber = `PUR-${1000 + seqNo}`;
+        const purBillRef = supplierInvoiceNumber || importId;
 
         await q.exec(
           `INSERT INTO purchases (
@@ -617,9 +715,9 @@ export function registerItemsBulk(r: Router) {
             ?, ?, ?, now()
           )`,
           [
-            purchaseId, tenantId, branchId, supplierId, purchaseNumber, importId, importId,
-            todayStr, todayStr, todayStr,
-            `Bulk import from ${supplier.name} (${importId})`, ctx.user!.id, importId,
+            purchaseId, tenantId, branchId, supplierId, purchaseNumber, purBillRef, purBillRef,
+            effectivePurchaseDate, effectivePurchaseDate, effectivePurchaseDate,
+            `Bulk import from ${supplier.name} (${purBillRef})`, ctx.user!.id, importId,
           ],
         );
       }
@@ -631,6 +729,7 @@ export function registerItemsBulk(r: Router) {
       let purchaseSgst = 0;
       let purchaseTotal = 0;
       let purchaseLinesCount = 0;
+      const insertedPurchaseLines: Array<{ id: string; lineSubtotal: number }> = [];
 
       // 2. Process Restocks
       for (const row of validRestocks) {
@@ -677,13 +776,29 @@ export function registerItemsBulk(r: Router) {
               purchaseSgst += lineSgst;
               purchaseTotal += lineTotal;
               purchaseLinesCount++;
+              insertedPurchaseLines.push({ id: lineId, lineSubtotal });
             }
 
-            await q.exec(
-              `INSERT INTO stock_moves (id, tenant_id, branch_id, item_id, location, qty_milli, kind, ref_type, ref_id, ref_line_id, unit_cost_minor, reason, notes, user_id)
-               VALUES (?, ?, ?, ?, ?, ?, 'purchase', 'purchase', ?, ?, ?, 'Bulk import restock shipment', ?, ?)`,
-              [newId('sm'), tenantId, branchId, itemId, firstLocation, qtyMilli, purchaseId || importId, lineId, costMinor, `Supplier: ${supplier.name}`, ctx.user!.id],
-            );
+            const rec = await reconcileTempSalesForProduct(q, {
+              itemId,
+              itemName: row.name,
+              importedQtyMilli: qtyMilli,
+              purchaseId,
+            });
+            totalReconciledCount += rec.reconciledCount;
+            totalReconciledQtyMilli += rec.reconciledQtyMilli;
+
+            if (rec.effectiveStockMilli > 0) {
+              const supplierNote = supplier ? `Supplier: ${supplier.name}` : 'Direct bulk import';
+              const recNote = rec.reconciledQtyMilli > 0
+                ? `${supplierNote} (Reconciled ${(rec.reconciledQtyMilli / 1000).toFixed(3).replace(/\.?0+$/, '')} from pending temp sales)`
+                : supplierNote;
+              await q.exec(
+                `INSERT INTO stock_moves (id, tenant_id, branch_id, item_id, location, qty_milli, kind, ref_type, ref_id, ref_line_id, unit_cost_minor, reason, notes, bdate, user_id)
+                 VALUES (?, ?, ?, ?, ?, ?, 'purchase', 'purchase', ?, ?, ?, 'Bulk import restock shipment', ?, ?, ?)`,
+                [newId('sm'), tenantId, branchId, itemId, firstLocation, rec.effectiveStockMilli, purchaseId || importId, lineId, costMinor, recNote, effectivePurchaseDate, ctx.user!.id],
+              );
+            }
           }
 
           const matchedItemInfo = existingMatchedItems.get(itemId);
@@ -978,13 +1093,29 @@ export function registerItemsBulk(r: Router) {
               purchaseSgst += lineSgst;
               purchaseTotal += lineTotal;
               purchaseLinesCount++;
+              insertedPurchaseLines.push({ id: lineId, lineSubtotal });
             }
 
-            await q.exec(
-              `INSERT INTO stock_moves (id, tenant_id, branch_id, item_id, location, qty_milli, kind, ref_type, ref_id, ref_line_id, unit_cost_minor, reason, notes, user_id)
-               VALUES (?, ?, ?, ?, ?, ?, 'opening', 'purchase', ?, ?, ?, 'Bulk import opening stock', ?, ?)`,
-              [newId('sm'), tenantId, branchId, id, firstLocation, qtyMilli, purchaseId || importId, lineId, costMinor, `Supplier: ${supplier.name}`, ctx.user!.id],
-            );
+            const rec = await reconcileTempSalesForProduct(q, {
+              itemId: id,
+              itemName: row.name,
+              importedQtyMilli: qtyMilli,
+              purchaseId,
+            });
+            totalReconciledCount += rec.reconciledCount;
+            totalReconciledQtyMilli += rec.reconciledQtyMilli;
+
+            if (rec.effectiveStockMilli > 0) {
+              const supplierNote = supplier ? `Supplier: ${supplier.name}` : 'Direct bulk import';
+              const recNote = rec.reconciledQtyMilli > 0
+                ? `${supplierNote} (Reconciled ${(rec.reconciledQtyMilli / 1000).toFixed(3).replace(/\.?0+$/, '')} from pending temp sales)`
+                : supplierNote;
+              await q.exec(
+                `INSERT INTO stock_moves (id, tenant_id, branch_id, item_id, location, qty_milli, kind, ref_type, ref_id, ref_line_id, unit_cost_minor, reason, notes, bdate, user_id)
+                 VALUES (?, ?, ?, ?, ?, ?, 'opening', 'purchase', ?, ?, ?, 'Bulk import opening stock', ?, ?, ?)`,
+                [newId('sm'), tenantId, branchId, id, firstLocation, rec.effectiveStockMilli, purchaseId || importId, lineId, costMinor, recNote, effectivePurchaseDate, ctx.user!.id],
+              );
+            }
           }
 
           await q.exec('RELEASE SAVEPOINT sp_bulk_row');
@@ -1005,15 +1136,50 @@ export function registerItemsBulk(r: Router) {
         }
       }
 
-      // Finalize purchase totals if lines were recorded
+      // Finalize purchase totals if lines were recorded (with optional header GST apportionment)
       if (purchaseId) {
         if (purchaseLinesCount > 0) {
+          let finalTax = purchaseTax;
+          let finalCgst = purchaseCgst;
+          let finalSgst = purchaseSgst;
+          let finalTotal = purchaseTotal;
+          let finalItc = purchaseTax;
+
+          if (gstAmountMinor > 0) {
+            finalTax = gstAmountMinor;
+            finalCgst = Math.round(gstAmountMinor / 2);
+            finalSgst = gstAmountMinor - finalCgst;
+            finalItc = gstAmountMinor;
+            finalTotal = purchaseTaxable + gstAmountMinor;
+
+            const totalBasis = insertedPurchaseLines.reduce((acc, l) => acc + l.lineSubtotal, 0);
+            let distributedTax = 0;
+            for (let idx = 0; idx < insertedPurchaseLines.length; idx++) {
+              const pl = insertedPurchaseLines[idx];
+              const isLast = idx === insertedPurchaseLines.length - 1;
+              const lineGst = isLast
+                ? Math.max(0, gstAmountMinor - distributedTax)
+                : (totalBasis > 0
+                    ? Math.round((gstAmountMinor * pl.lineSubtotal) / totalBasis)
+                    : Math.round(gstAmountMinor / insertedPurchaseLines.length));
+              distributedTax += lineGst;
+              const lCgst = Math.round(lineGst / 2);
+              const lSgst = lineGst - lCgst;
+              await q.exec(
+                `UPDATE purchase_lines
+                 SET tax_minor = ?, cgst_minor = ?, sgst_minor = ?, total_minor = taxable_minor + ?
+                 WHERE id = ?`,
+                [lineGst, lCgst, lSgst, lineGst, pl.id],
+              );
+            }
+          }
+
           await q.exec(
             `UPDATE purchases
              SET subtotal_minor = ?, taxable_minor = ?, tax_minor = ?,
-                 cgst_minor = ?, sgst_minor = ?, total_minor = ?, balance_minor = ?
+                 cgst_minor = ?, sgst_minor = ?, itc_minor = ?, total_minor = ?, balance_minor = ?
              WHERE id = ?`,
-            [purchaseSubtotal, purchaseTaxable, purchaseTax, purchaseCgst, purchaseSgst, purchaseTotal, purchaseTotal, purchaseId],
+            [purchaseSubtotal, purchaseTaxable, finalTax, finalCgst, finalSgst, finalItc, finalTotal, finalTotal, purchaseId],
           );
         } else {
           await q.exec('DELETE FROM purchases WHERE id = ?', [purchaseId]);
@@ -1047,8 +1213,13 @@ export function registerItemsBulk(r: Router) {
           importId,
           purchaseId,
           purchaseNumber,
-          supplierId,
-          supplierName: supplier.name,
+          supplierId: supplierId || null,
+          supplierName: supplier?.name || null,
+          supplierInvoiceNumber,
+          gstAmountMinor,
+          purchaseDate: effectivePurchaseDate,
+          reconciledCount: totalReconciledCount,
+          reconciledQty: Number((totalReconciledQtyMilli / 1000).toFixed(3)),
           totalRows: b.rows.length,
           created,
           restocked,
@@ -1065,8 +1236,11 @@ export function registerItemsBulk(r: Router) {
       importId,
       purchaseId,
       purchaseNumber,
-      supplierId,
-      supplierName: supplier.name,
+      supplierId: supplierId || null,
+      supplierName: supplier?.name || null,
+      supplierInvoiceNumber,
+      reconciledCount: totalReconciledCount,
+      reconciledQty: Number((totalReconciledQtyMilli / 1000).toFixed(3)),
       totalRows: b.rows.length,
       created,
       restocked,

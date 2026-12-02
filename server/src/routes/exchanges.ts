@@ -7,6 +7,7 @@ import { calcReturn, type ReturnLineInput } from '../../../shared/returns.ts';
 import { calcBill } from '../../../shared/tax.ts';
 import { fmtMoney } from '../../../shared/money.ts';
 import { syncItemStockStatus } from '../services/stockStatus.ts';
+import { getTenantSubscription } from '../services/subscriptionService.ts';
 
 export function registerExchanges(r: Router) {
   // 1. Process an Exchange Transaction atomically
@@ -602,7 +603,9 @@ export function registerExchanges(r: Router) {
       customerLoyaltyPoints = null;
       if (finalPartyId) {
         const shop = await q.one<any>('SELECT * FROM tenants WHERE id = ?', [tenantId]);
-        const isLoyaltyActive = Boolean(shop?.loyaltyEnabled ?? shop?.loyalty_enabled ?? true);
+        const tenantSub = await getTenantSubscription(ctx.db, tenantId);
+        const planAllowsLoyalty = Boolean(tenantSub?.effectiveFeatures?.loyalty);
+        const isLoyaltyActive = planAllowsLoyalty && Boolean(shop?.loyaltyEnabled ?? shop?.loyalty_enabled ?? true);
         const ptsPer100 = Number(shop?.loyaltyPointsPer100 ?? shop?.loyalty_points_per_100 ?? 10);
 
         if (isLoyaltyActive && ptsPer100 > 0) {

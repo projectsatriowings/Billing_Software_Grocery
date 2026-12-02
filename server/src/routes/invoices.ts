@@ -1,4 +1,5 @@
-import { requirePerm, requireUser } from '../auth.ts';
+import { assertFeatureAccess, requirePerm, requireUser } from '../auth.ts';
+import { getTenantSubscription } from '../services/subscriptionService.ts';
 import { bad, notFound, HtmlResponse, FileResponse, V, type Router } from '../http.ts';
 import { newId } from '../security.ts';
 import { j } from '../db/index.ts';
@@ -91,6 +92,9 @@ export function registerInvoices(r: Router) {
         counter: r.counter || 'COUNTER-1',
         shareToken: r.shareToken ?? r.share_token,
         invoiceType: r.invoiceType ?? r.invoice_type ?? 'retail',
+        isLateSale: Boolean(r.isLateSale ?? r.is_late_sale),
+        lateSaleReason: r.lateSaleReason ?? r.late_sale_reason ?? null,
+        lateSaleEntryAt: r.lateSaleEntryAt ?? r.late_sale_entry_at ?? null,
       })),
     };
   });
@@ -265,15 +269,34 @@ export function registerInvoices(r: Router) {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
     const isWholesale = (b.invoiceType || b.invoice_type) === 'wholesale';
+    if (isWholesale) {
+      await assertFeatureAccess(ctx, 'wholesale');
+    }
+    const tenantSub = await getTenantSubscription(ctx.db, tenantId);
+    const isLateSale = Boolean(b.isLateSale);
+    const lateSaleReason = V.optStr(b.lateSaleReason, 'Late sale reason', 300);
+    const todayStr = new Date().toISOString().slice(0, 10);
+    let effectiveBdate = todayStr;
+    if (isLateSale) {
+      const rawBdate = typeof b.businessDate === 'string' ? b.businessDate.trim() : '';
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(rawBdate)) {
+        throw bad('A valid business date (YYYY-MM-DD) is required for Late Sale Entry.', 'VALIDATION', { field: 'businessDate' });
+      }
+      if (rawBdate > todayStr) {
+        throw bad('Late Sale business date cannot be in the future.', 'VALIDATION', { field: 'businessDate' });
+      }
+      effectiveBdate = rawBdate;
+    }
 
-    // POS billing requires an open cashier shift; wholesale billing can use shift or branch directly
+    // POS billing requires an open cashier shift; wholesale billing and late sale entry can bill without an open shift
     const activeShift = await ctx.db.one<any>(
       "SELECT id, branch_id, counter_id, counter, counter_name_snapshot FROM shifts WHERE tenant_id = ? AND user_id = ? AND status = 'open' FOR SHARE",
       [tenantId, ctx.user!.id],
     );
-    if (!activeShift && !isWholesale) {
+    if (!activeShift && !isWholesale && !isLateSale) {
       throw bad('An open cashier shift is required to create a bill. Please start your shift at POS Counter.', 'SHIFT_REQUIRED');
     }
+    const effectiveShiftId = isLateSale ? null : (activeShift?.id || null);
     let invoiceBranchId = activeShift?.branchId ?? activeShift?.branch_id ?? b.branchId ?? b.branch_id ?? ctx.user!.branchId;
     if (!invoiceBranchId) {
       const fallbackBr = await ctx.db.one<{ id: string }>(
@@ -410,10 +433,14 @@ export function registerInvoices(r: Router) {
       const discountMinor = V.int(l.discountMinor ?? 0, `Item ${i + 1} discount`, { min: 0 });
       const taxRateBp = V.int(l.taxRateBp ?? 0, `Item ${i + 1} tax rate`, { min: 0, max: 10000 });
       const inclusive = false;
-      const itemId = V.optStr(l.itemId, 'Item ID', 50);
+      const isTemporary = Boolean(l.isTemporary || l.lineType === 'temporary');
+      const supplierInvoiceNumber = isTemporary
+        ? (V.optStr(l.supplierInvoiceNumber, 'Supplier Invoice #', 80)?.toUpperCase() || 'UNSPECIFIED')
+        : null;
+      const itemId = isTemporary ? null : V.optStr(l.itemId, 'Item ID', 50);
       const unit = V.optStr(l.unit, 'Unit', 20);
       const hsn = V.optStr(l.hsn, 'HSN', 20);
-      return { name, qtyMilli, priceMinor, discountMinor, taxRateBp, inclusive, itemId, unit, hsn };
+      return { name, qtyMilli, priceMinor, discountMinor, taxRateBp, inclusive, itemId, unit, hsn, isTemporary, supplierInvoiceNumber };
     });
 
     const calculated = calcBill(
@@ -434,7 +461,6 @@ export function registerInvoices(r: Router) {
 
     const invoiceId = newId('inv');
     const shareToken = newId('tok');
-    const todayStr = new Date().toISOString().slice(0, 10);
 
     let assignedNumber = '';
     let totalPaidMinor = 0;
@@ -716,7 +742,7 @@ export function registerInvoices(r: Router) {
           round_off_minor, rounding_minor, total_minor,
           paid_minor, balance_minor, payment_status, rule_version, calc, share_token, created_by, location, counter, counter_id, counter_name_snapshot, shift_id, custom,
           applied_promotions, promotion_discount_minor,
-          invoice_type, profile_snapshot
+          invoice_type, profile_snapshot, is_late_sale, late_sale_reason, late_sale_entry_at
         ) VALUES (
           ?, ?, ?, ?, ?, 'sale', 'posted', ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?,
@@ -724,7 +750,7 @@ export function registerInvoices(r: Router) {
           ?, ?, ?,
           ?, ?, ?, '1.0', ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?::jsonb,
           ?::jsonb, ?,
-          ?, ?::jsonb
+          ?, ?::jsonb, ?, ?, CASE WHEN ? THEN now() ELSE NULL END
         )`,
         [
           invoiceId,
@@ -732,7 +758,7 @@ export function registerInvoices(r: Router) {
           invoiceBranchId,
           newId('cid'),
           assignedNumber,
-          todayStr,
+          effectiveBdate,
           isWholesale ? null : (partyId || null),
           isWholesale ? (wholesaleCustomerRow?.id || wholesaleCustomerId || null) : null,
           customerName || null,
@@ -761,12 +787,15 @@ export function registerInvoices(r: Router) {
           resolvedCounterCode,
           resolvedCounterId,
           resolvedCounterName,
-          activeShift?.id || null,
+          effectiveShiftId,
           j(invoiceCustom),
           j(appliedPromotionsInput),
           promotionDiscountMinor,
           isWholesale ? 'wholesale' : 'retail',
           j(profileSnapshot),
+          isLateSale,
+          lateSaleReason || null,
+          isLateSale,
         ],
       );
 
@@ -844,14 +873,46 @@ export function registerInvoices(r: Router) {
           ],
         );
 
+        // Record temporary non-inventory sale for later reconciliation on Bulk Import
+        if (item.isTemporary) {
+          const soldQty = Number((item.qtyMilli / 1000).toFixed(3));
+          await q.exec(
+            `INSERT INTO temporary_product_sales (
+              id, tenant_id, branch_id, invoice_id, invoice_line_id,
+              supplier_invoice_number, product_name, normalized_name, unit,
+              selling_price_minor, sold_quantity, sold_qty_milli,
+              reconciled_quantity, reconciled_qty_milli,
+              remaining_quantity, remaining_qty_milli,
+              reconciliation_status, created_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, 'pending', ?)`,
+            [
+              newId('tps'),
+              tenantId,
+              invoiceBranchId,
+              invoiceId,
+              lineId,
+              item.supplierInvoiceNumber || 'UNSPECIFIED',
+              item.name,
+              item.name.trim().toLowerCase(),
+              item.unit || 'pcs',
+              item.priceMinor,
+              soldQty,
+              item.qtyMilli,
+              soldQty,
+              item.qtyMilli,
+              ctx.user!.id,
+            ],
+          );
+        }
+
         // Deduct inventory at the sale's branch location (verifying item exists to prevent foreign key errors)
         if (item.itemId) {
           const itemExists = await q.one('SELECT id FROM items WHERE id = ? AND tenant_id = ? LIMIT 1', [item.itemId, tenantId]);
           if (itemExists) {
             await q.exec(
-              `INSERT INTO stock_moves (id, tenant_id, branch_id, item_id, location, qty_milli, kind, ref_type, ref_id, user_id)
-               VALUES (?, ?, ?, ?, ?, ?, 'sale', 'invoice', ?, ?)`,
-              [newId('sm'), tenantId, invoiceBranchId, item.itemId, location, -item.qtyMilli, invoiceId, ctx.user!.id],
+              `INSERT INTO stock_moves (id, tenant_id, branch_id, item_id, location, qty_milli, kind, ref_type, ref_id, bdate, user_id)
+               VALUES (?, ?, ?, ?, ?, ?, 'sale', 'invoice', ?, ?, ?)`,
+              [newId('sm'), tenantId, invoiceBranchId, item.itemId, location, -item.qtyMilli, invoiceId, effectiveBdate, ctx.user!.id],
             );
           }
         }
@@ -888,7 +949,7 @@ export function registerInvoices(r: Router) {
         await q.exec(
           `INSERT INTO payments (id, tenant_id, branch_id, kind, method, mode, amount_minor, invoice_id, party_id, wholesale_customer_id, reference, shift_id, bdate, created_by, location, counter, counter_id, counter_name_snapshot)
            VALUES (?, ?, ?, 'receipt', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [newId('pay'), tenantId, invoiceBranchId, method, method, amt, invoiceId, isWholesale ? null : (partyId || null), isWholesale ? (wholesaleCustomerRow?.id || wholesaleCustomerId || null) : null, p.reference || null, activeShift?.id || null, todayStr, ctx.user!.id, location, resolvedCounterCode, resolvedCounterId, resolvedCounterName],
+          [newId('pay'), tenantId, invoiceBranchId, method, method, amt, invoiceId, isWholesale ? null : (partyId || null), isWholesale ? (wholesaleCustomerRow?.id || wholesaleCustomerId || null) : null, p.reference || null, effectiveShiftId, effectiveBdate, ctx.user!.id, location, resolvedCounterCode, resolvedCounterId, resolvedCounterName],
         );
 
         if (activeShift?.id && resolvedCounterId && (activeShift.counterId !== resolvedCounterId || activeShift.counter_id !== resolvedCounterId)) {
@@ -913,7 +974,11 @@ export function registerInvoices(r: Router) {
 
       // 6. Customer loyalty points calculation & update based on shop's custom rule
       if (partyId) {
-        const isLoyaltyActive = Boolean(shop.loyaltyEnabled ?? shop.loyalty_enabled ?? true);
+        const planAllowsLoyalty = Boolean(tenantSub?.effectiveFeatures?.loyalty);
+        if (redeemedPoints > 0) {
+          await assertFeatureAccess(ctx, 'loyalty');
+        }
+        const isLoyaltyActive = planAllowsLoyalty && Boolean(shop.loyaltyEnabled ?? shop.loyalty_enabled ?? true);
         const ptsPer100 = Number(shop.loyaltyPointsPer100 ?? shop.loyalty_points_per_100 ?? 10);
         const minRedeem = Number(shop.loyaltyMinPointsRedeem ?? shop.loyalty_min_points_redeem ?? 10);
 

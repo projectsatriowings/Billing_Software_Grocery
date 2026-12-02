@@ -7031,6 +7031,16 @@ body.theme-super-admin .app-sidebar.icon-only .sidebar-action-row-btn.active:hov
   animation: modalScale 0.2s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.modal-card {
+  background: #ffffff;
+  color: #0f172a;
+  border-radius: 18px;
+  box-shadow: 0 25px 60px -12px rgba(15, 23, 42, 0.35), 0 0 0 1px rgba(226, 232, 240, 0.9);
+  border: 1px solid #e2e8f0;
+  overflow: hidden;
+  animation: modalScale 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
 @keyframes modalScale {
   from {
     opacity: 0;

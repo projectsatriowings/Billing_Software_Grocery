@@ -3,6 +3,8 @@ import { forbidden, unauthorized, type AuthUser, type Ctx, type Handler } from '
 import { passwordStamp, verifyToken } from './security.ts';
 import { getTenantModuleAccess } from './routes/moduleManagement.ts';
 import { isModuleEnabledForRole } from '../../shared/modules.ts';
+import { checkSubscriptionFeature, type FeatureKey } from '../../shared/plans.ts';
+import { getTenantSubscription } from './services/subscriptionService.ts';
 
 export const PERM_TO_MODULE: Partial<Record<Perm, string | string[]>> = {
   sell: 'pos',
@@ -28,6 +30,84 @@ export const PERM_TO_MODULE: Partial<Record<Perm, string | string[]>> = {
   settings: 'settings',
   'config.edit': 'settings',
   reports: 'sales-analysis',
+};
+
+export const PERM_TO_FEATURE: Partial<Record<Perm, FeatureKey | FeatureKey[]>> = {
+  sell: 'pos',
+  returns: 'pos',
+  'bills.view': ['pos', 'accounts'],
+  'items.view': ['pos', 'items', 'wholesale', 'inventory'],
+  'items.write': 'items',
+  'parties.view': ['pos', 'customers', 'suppliers', 'purchases', 'accounts', 'wholesale'],
+  'parties.write': ['pos', 'customers', 'suppliers', 'purchases', 'accounts', 'wholesale'],
+  'stock.view': ['inventory', 'pos', 'wholesale'],
+  'stock.adjust': 'inventory',
+  'stock.transfer': 'stock_transfer',
+  purchases: 'purchases',
+  'purchases.void': 'purchases',
+  'purchases.pay': ['purchases', 'accounts'],
+  collect: ['pos', 'accounts'],
+  'payments.reverse': 'accounts',
+  'payments.backdate': 'accounts',
+  shift: ['pos', 'accounts'],
+  expenses: 'expenses',
+  'expenses.write': 'expenses',
+  'expenses.void': 'expenses',
+  'gst.view': 'gst',
+  'gst.manage': 'gst',
+  'promotions.view': ['promotions', 'pos'],
+  'promotions.write': 'promotions',
+  'promotions.reports': 'promotions',
+  'promotions.apply': ['promotions', 'pos'],
+  users: 'user_management',
+  branches: 'user_management',
+  reports: ['advanced_reports', 'advanced_analytics'],
+  export: ['accounts', 'advanced_reports'],
+};
+
+/**
+ * Centralized subscription validator: enforces authenticated user, tenant ownership,
+ * subscription status, automatic expiry check, and required feature permission.
+ */
+export async function assertAnyFeatureAccess(ctx: Ctx, featureKeys: FeatureKey | FeatureKey[]) {
+  if (!ctx.user) throw unauthorized();
+  const sub = await getTenantSubscription(ctx.db, ctx.user.tenantId);
+  if (ctx.user.role === 'developer') return sub;
+  if (sub.tenantId !== ctx.user.tenantId) {
+    throw forbidden('Subscription ownership mismatch.', 'FORBIDDEN');
+  }
+  const keys = Array.isArray(featureKeys) ? featureKeys : [featureKeys];
+  let lastFail = null as ReturnType<typeof checkSubscriptionFeature> | null;
+  for (const key of keys) {
+    const decision = checkSubscriptionFeature(sub, key);
+    if (decision.allowed) return sub;
+    lastFail = decision;
+  }
+  const fail = lastFail!;
+  const errCode =
+    fail.reason === 'PAYMENT_PENDING'
+      ? 'PAYMENT_PENDING'
+      : fail.reason === 'EXPIRED'
+      ? 'SUBSCRIPTION_EXPIRED'
+      : fail.reason === 'SUSPENDED'
+      ? 'SUBSCRIPTION_SUSPENDED'
+      : 'PLAN_FEATURE_RESTRICTED';
+  throw forbidden(fail.message, errCode, {
+    feature: fail.featureKey,
+    featureLabel: fail.featureLabel,
+    recommendedPlan: fail.recommendedPlan,
+    currentPlan: sub.planCode,
+    currentPlanName: sub.planName,
+    status: sub.effectiveStatus,
+  });
+}
+
+export const assertFeatureAccess = (ctx: Ctx, featureKey: FeatureKey | FeatureKey[]) =>
+  assertAnyFeatureAccess(ctx, featureKey);
+
+/** Centralized route middleware enforcing subscription status, expiry & plan feature permission. */
+export const requireFeature = (featureKeys: FeatureKey | FeatureKey[]): Handler => async (ctx) => {
+  await assertAnyFeatureAccess(ctx, featureKeys);
 };
 
 /**
@@ -89,6 +169,12 @@ export const requirePerm = (perm: Perm): Handler => async (ctx) => {
   if (!ctx.user) throw unauthorized();
   if (!can(ctx.user.role, perm)) {
     throw forbidden('You do not have permission to do this. Ask the shop owner.', 'FORBIDDEN', { needs: perm });
+  }
+
+  // Enforce business subscription status, expiry, and feature permission on the server
+  const requiredFeature = PERM_TO_FEATURE[perm];
+  if (requiredFeature) {
+    await assertFeatureAccess(ctx, requiredFeature);
   }
 
   // Check dynamic role module access enforcement

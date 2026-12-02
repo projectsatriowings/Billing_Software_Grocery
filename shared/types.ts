@@ -1,7 +1,7 @@
 // Types and rules shared by server and client.
 
-export type Role = 'owner' | 'manager' | 'cashier' | 'accountant' | 'counter';
-export const ROLES: Role[] = ['owner', 'manager', 'cashier', 'accountant', 'counter'];
+export type Role = 'owner' | 'manager' | 'cashier' | 'accountant' | 'counter' | 'developer';
+export const ROLES: Role[] = ['owner', 'manager', 'cashier', 'accountant', 'counter', 'developer'];
 
 const ALL: Role[] = ['owner', 'manager', 'cashier', 'accountant'];
 /** Who may do what. The server enforces this; the client only uses it to hide buttons. */
@@ -25,16 +25,16 @@ export const PERMS = {
   shift: ['owner', 'manager', 'cashier', 'accountant'],
   reports: ['owner', 'manager', 'accountant'],
   export: ['owner', 'manager', 'accountant'],
-  'config.edit': ['owner', 'manager'],
-  'config.publish': ['owner'],
+  'config.edit': ['owner', 'manager', 'developer'],
+  'config.publish': ['owner', 'developer'],
   import: ['owner', 'manager'],
   assistant: ['owner', 'manager'],
-  audit: ['owner', 'manager', 'accountant'],
-  users: ['owner'],
-  settings: ['owner', 'manager'],
-  backup: ['owner'],
-  plan: ['owner'],
-  support: ALL,
+  audit: ['owner', 'manager', 'accountant', 'developer'],
+  users: ['owner', 'developer'],
+  settings: ['owner', 'manager', 'developer'],
+  backup: ['owner', 'developer'],
+  plan: ['owner', 'developer'],
+  support: ['owner', 'manager', 'cashier', 'accountant', 'developer'],
   branches: ['owner', 'manager'],
   expenses: ['owner', 'manager', 'accountant'],
   'expenses.write': ['owner', 'manager', 'accountant'],

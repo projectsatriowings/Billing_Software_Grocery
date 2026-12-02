@@ -28,6 +28,7 @@ import {
   Sliders,
   CreditCard,
   ShoppingBag,
+  Crown,
 } from 'lucide-react';
 import type { User, Shop, Party } from '../../api';
 import { Tooltip } from '../common/Tooltip';
@@ -722,6 +723,16 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
                     >
                       <UserCog size={18} />
                       <span>User Management</span>
+                    </button>
+                  )}
+                  {!isCashier && isSuperAdmin && (
+                    <button
+                      type="button"
+                      className={`sheet-item-card ${activeTab === 'subscription' ? 'active' : ''}`}
+                      onClick={() => handleSelectTab('subscription')}
+                    >
+                      <Crown size={18} />
+                      <span>Subscriptions &amp; Plans</span>
                     </button>
                   )}
                   {!isCashier && isModuleVisible('settings') && (

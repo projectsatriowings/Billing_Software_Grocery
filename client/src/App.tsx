@@ -87,15 +87,25 @@ import { InventoryDashboard } from './components/inventory/InventoryDashboard';
 import { ProductMovementAnalysisView } from './components/inventory/ProductMovementAnalysisView';
 import { StockTransferView } from './components/inventory/StockTransferView';
 import { ModuleManagementView } from './components/settings/ModuleManagementView';
+import { SubscriptionManagementView } from './components/settings/SubscriptionManagementView';
+import { DeveloperSubscriptionPortal, type DeveloperSection } from './components/settings/DeveloperSubscriptionPortal';
+import { SubscriptionRestrictedView } from './components/common/SubscriptionRestrictedView';
 import { DeveloperModeModal } from './components/common/DeveloperModeModal';
 import { DeveloperModeIndicator } from './components/common/DeveloperModeIndicator';
-import { KeyRound } from 'lucide-react';
+import { Crown } from 'lucide-react';
 import {
   DEFAULT_ROLE_MODULE_ACCESS,
   isModuleEnabledForRole,
   type RoleModuleAccessConfig,
 } from '../../shared/modules.ts';
-import { fetchModuleAccess, getDeveloperToken, clearDeveloperToken } from './api.ts';
+import {
+  checkSubscriptionFeature,
+  isModuleAllowedBySubscription,
+  isTabAllowedBySubscription,
+  type FeatureKey,
+  type TenantSubscriptionInfo,
+} from '../../shared/plans.ts';
+import { fetchModuleAccess, fetchMySubscription, getDeveloperToken, clearDeveloperToken } from './api.ts';
 import { clearCachedViews } from './utils/viewCache';
 import type { Branch } from '../../shared/types.ts';
 import { TerminalManagementTab } from './components/terminal/TerminalManagementTab';
@@ -183,6 +193,12 @@ import {
   LogOut,
   Menu,
   Monitor,
+  Rocket,
+  UserPlus,
+  Hourglass,
+  History,
+  CreditCard,
+  CheckCircle2,
 } from 'lucide-react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { PrintBarcodeModal } from './components/PrintBarcodeModal';
@@ -215,6 +231,8 @@ import { evaluatePromotions, type Promotion, type PromotionEvalResult, type Cart
 import { fetchPromotions } from './api';
 import { LoyaltySchemeModal } from './components/loyalty/LoyaltySchemeModal.tsx';
 import { PosReturnExchangeModal, type ReturnSelectedLine } from './components/pos/PosReturnExchangeModal.tsx';
+import { TemporaryProductModal, type TemporaryProductRowInput } from './components/pos/TemporaryProductModal.tsx';
+import { LateSaleModal } from './components/pos/LateSaleModal.tsx';
 import { ConfirmModal } from './components/common/ConfirmModal.tsx';
 import { Tooltip } from './components/common/Tooltip';
 import { DayClosingView } from './components/shifts/DayClosingView.tsx';
@@ -679,6 +697,9 @@ export const CASHIER_ALLOWED_TABS = new Set<string>(['pos', 'shifts', 'invoices'
 export interface PosCartItem {
   item: Item;
   qty: number;
+  lineType?: 'regular' | 'temporary';
+  isTemporary?: boolean;
+  supplierInvoiceNumber?: string;
   isReturn?: boolean;
   origInvoiceId?: string;
   origInvoiceNumber?: string;
@@ -748,6 +769,7 @@ export function App() {
     | 'day-closing'
     | 'return-reports'
     | 'notifications'
+    | 'subscription'
   >(() => {
     try {
       const savedTab = localStorage.getItem('app_active_tab') || sessionStorage.getItem('app_active_tab');
@@ -1203,6 +1225,9 @@ export function App() {
   }, [items]);
 
   const [showReturnExchangeModal, setShowReturnExchangeModal] = useState<boolean>(false);
+  const [showTempProductModal, setShowTempProductModal] = useState<boolean>(false);
+  const [showLateSaleModal, setShowLateSaleModal] = useState<boolean>(false);
+  const [lateSaleMode, setLateSaleMode] = useState<{ active: boolean; businessDate: string; reason?: string } | null>(null);
   const showReturnExchangeModalRef = useRef(showReturnExchangeModal);
   useEffect(() => {
     showReturnExchangeModalRef.current = showReturnExchangeModal;
@@ -1359,65 +1384,70 @@ export function App() {
   const isSuperAdminUser = Boolean(
     user && (user.role === 'owner' || user.role === 'admin' || String(user.role).toUpperCase() === 'SUPER_ADMIN')
   );
+  const isDeveloperUser = Boolean(user && user.role === 'developer');
 
   const [moduleAccessConfig, setModuleAccessConfig] = useState<RoleModuleAccessConfig>(() => ({
     ...DEFAULT_ROLE_MODULE_ACCESS,
   }));
+  const [subscription, setSubscription] = useState<TenantSubscriptionInfo | null>(() => {
+    try {
+      const cached = sessionStorage.getItem('tenant_subscription') || localStorage.getItem('tenant_subscription');
+      return cached ? JSON.parse(cached) : null;
+    } catch {
+      return null;
+    }
+  });
+  const persistSubscription = useCallback((sub: TenantSubscriptionInfo | null) => {
+    setSubscription(sub);
+    try {
+      if (sub) {
+        const s = JSON.stringify(sub);
+        sessionStorage.setItem('tenant_subscription', s);
+        localStorage.setItem('tenant_subscription', s);
+      } else {
+        sessionStorage.removeItem('tenant_subscription');
+        localStorage.removeItem('tenant_subscription');
+      }
+    } catch { }
+  }, []);
+  const refreshSubscription = useCallback(async () => {
+    try {
+      const res = await fetchMySubscription();
+      if (res?.subscription) {
+        persistSubscription(res.subscription);
+      }
+    } catch (err) {
+      console.warn('[App] Could not fetch subscription:', err);
+    }
+  }, [persistSubscription]);
   const [activeSettingsTab, setActiveSettingsTab] = useState<string>('General');
 
-  // Developer Mode state (disabled by default, session-validated via backend)
-  const [isDeveloperMode, setIsDeveloperMode] = useState<boolean>(() => {
-    return Boolean(getDeveloperToken());
-  });
+  // Developer Mode state (strictly unlocked ONLY for authenticated Developer role accounts)
+  const [isDeveloperMode, setIsDeveloperMode] = useState<boolean>(false);
   const [showDevModeModal, setShowDevModeModal] = useState<boolean>(false);
 
-  // Sync Developer Mode state with custom events
   useEffect(() => {
-    const onUnlocked = () => setIsDeveloperMode(true);
-    const onLocked = () => {
-      setIsDeveloperMode(false);
-      if (activeSettingsTab === 'Module Management' || activeSettingsTab === 'Payment Integrations') {
-        setActiveSettingsTab('General');
-      }
-    };
-    window.addEventListener('developer_mode_unlocked', onUnlocked);
-    window.addEventListener('developer_mode_locked', onLocked);
-    return () => {
-      window.removeEventListener('developer_mode_unlocked', onUnlocked);
-      window.removeEventListener('developer_mode_locked', onLocked);
-    };
-  }, [activeSettingsTab]);
+    setIsDeveloperMode(isDeveloperUser);
+  }, [isDeveloperUser]);
 
-  // Global Developer Mode shortcut: Ctrl + Shift + D (or Ctrl + Alt + D / Cmd on Mac)
+  // Strict guard: If not authenticated Developer, ensure Developer-only tabs are never active
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      const isCtrlOrCmd = e.ctrlKey || e.metaKey;
-      const isShift = e.shiftKey;
-      const isAlt = e.altKey;
-      const isKeyD = e.code === 'KeyD' || e.key === 'd' || e.key === 'D';
-
-      if (isCtrlOrCmd && (isShift || isAlt) && isKeyD) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation?.();
-        setShowDevModeModal(true);
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown, true);
-    document.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown, true);
-      document.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, []);
-
-  // Strict guard: If Developer Mode is OFF, ensure Module Management or Payment Integrations tabs are never active
-  useEffect(() => {
-    if (!isDeveloperMode && (activeSettingsTab === 'Module Management' || activeSettingsTab === 'Payment Integrations')) {
+    const devOnlyTabs = new Set([
+      'Developer Dashboard',
+      'New Customers',
+      'Trial Customers',
+      'Active Customers',
+      'Plan Management',
+      'Payment Status',
+      'Subscription History',
+      'Module Management',
+    ]);
+    if (!isDeveloperUser && devOnlyTabs.has(activeSettingsTab)) {
       setActiveSettingsTab('General');
+    } else if (isDeveloperUser && (activeSettingsTab === 'General' || activeSettingsTab === 'Payment Integrations')) {
+      setActiveSettingsTab('Developer Dashboard');
     }
-  }, [isDeveloperMode, activeSettingsTab]);
+  }, [isDeveloperUser, activeSettingsTab]);
 
   const currentUserRoleKey = useMemo<'owner' | 'manager' | 'cashier'>(() => {
     const r = String(user?.role || '').toLowerCase();
@@ -1428,14 +1458,22 @@ export function App() {
 
   const isModuleVisible = useCallback(
     (moduleKey: string) => {
-      return isModuleEnabledForRole(moduleAccessConfig, currentUserRoleKey, moduleKey);
+      if (!isModuleEnabledForRole(moduleAccessConfig, currentUserRoleKey, moduleKey)) {
+        return false;
+      }
+      return isModuleAllowedBySubscription(subscription, moduleKey);
     },
-    [moduleAccessConfig, currentUserRoleKey]
+    [moduleAccessConfig, currentUserRoleKey, subscription]
+  );
+
+  const hasPlanFeature = useCallback(
+    (featureKey: FeatureKey) => checkSubscriptionFeature(subscription, featureKey).allowed,
+    [subscription]
   );
 
   useEffect(() => {
     let active = true;
-    if (user) {
+    if (user?.id) {
       fetchModuleAccess()
         .then((res) => {
           if (active && res?.access) {
@@ -1445,11 +1483,12 @@ export function App() {
         .catch((err) => {
           console.warn('[App] Could not fetch module access config:', err);
         });
+      refreshSubscription();
     }
     return () => {
       active = false;
     };
-  }, [user]);
+  }, [user?.id, refreshSubscription]);
 
   const [selectedBranchScope, setSelectedBranchScope] = useState<string>(() => {
     if (user && user.role !== 'owner' && String(user.role).toUpperCase() !== 'SUPER_ADMIN') {
@@ -2778,6 +2817,18 @@ export function App() {
     }, duration);
   }, [dismissToast]);
 
+  useEffect(() => {
+    const onSubRestricted = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      if (detail?.message) {
+        showToast(detail.message, 'error');
+      }
+      refreshSubscription();
+    };
+    window.addEventListener('subscription_restricted', onSubRestricted);
+    return () => window.removeEventListener('subscription_restricted', onSubRestricted);
+  }, [refreshSubscription, showToast]);
+
   // Developer Mode Inactivity Auto-Lock (15 minutes of inactivity)
   useEffect(() => {
     if (!isDeveloperMode) return;
@@ -2790,7 +2841,7 @@ export function App() {
         clearDeveloperToken();
         setIsDeveloperMode(false);
         showToast('Developer Mode locked due to inactivity.', 'info');
-        if (activeSettingsTab === 'Module Management' || activeSettingsTab === 'Payment Integrations') {
+        if (activeSettingsTab === 'Module Management') {
           setActiveSettingsTab('General');
         }
       }, INACTIVITY_TIMEOUT_MS);
@@ -2843,11 +2894,18 @@ export function App() {
     settings: 'settings',
   }), [user?.role]);
 
-  // Route guard: Redirect if user attempts to visit disabled module (Cashier has independent navigation)
+  const activeTabRestriction = useMemo(
+    () => (user ? isTabAllowedBySubscription(subscription, displayTab, user.role) : null),
+    [user, subscription, displayTab]
+  );
+
+  // Route guard: Redirect if user attempts to visit role-disabled module (subscription-restricted tabs render SubscriptionRestrictedView)
   useEffect(() => {
-    if (!user || user.role === 'cashier') return;
+    if (!user || user.role === 'cashier' || user.role === 'developer') return;
+    if (activeTab === 'subscription') return;
+    if (isTabAllowedBySubscription(subscription, activeTab, user.role)) return;
     const requiredModule = TAB_TO_MODULE_MAP[activeTab];
-    if (requiredModule && !isModuleVisible(requiredModule)) {
+    if (requiredModule && !isModuleEnabledForRole(moduleAccessConfig, currentUserRoleKey, requiredModule)) {
       const candidateTabs = [
         'pos',
         'dashboard',
@@ -2867,12 +2925,12 @@ export function App() {
         candidateTabs.find((t) => {
           const m = TAB_TO_MODULE_MAP[t];
           return m ? isModuleVisible(m) : true;
-        }) || 'pos';
+        }) || 'settings';
 
       showToast("You don't have access to this module", 'error');
       setActiveTab(firstAllowed as any);
     }
-  }, [activeTab, isModuleVisible, user, TAB_TO_MODULE_MAP, showToast]);
+  }, [activeTab, isModuleVisible, moduleAccessConfig, currentUserRoleKey, subscription, user, TAB_TO_MODULE_MAP, showToast]);
 
   // Fetch available demo businesses (sandbox preview only)
   const loadDemoBusinesses = async () => {
@@ -2928,6 +2986,22 @@ export function App() {
         } else {
           setView(hash.split('?')[0] as any);
         }
+      } else if (hash === 'subscription' || path === '/subscription') {
+        try { sessionStorage.setItem('app_entered', 'true'); } catch { }
+        setView('dashboard');
+        setActiveTab('subscription');
+      } else if (hash === 'wholesale' || path === '/wholesale') {
+        try { sessionStorage.setItem('app_entered', 'true'); } catch { }
+        setView('dashboard');
+        setActiveTab('wholesale');
+      } else if (hash === 'expenses' || path === '/expenses') {
+        try { sessionStorage.setItem('app_entered', 'true'); } catch { }
+        setView('dashboard');
+        setActiveTab('expenses');
+      } else if (hash === 'sales-analysis' || path === '/sales-analysis') {
+        try { sessionStorage.setItem('app_entered', 'true'); } catch { }
+        setView('dashboard');
+        setActiveTab('sales-analysis');
       } else if (hash === 'stock-transfer' || path === '/stock-transfer') {
         try { sessionStorage.setItem('app_entered', 'true'); } catch { }
         setView('dashboard');
@@ -2972,9 +3046,10 @@ export function App() {
         return;
       }
       try {
-        const res = await api<{ user: User; shop: Shop }>('/api/auth/me');
+        const res = await api<{ user: User; shop: Shop; subscription?: TenantSubscriptionInfo }>('/api/auth/me');
         setUser(res.user);
         setShop(res.shop);
+        if (res.subscription) persistSubscription(res.subscription);
         persistAuthUserShop(res.user, res.shop);
         try {
           sessionStorage.setItem('app_entered', 'true');
@@ -2989,7 +3064,10 @@ export function App() {
             return null;
           }
         })();
-        if (res.user?.role === 'cashier') {
+        if (res.user?.role === 'developer') {
+          setActiveTab('settings');
+          setActiveSettingsTab('Developer Dashboard');
+        } else if (res.user?.role === 'cashier') {
           if (savedTab && CASHIER_ALLOWED_TABS.has(savedTab)) {
             setActiveTab(savedTab as any);
           } else {
@@ -3047,6 +3125,12 @@ export function App() {
           setShowInventoryDropdown(true);
         } else if (currentHash === 'selector') {
           setView('selector');
+        } else if (tabParam && TAB_TO_MODULE_MAP[tabParam]) {
+          setView('dashboard');
+          setActiveTab(tabParam as any);
+        } else if (currentHash === 'subscription' || window.location.pathname === '/subscription') {
+          setView('dashboard');
+          setActiveTab('subscription');
         } else {
           setView('dashboard');
         }
@@ -3963,13 +4047,18 @@ export function App() {
     try {
       const isDemo = tenantId.startsWith('t_demo_');
       const endpoint = isDemo ? '/api/auth/demo-switch' : '/api/auth/my-business-switch';
-      const res = await api<{ token: string; user: User; shop: Shop }>(endpoint, {
+      const res = await api<{ token: string; user: User; shop: Shop; subscription?: TenantSubscriptionInfo }>(endpoint, {
         method: 'POST',
         body: JSON.stringify({ tenantId }),
       });
       setToken(res.token);
       setUser(res.user);
       setShop(res.shop);
+      if (res.subscription) {
+        persistSubscription(res.subscription);
+      } else {
+        refreshSubscription();
+      }
       persistAuthUserShop(res.user, res.shop);
       const isUserSuperAdmin = res.user.role === 'owner' || String(res.user.role).toUpperCase() === 'SUPER_ADMIN';
       if (!isUserSuperAdmin) {
@@ -4005,13 +4094,14 @@ export function App() {
     e.preventDefault();
     setAuthError('');
     try {
-      const res = await api<{ token: string; user: User; shop: Shop }>('/api/auth/login', {
+      const res = await api<{ token: string; user: User; shop: Shop; subscription?: TenantSubscriptionInfo }>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({ email, password }),
       });
       setToken(res.token);
       setUser(res.user);
       setShop(res.shop);
+      if (res.subscription) persistSubscription(res.subscription);
       persistAuthUserShop(res.user, res.shop);
       navigateTo('dashboard');
       if (res.user.role === 'cashier') {
@@ -4084,6 +4174,7 @@ export function App() {
     setActiveShiftNumber(null);
     setUser(null);
     setShop(null);
+    persistSubscription(null);
     navigateTo('login');
   };
 
@@ -4338,7 +4429,7 @@ export function App() {
 
   // Helper to determine available stock for an item in whole units for POS branch
   const getAvailableStockUnits = (itemId: string, fallbackItem?: Item): number => {
-    if (!itemId || itemId.startsWith('custom-')) return Infinity;
+    if (!itemId || itemId.startsWith('custom-') || itemId.startsWith('temp-')) return Infinity;
     const catalogItem = items.find((it) => it.id === itemId) || fallbackItem;
     if (!catalogItem) return Infinity;
     const isTracked = (catalogItem as any).trackStock !== false && (catalogItem as any).track_stock !== false;
@@ -4346,6 +4437,33 @@ export function App() {
     const milli = Number(catalogItem.currentStockMilli ?? 0);
     if (milli <= 0) return 0;
     return Math.floor(milli / 1000);
+  };
+
+  const handleAddTemporaryProducts = (supplierInvoiceNumber: string, products: TemporaryProductRowInput[]) => {
+    const cleanInv = supplierInvoiceNumber.trim().toUpperCase();
+    const nowTs = Date.now();
+    const newEntries: PosCartItem[] = products.map((p, idx) => ({
+      item: {
+        id: `temp-${nowTs}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        name: p.name,
+        priceMinor: Math.round(p.sellingPrice * 100),
+        costMinor: 0,
+        taxRateBp: 0,
+        taxInclusive: false,
+        unit: p.unit || 'pcs',
+        category: 'Non-Inventory',
+        active: true,
+        trackStock: false,
+        currentStockMilli: 0,
+        favorite: false,
+      } as Item,
+      qty: p.quantity,
+      lineType: 'temporary',
+      isTemporary: true,
+      supplierInvoiceNumber: cleanInv,
+    }));
+    setCart((prev) => [...prev, ...newEntries]);
+    showToast(`Added ${newEntries.length} non-inventory item${newEntries.length === 1 ? '' : 's'} linked to Supplier Inv #${cleanInv}.`);
   };
 
   // Cart operations with stock validation
@@ -4922,7 +5040,7 @@ export function App() {
   const shopPointValMinor = shop?.loyaltyPointValueMinor ?? 10;
   const shopMinRedeem = shop?.loyaltyMinPointsRedeem ?? 10;
   const shopPointsPer100 = shop?.loyaltyPointsPer100 ?? 10;
-  const shopLoyaltyActive = shop?.loyaltyEnabled !== false;
+  const shopLoyaltyActive = shop?.loyaltyEnabled !== false && hasPlanFeature('loyalty');
 
   const potentialDiscountMinor = (selectedPartyPoints >= shopMinRedeem && shopLoyaltyActive)
     ? Math.min(maxPointsDiscountMinor, selectedPartyPoints * shopPointValMinor)
@@ -5079,19 +5197,22 @@ export function App() {
   // Cart MRP, Savings, and Category Breakdown
   const cartTotalMrpMinor = cart.reduce((acc, c) => acc + (c.isReturn ? 0 : getItemMrp(c.item) * c.qty), 0);
   const totalMrpSavingsMinor = Math.max(0, cartTotalMrpMinor - Math.max(0, cartSubtotalMinor)) + discountMinor;
-  const cartCategoryBreakdown = cart.reduce((acc: { [cat: string]: { name: string; count: number; totalMinor: number } }, c) => {
-    if (c.isReturn) return acc;
-    const cat = c.item.category?.trim() || 'General';
-    if (!acc[cat]) {
-      acc[cat] = { name: cat, count: 0, totalMinor: 0 };
-    }
-    acc[cat].count += c.qty;
-    acc[cat].totalMinor += c.item.priceMinor * c.qty;
-    return acc;
-  }, {});
+  const cartCategoryBreakdown = useMemo(() => {
+    return cart.reduce((acc: { [cat: string]: { name: string; count: number; totalMinor: number } }, c) => {
+      if (c.isReturn) return acc;
+      const cat = c.item.category?.trim() || 'General';
+      if (!acc[cat]) {
+        acc[cat] = { name: cat, count: 0, totalMinor: 0 };
+      }
+      acc[cat].count += c.qty;
+      acc[cat].totalMinor += c.item.priceMinor * c.qty;
+      return acc;
+    }, {});
+  }, [cart]);
 
   // Real-time Customer-Facing Display (CFD) Synchronization
   useEffect(() => {
+    if (!user?.id || user.role === 'developer') return;
     const counterId = 'counter-1';
     let bChannel: BroadcastChannel | null = null;
     try {
@@ -6261,7 +6382,7 @@ export function App() {
       }
 
       const lines = normalCartItems.map((c, idx) => ({
-        itemId: c.item.id?.startsWith('custom-') ? undefined : c.item.id,
+        itemId: (c.item.id?.startsWith('custom-') || c.isTemporary) ? undefined : c.item.id,
         name: c.item.name,
         qtyMilli: Math.round(c.qty * 1000),
         priceMinor: Math.round(c.item.priceMinor),
@@ -6270,6 +6391,11 @@ export function App() {
         inclusive: false,
         unit: c.item.unit,
         hsn: c.item.hsn,
+        ...(c.isTemporary ? {
+          isTemporary: true,
+          lineType: 'temporary' as const,
+          supplierInvoiceNumber: c.supplierInvoiceNumber,
+        } : {}),
       }));
 
       let paymentsPayload: { method: string; amountMinor: number; reference?: string }[] = [];
@@ -6356,6 +6482,11 @@ export function App() {
           customerPhone: checkoutPhone,
           partyId: selectedPartyId || undefined,
           redeemedPoints: redeemPoints && pointsActuallyRedeemed > 0 ? Math.round(pointsActuallyRedeemed) : 0,
+          ...(lateSaleMode?.active ? {
+            isLateSale: true,
+            businessDate: lateSaleMode.businessDate,
+            lateSaleReason: lateSaleMode.reason,
+          } : {}),
         }),
       });
 
@@ -8332,13 +8463,19 @@ export function App() {
         onSuccess={(data) => {
           setUser(data.user);
           setShop(data.shop);
+          if ((data as any).subscription) persistSubscription((data as any).subscription);
+          else refreshSubscription();
           persistAuthUserShop(data.user, data.shop);
           try {
             sessionStorage.setItem('app_entered', 'true');
             localStorage.setItem('app_entered', 'true');
           } catch { }
           loadDemoBusinesses();
-          if (data.user.role === 'cashier') {
+          if (data.user.role === 'developer') {
+            setIsDeveloperMode(true);
+            setActiveTab('settings');
+            setActiveSettingsTab('Developer Dashboard');
+          } else if (data.user.role === 'cashier') {
             setActiveTab('pos');
             setShowCounterModal(true);
           }
@@ -8369,11 +8506,17 @@ export function App() {
         onSuccess={(data) => {
           if (data.user) setUser(data.user);
           if (data.shop) setShop(data.shop);
+          if ((data as any).subscription) persistSubscription((data as any).subscription);
+          else refreshSubscription();
           setChangePasswordData(null);
           showToast('Password updated');
           loadDemoBusinesses();
           const targetRole = data.user?.role || data.role;
-          if (targetRole === 'manager') {
+          if (targetRole === 'developer') {
+            setIsDeveloperMode(true);
+            setActiveTab('settings');
+            setActiveSettingsTab('Developer Dashboard');
+          } else if (targetRole === 'manager') {
             setActiveTab('dashboard');
           } else if (targetRole === 'cashier' || targetRole === 'counter') {
             setActiveTab('pos');
@@ -8411,6 +8554,8 @@ export function App() {
         onSuccess={(data) => {
           setUser(data.user);
           setShop(data.shop);
+          if ((data as any).subscription) persistSubscription((data as any).subscription);
+          else refreshSubscription();
           persistAuthUserShop(data.user, data.shop);
           try {
             sessionStorage.setItem('app_entered', 'true');
@@ -8477,13 +8622,19 @@ export function App() {
         onSuccess={(data) => {
           setUser(data.user);
           setShop(data.shop);
+          if ((data as any).subscription) persistSubscription((data as any).subscription);
+          else refreshSubscription();
           persistAuthUserShop(data.user, data.shop);
           try {
             sessionStorage.setItem('app_entered', 'true');
             localStorage.setItem('app_entered', 'true');
           } catch { }
           loadDemoBusinesses();
-          if (data.user.role === 'cashier') {
+          if (data.user.role === 'developer') {
+            setIsDeveloperMode(true);
+            setActiveTab('settings');
+            setActiveSettingsTab('Developer Dashboard');
+          } else if (data.user.role === 'cashier') {
             setActiveTab('pos');
             setShowCounterModal(true);
           }
@@ -8653,7 +8804,7 @@ export function App() {
       branches={branches}
       onGlobalBranchChange={handleGlobalBranchChange}
     >
-      <div className={`app-container ${user?.role === 'cashier' ? 'theme-cashier' : ''} ${(user?.role === 'manager' || user?.role === 'store_manager') ? 'theme-manager' : ''} ${isSuperAdminUser ? 'theme-super-admin' : ''}`}>
+      <div className={`app-container ${user?.role === 'cashier' ? 'theme-cashier' : ''} ${(user?.role === 'manager' || user?.role === 'store_manager') ? 'theme-manager' : ''} ${(isSuperAdminUser || isDeveloperUser) ? 'theme-super-admin' : ''}`}>
         {/* Enterprise Custom Toast Notifications */}
         {toasts.length > 0 && (
           <div className="enterprise-toast-container" aria-live="polite">
@@ -8762,11 +8913,11 @@ export function App() {
                   )}
                 </div>
                 <div className="sidebar-brand-text">
-                  <span className="sidebar-brand-title" title={shop?.name || 'Adaptive Billing'}>
-                    {shop?.name || 'Adaptive Billing'}
+                  <span className="sidebar-brand-title" title={isDeveloperUser ? 'Developer Portal' : (shop?.name || 'Adaptive Billing')}>
+                    {isDeveloperUser ? 'Developer Portal' : (shop?.name || 'Adaptive Billing')}
                   </span>
                   <span className="sidebar-brand-subtitle">
-                    {shop?.businessType ? getBusinessLabel(shop.businessType) : 'Cloud POS & GST'}
+                    {isDeveloperUser ? 'A2Z Billing SaaS' : (shop?.businessType ? getBusinessLabel(shop.businessType) : 'Cloud POS & GST')}
                   </span>
                 </div>
               </div>
@@ -8812,7 +8963,8 @@ export function App() {
             {/* Rail Divider visible in collapsed mode */}
             <div className="sidebar-rail-divider" aria-hidden="true" />
 
-            {/* Interactive Multi-Business Switcher & Store Profile */}
+            {/* Interactive Multi-Business Switcher & Store Profile (Hidden for Developer Portal) */}
+            {!isDeveloperUser && (
             <div className="sidebar-store-wrapper">
               <button
                 type="button"
@@ -8972,9 +9124,50 @@ export function App() {
                 </>
               )}
             </div>
+            )}
 
             {/* Navigation Links - Strictly Tailored per Role */}
             <nav className="sidebar-nav">
+              {isDeveloperUser ? (
+                <>
+                  <div style={{ padding: '0.25rem 0.75rem 0.45rem', fontSize: '0.7rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.07em', color: 'rgba(255,255,255,0.55)' }}>
+                    Configuration
+                  </div>
+                  {(
+                    [
+                      { tab: 'Developer Dashboard', label: 'Developer Dashboard', icon: Rocket },
+                      { tab: 'New Customers', label: 'New Customers', icon: UserPlus },
+                      { tab: 'Trial Customers', label: 'Trial Customers', icon: Hourglass },
+                      { tab: 'Active Customers', label: 'Active Customers', icon: CheckCircle2 },
+                      { tab: 'Plan Management', label: 'Plan Management', icon: Crown },
+                      { tab: 'Payment Status', label: 'Payment Status', icon: CreditCard },
+                      { tab: 'Subscription History', label: 'Subscription History', icon: History },
+                      { tab: 'Module Management', label: 'Module Management', icon: Layers },
+                    ] as const
+                  ).map((item) => {
+                    const NavIcon = item.icon;
+                    const isAct = activeTab === 'settings' && activeSettingsTab === item.tab;
+                    return (
+                      <button
+                        key={item.tab}
+                        type="button"
+                        className={`sidebar-nav-item ${isAct ? 'active' : ''}`}
+                        onClick={() => {
+                          setActiveTab('settings');
+                          setActiveSettingsTab(item.tab);
+                        }}
+                        title={item.label}
+                      >
+                        <span className="nav-icon">
+                          <NavIcon size={18} strokeWidth={2.2} />
+                        </span>
+                        <span className="nav-text">{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </>
+              ) : (
+                <>
               {/* 1. Dashboard Tab - Strictly hidden for Cashier */}
               {user.role !== 'cashier' && isModuleVisible('dashboard') && (
                 <button
@@ -9550,6 +9743,8 @@ export function App() {
                   )}
                 </>
               )}
+                </>
+              )}
 
             </nav>
           </div>
@@ -9564,7 +9759,7 @@ export function App() {
                 <span className="sidebar-user-name">{user?.name || user?.email || 'User'}</span>
                 <span className="sidebar-user-role">
                   <span className="user-status-dot"></span>
-                  {user?.role === 'owner' ? 'Super Admin' : user?.role === 'manager' ? 'Store Manager' : user?.role === 'cashier' ? 'Cashier' : (user?.role || 'Staff')}
+                  {user?.role === 'developer' ? 'Developer Admin' : user?.role === 'owner' ? 'Super Admin' : user?.role === 'manager' ? 'Store Manager' : user?.role === 'cashier' ? 'Cashier' : (user?.role || 'Staff')}
                 </span>
               </div>
             </div>
@@ -9572,7 +9767,7 @@ export function App() {
             <div className="sidebar-footer-buttons-list">
               {(() => {
                 const rUpper = String(user?.role || '').toUpperCase();
-                const canAccessUm = rUpper === 'OWNER' || rUpper === 'SUPER_ADMIN' || rUpper === 'MANAGER' || rUpper === 'STORE_MANAGER';
+                const canAccessUm = !isDeveloperUser && (rUpper === 'OWNER' || rUpper === 'SUPER_ADMIN' || rUpper === 'MANAGER' || rUpper === 'STORE_MANAGER');
                 if (!canAccessUm || !isModuleVisible('user-management')) return null;
                 return (
                   <button
@@ -9596,13 +9791,41 @@ export function App() {
                   </button>
                 );
               })()}
-              {user.role !== 'cashier' && isModuleVisible('settings') && (
+              {isSuperAdminUser && !isDeveloperUser && (
+                <button
+                  type="button"
+                  className={`sidebar-action-row-btn ${activeTab === 'subscription' ? 'active' : ''}`}
+                  onClick={() => setActiveTab('subscription')}
+                  title="Subscription & Plan Management"
+                >
+                  <span className="action-row-icon">
+                    <Crown size={16} strokeWidth={2.2} />
+                  </span>
+                  <span>Subscriptions &amp; Plans</span>
+                  {subscription && (
+                    <span
+                      style={{
+                        marginLeft: 'auto',
+                        fontSize: '0.66rem',
+                        fontWeight: 800,
+                        padding: '1px 6px',
+                        borderRadius: '999px',
+                        background: subscription.isExpired || subscription.isSuspended ? '#fee2e2' : '#ede9fe',
+                        color: subscription.isExpired || subscription.isSuspended ? '#b91c1c' : '#5b21b6',
+                      }}
+                    >
+                      {subscription.isExpired ? 'Expired' : subscription.planName}
+                    </span>
+                  )}
+                </button>
+              )}
+              {!isDeveloperUser && user.role !== 'cashier' && isModuleVisible('settings') && (
                 <button
                   type="button"
                   className={`sidebar-action-row-btn ${activeTab === 'settings' ? 'active' : ''}`}
                   onClick={() => {
                     setActiveTab('settings');
-                    setActiveSettingsTab(isDeveloperMode ? 'Module Management' : 'General');
+                    setActiveSettingsTab('General');
                     try {
                       if (window.location.pathname === '/user-management') {
                         window.history.pushState({}, '', '/');
@@ -9646,7 +9869,7 @@ export function App() {
           onLogout={handleSidebarLogoutClick}
           onOpenSettings={() => {
             setActiveTab('settings');
-            setActiveSettingsTab(isDeveloperMode ? 'Module Management' : 'General');
+            setActiveSettingsTab(isDeveloperUser ? 'Developer Dashboard' : 'General');
           }}
           onInventoryClick={handleInventoryClick}
           onPurchasesClick={() => {
@@ -9656,7 +9879,7 @@ export function App() {
         />
 
         {/* Main Body */}
-        <main className={`main-content ${(isSuperAdminUser || user?.role === 'manager' || user?.role === 'store_manager' || String(user?.role || '').toLowerCase() === 'storemanager' || String(user?.role || '').toLowerCase() === 'manager') ? 'no-bottom-nav' : ''}`}>
+        <main className={`main-content ${(isSuperAdminUser || isDeveloperUser || user?.role === 'manager' || user?.role === 'store_manager' || String(user?.role || '').toLowerCase() === 'storemanager' || String(user?.role || '').toLowerCase() === 'manager') ? 'no-bottom-nav' : ''}`}>
           {/* Top Global Bar Matching Image 2 */}
           <div className={`top-global-bar ${hideBusinessBar ? 'no-divider' : ''} ${displayTab === 'dashboard' ? 'dashboard-top-bar' : ''}`}>
             {/* Mobile Header Menu Hamburger Toggle Button (visible on screens <= 900px, hidden for Cashier) */}
@@ -9877,11 +10100,11 @@ export function App() {
               )}
 
               {/* Developer Mode Header Indicator */}
-              <DeveloperModeIndicator
+                <DeveloperModeIndicator
                 isDeveloperMode={isDeveloperMode}
                 onLock={() => {
                   setIsDeveloperMode(false);
-                  if (activeSettingsTab === 'Module Management' || activeSettingsTab === 'Payment Integrations') {
+                  if (activeSettingsTab === 'Module Management') {
                     setActiveSettingsTab('General');
                   }
                 }}
@@ -10586,10 +10809,67 @@ export function App() {
             </div>
           </div>
 
+          {/* Subscription Expiry / Renewal Alert Banner */}
+          {!isDeveloperUser && subscription && (subscription.effectiveStatus === 'new' || subscription.isExpired || subscription.isSuspended || (!subscription.isExpired && subscription.daysRemaining <= 5)) && displayTab !== 'subscription' && (
+            <div
+              style={{
+                margin: '0 1.25rem 0.75rem',
+                padding: '0.7rem 1rem',
+                borderRadius: '12px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: '0.65rem',
+                background: subscription.isExpired || subscription.isSuspended ? '#fef2f2' : '#fffbeb',
+                border: subscription.isExpired || subscription.isSuspended ? '1.5px solid #fecaca' : '1.5px solid #fde68a',
+                color: subscription.isExpired || subscription.isSuspended ? '#991b1b' : '#92400e',
+                fontSize: '0.84rem',
+              }}
+            >
+              <div>
+                <strong>
+                  {subscription.isExpired
+                    ? `Your ${subscription.planName} subscription has expired.`
+                    : subscription.isSuspended
+                    ? `Your ${subscription.planName} subscription is ${subscription.effectiveStatus}.`
+                    : `Your ${subscription.planName} subscription expires in ${subscription.daysRemaining} day(s).`}
+                </strong>{' '}
+                <span>
+                  {subscription.isExpired || subscription.isSuspended
+                    ? 'Paid features are locked while all your business data remains preserved.'
+                    : 'Renew soon to avoid service interruption.'}
+                </span>
+              </div>
+              {isSuperAdminUser && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setActiveTab('subscription')}
+                  style={{ padding: '0.38rem 0.85rem', fontSize: '0.78rem', fontWeight: 700 }}
+                >
+                  Renew / Manage Plan
+                </button>
+              )}
+            </div>
+          )}
+
           {/* View Transition Stage (SPA Bento Transition) */}
           <div key={displayTab} className={`app-view-stage ${hideBusinessBar ? 'stage-business-bar-hidden' : ''}`}>
+            {activeTabRestriction ? (
+              <div className="tab-content-wrapper" style={{ padding: '1.5rem' }}>
+                <SubscriptionRestrictedView
+                  decision={activeTabRestriction}
+                  subscription={subscription}
+                  isSuperAdmin={isSuperAdminUser}
+                  onOpenSubscriptionPage={() => setActiveTab('subscription')}
+                  onGoHome={() => setActiveTab(user?.role === 'cashier' ? 'pos' : 'settings')}
+                />
+              </div>
+            ) : (
+              <>
             {/* Tab Headers */}
-            {!hideBusinessBar && displayTab !== 'pos' && displayTab !== 'shifts' && displayTab !== 'sales-analysis' && displayTab !== 'dashboard' && displayTab !== 'stock-transfer' && displayTab !== 'wholesale' && activeTab !== 'wholesale' && displayTab !== 'user-management' && activeTab !== 'user-management' && (
+            {!isDeveloperUser && !hideBusinessBar && displayTab !== 'pos' && displayTab !== 'shifts' && displayTab !== 'sales-analysis' && displayTab !== 'dashboard' && displayTab !== 'stock-transfer' && displayTab !== 'wholesale' && activeTab !== 'wholesale' && displayTab !== 'user-management' && activeTab !== 'user-management' && (
               <header className="content-top-header">
                 <div className="content-header-left">
                   <h1 className="content-page-title">
@@ -10600,6 +10880,7 @@ export function App() {
                     {displayTab === 'suppliers' && 'Supplier Directory'}
                     {displayTab === 'reports' && 'Business Analytics & Reports'}
                     {displayTab === 'settings' && 'Business Configuration & Settings'}
+                    {displayTab === 'subscription' && 'My Subscription'}
                     {displayTab === 'payments' && 'Supplier Payments & Disbursements'}
                     {displayTab === 'expenses' && 'Business Operational Expenses'}
                     {displayTab === 'receivables' && 'Accounts Receivable & Customer Dues'}
@@ -10621,6 +10902,7 @@ export function App() {
                     {displayTab === 'suppliers' && 'Manage vendors, purchase distributors, GSTIN verification, and credit limits'}
                     {displayTab === 'reports' && 'Real-time sales revenue, tax breakdown, and top selling items'}
                     {displayTab === 'settings' && 'Store profile, GST settings, and tailored trade packs'}
+                    {displayTab === 'subscription' && 'View your active subscription plan, included modules, and renewal history'}
                     {displayTab === 'payments' && 'Manage supplier payments, vendor disbursements, and payment vouchers'}
                     {displayTab === 'expenses' && 'Record, categorize, track vendor GSTINs, and manage business overhead expenditures'}
                     {displayTab === 'receivables' && 'Outstanding customer credits, ageing analysis, and receivables'}
@@ -10702,8 +10984,72 @@ export function App() {
             {/* TAB 1: BENTO POS BILLING TERMINAL */}
             {displayTab === 'pos' && (
               <div className="bento-pos-root" key={`pos-${selectedBranchScope}`}>
+                {/* Late Sale Mode Active Banner */}
+                {lateSaleMode?.active && (
+                  <div
+                    style={{
+                      background: '#fffbeb',
+                      border: '1.5px solid #fcd34d',
+                      borderRadius: '12px',
+                      padding: '0.65rem 1rem',
+                      marginBottom: '0.75rem',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '0.75rem',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', color: '#92400e', fontSize: '0.86rem' }}>
+                      <ClockIcon size={17} />
+                      <span>
+                        <strong>Late Sale Entry Mode Active</strong> — Bills created now will be recorded under business date{' '}
+                        <strong>{lateSaleMode.businessDate}</strong>
+                        {lateSaleMode.reason ? ` (${lateSaleMode.reason})` : ''}.
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                      <button
+                        type="button"
+                        onClick={() => setShowLateSaleModal(true)}
+                        style={{
+                          padding: '0.32rem 0.7rem',
+                          borderRadius: '8px',
+                          border: '1px solid #f59e0b',
+                          background: '#ffffff',
+                          color: '#92400e',
+                          fontSize: '0.78rem',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Change Date
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLateSaleMode(null);
+                          showToast('Exited Late Sale Entry mode. Returning to live shift billing.');
+                        }}
+                        style={{
+                          padding: '0.32rem 0.7rem',
+                          borderRadius: '8px',
+                          border: '1px solid #d97706',
+                          background: '#f59e0b',
+                          color: '#ffffff',
+                          fontSize: '0.78rem',
+                          fontWeight: 750,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Exit Late Sale
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* Shift Closed Banner Warning */}
-                {!activeShiftNumber && (
+                {!activeShiftNumber && !lateSaleMode?.active && (
                   <div className="bento-shift-warning-banner">
                     <div className="bento-warning-text">
                       <span className="warning-icon">
@@ -10755,6 +11101,72 @@ export function App() {
                         </div>
 
                         <div className="terminal-actions">
+                          <button
+                            type="button"
+                            onClick={() => setShowTempProductModal(true)}
+                            style={{
+                              background: '#fffbeb',
+                              color: '#b45309',
+                              border: '1px solid #fde68a',
+                              padding: '0.36rem 0.75rem',
+                              borderRadius: '8px',
+                              fontSize: '0.8rem',
+                              fontWeight: 750,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '5px',
+                              cursor: 'pointer',
+                            }}
+                            title="Bill a new item before stock entry & auto-reconcile on Bulk Import"
+                          >
+                            <span>+ Non-Inventory Product</span>
+                          </button>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                            <button
+                              type="button"
+                              onClick={() => setShowLateSaleModal(true)}
+                              style={{
+                                background: lateSaleMode?.active ? '#fef3c7' : '#f8fafc',
+                                color: lateSaleMode?.active ? '#92400e' : '#334155',
+                                border: lateSaleMode?.active ? '1.5px solid #f59e0b' : '1px solid #cbd5e1',
+                                padding: '0.36rem 0.72rem',
+                                borderRadius: '8px',
+                                fontSize: '0.8rem',
+                                fontWeight: 750,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                cursor: 'pointer',
+                              }}
+                              title="Record a bill for a closed past business date"
+                            >
+                              <ClockIcon size={13} />
+                              <span>{lateSaleMode?.active ? `Late Sale (${lateSaleMode.businessDate})` : 'Late Sale Entry'}</span>
+                            </button>
+                            {lateSaleMode?.active && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setLateSaleMode(null);
+                                  showToast('Exited Late Sale Entry mode.');
+                                }}
+                                style={{
+                                  background: '#fef3c7',
+                                  color: '#92400e',
+                                  border: '1.5px solid #f59e0b',
+                                  padding: '0.36rem 0.5rem',
+                                  borderRadius: '8px',
+                                  fontSize: '0.8rem',
+                                  fontWeight: 800,
+                                  cursor: 'pointer',
+                                  lineHeight: 1,
+                                }}
+                                title="Exit Late Sale Entry Mode"
+                              >
+                                ✕
+                              </button>
+                            )}
+                          </div>
                           <button
                             type="button"
                             className="bento-exchange-btn"
@@ -10985,7 +11397,7 @@ export function App() {
                             {/* Cart Rows: Base Selling Price + GST calculated separately */}
                             <div className="bento-cart-rows-scroll">
                               {cart.map((cartItem, cartIdx) => {
-                                const { item, qty, isReturn, origInvoiceNumber } = cartItem;
+                                const { item, qty, isReturn, origInvoiceNumber, isTemporary, supplierInvoiceNumber } = cartItem;
                                 const mrp = getItemMrp(item);
                                 const storePrice = item.priceMinor;
                                 const lineTaxable = storePrice * qty;
@@ -10995,8 +11407,8 @@ export function App() {
                                 const unitGst = isReturn ? 0 : Math.round((storePrice * taxRateBp) / 10000);
                                 const unitFinalPrice = storePrice + unitGst;
                                 const lineSavings = isReturn ? 0 : Math.max(0, (mrp - unitFinalPrice) * qty);
-                                const availStock = isReturn ? qty : getAvailableStockUnits(item.id, item);
-                                const isMaxStock = isReturn || (availStock !== Infinity && qty >= availStock);
+                                const availStock = isReturn ? qty : isTemporary ? Infinity : getAvailableStockUnits(item.id, item);
+                                const isMaxStock = isReturn || (!isTemporary && availStock !== Infinity && qty >= availStock);
 
                                 const linePromo = promoEvalResult?.linePromotions?.[cartIdx];
                                 const promoDiscount = promoEvalResult?.lineDiscounts[cartIdx] || 0;
@@ -11068,9 +11480,42 @@ export function App() {
                                           </div>
                                         ) : (
                                           <>
-                                            <span className="bento-cart-cat-badge">
-                                              {item.category || 'General'}
-                                            </span>
+                                            {isTemporary ? (
+                                              <>
+                                                <span
+                                                  style={{
+                                                    background: '#fef3c7',
+                                                    color: '#92400e',
+                                                    border: '1px solid #fcd34d',
+                                                    padding: '1px 6px',
+                                                    borderRadius: '4px',
+                                                    fontSize: '0.68rem',
+                                                    fontWeight: 800,
+                                                  }}
+                                                >
+                                                  NON-INV
+                                                </span>
+                                                {supplierInvoiceNumber && (
+                                                  <span
+                                                    style={{
+                                                      background: '#fffbeb',
+                                                      color: '#b45309',
+                                                      border: '1px solid #fde68a',
+                                                      padding: '1px 5px',
+                                                      borderRadius: '4px',
+                                                      fontSize: '0.67rem',
+                                                      fontWeight: 700,
+                                                    }}
+                                                  >
+                                                    Inv #{supplierInvoiceNumber}
+                                                  </span>
+                                                )}
+                                              </>
+                                            ) : (
+                                              <span className="bento-cart-cat-badge">
+                                                {item.category || 'General'}
+                                              </span>
+                                            )}
                                             {taxRateBp > 0 && !isReturn && (
                                               <span
                                                 className="bento-cart-tax-badge"
@@ -13913,11 +14358,46 @@ export function App() {
               });
 
               const handlePrintSingleLabel = (item: Item) => {
+                if (!hasPlanFeature('barcode_management')) {
+                  showToast('Barcode Management requires Pro or Premium plan. Upgrade to unlock.', 'warning');
+                  return;
+                }
                 setPrintBarcodeItem(item);
                 setShowPrintBarcodeModal(true);
               };
 
+              const handleOpenScanMfr = (itemId: string | null) => {
+                if (!hasPlanFeature('barcode_management')) {
+                  showToast('Barcode Management requires Pro or Premium plan. Upgrade to unlock.', 'warning');
+                  return;
+                }
+                setScanMfrInitialItemId(itemId);
+                setShowScanMfrModal(true);
+              };
+
+              const handleQuickGenerateBarcode = async (item: Item) => {
+                if (!hasPlanFeature('barcode_management')) {
+                  showToast('Barcode Generation requires Pro or Premium plan. Upgrade to unlock.', 'warning');
+                  return;
+                }
+                const code = '20' + Date.now().toString().slice(-10);
+                let sum = 0;
+                for (let k = 0; k < 12; k++) sum += parseInt(code[k], 10) * (k % 2 === 0 ? 1 : 3);
+                const fullBc = code + ((10 - (sum % 10)) % 10);
+                try {
+                  await api(`/api/items/${item.id}`, { method: 'PATCH', body: JSON.stringify({ barcode: fullBc }) });
+                  showToast(`Generated barcode for ${item.name} & saved to DB!`);
+                  loadItems();
+                } catch (err: any) {
+                  showToast(err.message || 'Failed to generate barcode');
+                }
+              };
+
               const handlePrintAllLabels = () => {
+                if (!hasPlanFeature('barcode_management')) {
+                  showToast('Barcode Management requires Pro or Premium plan. Upgrade to unlock.', 'warning');
+                  return;
+                }
                 const activeWithBarcodes = filteredMasterItems.filter(
                   (item) => item.active !== false && item.barcode && item.barcode.trim()
                 );
@@ -14039,30 +14519,42 @@ export function App() {
                         <button
                           id="scan-manufacturer-barcodes-catalog-btn"
                           className="btn btn-secondary product-catalog-action-btn scan-barcodes-btn"
+                          disabled={!hasPlanFeature('barcode_management')}
                           onClick={() => {
+                            if (!hasPlanFeature('barcode_management')) {
+                              showToast('Barcode Management is available on Pro & Premium plans.', 'warning');
+                              return;
+                            }
                             setScanMfrInitialItemId(null);
                             setShowScanMfrModal(true);
                           }}
-                          title="Scan and assign manufacturer barcodes using Camera, USB Scanner, or Phone"
+                          title={hasPlanFeature('barcode_management') ? 'Scan and assign manufacturer barcodes using Camera, USB Scanner, or Phone' : 'Barcode Management requires Pro or Premium plan'}
                         >
                           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
                             <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
                             <circle cx="12" cy="13" r="4" />
                           </svg>
-                          <span>Scan Barcodes</span>
+                          <span>{hasPlanFeature('barcode_management') ? 'Scan Barcodes' : 'Scan Barcodes (Pro+)'}</span>
                         </button>
                         <button
                           id="bulk-print-custom-labels-btn"
                           className="btn btn-secondary product-catalog-action-btn"
-                          onClick={() => setShowBulkBarcodeModal(true)}
-                          title="Select multiple products and set custom label quantities for each"
+                          disabled={!hasPlanFeature('barcode_management')}
+                          onClick={() => {
+                            if (!hasPlanFeature('barcode_management')) {
+                              showToast('Bulk Barcode Printing requires Pro or Premium plan.', 'warning');
+                              return;
+                            }
+                            setShowBulkBarcodeModal(true);
+                          }}
+                          title={hasPlanFeature('barcode_management') ? 'Select multiple products and set custom label quantities for each' : 'Barcode Management requires Pro or Premium plan'}
                         >
                           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
                             <polyline points="6 9 6 2 18 2 18 9" />
                             <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
                             <rect x="6" y="14" width="12" height="8" />
                           </svg>
-                          <span>Bulk Print Labels</span>
+                          <span>{hasPlanFeature('barcode_management') ? 'Bulk Print Labels' : 'Bulk Print Labels (Pro+)'}</span>
                         </button>
                         <button
                           id="convert-supplier-invoice-btn"
@@ -14219,20 +14711,14 @@ export function App() {
                               <div
                                 className="product-mobile-barcode-preview"
                                 title="Click to scan or change manufacturer barcode"
-                                onClick={() => {
-                                  setScanMfrInitialItemId(i.id);
-                                  setShowScanMfrModal(true);
-                                }}
+                                onClick={() => handleOpenScanMfr(i.id)}
                                 dangerouslySetInnerHTML={{ __html: renderBarcodeSvg(i.barcode) }}
                               />
                               <button
                                 type="button"
                                 className="btn btn-secondary"
                                 style={{ padding: '0.25rem 0.5rem', fontSize: '0.72rem', color: '#0d9488', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '3px' }}
-                                onClick={() => {
-                                  setScanMfrInitialItemId(i.id);
-                                  setShowScanMfrModal(true);
-                                }}
+                                onClick={() => handleOpenScanMfr(i.id)}
                                 title="Scan new packaging barcode"
                               >
                                 <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
@@ -14250,19 +14736,7 @@ export function App() {
                                   type="button"
                                   className="btn btn-secondary"
                                   style={{ padding: '0.2rem 0.45rem', fontSize: '0.7rem', color: '#4f46e5', fontWeight: 600, borderRadius: '4px', display: 'inline-flex', alignItems: 'center', gap: '3px' }}
-                                  onClick={async () => {
-                                    const code = '20' + Date.now().toString().slice(-10);
-                                    let sum = 0;
-                                    for (let k = 0; k < 12; k++) sum += parseInt(code[k], 10) * (k % 2 === 0 ? 1 : 3);
-                                    const fullBc = code + ((10 - (sum % 10)) % 10);
-                                    try {
-                                      await api(`/api/items/${i.id}`, { method: 'PATCH', body: JSON.stringify({ barcode: fullBc }) });
-                                      showToast(`Generated barcode for ${i.name} & saved to DB!`);
-                                      loadItems();
-                                    } catch (err: any) {
-                                      showToast(err.message || 'Failed to generate barcode');
-                                    }
-                                  }}
+                                  onClick={() => handleQuickGenerateBarcode(i)}
                                   title="Generate internal barcode"
                                 >
                                   <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
@@ -14275,10 +14749,7 @@ export function App() {
                                   type="button"
                                   className="btn btn-secondary"
                                   style={{ padding: '0.2rem 0.45rem', fontSize: '0.7rem', color: '#0d9488', fontWeight: 600, borderRadius: '4px', display: 'inline-flex', alignItems: 'center', gap: '3px' }}
-                                  onClick={() => {
-                                    setScanMfrInitialItemId(i.id);
-                                    setShowScanMfrModal(true);
-                                  }}
+                                  onClick={() => handleOpenScanMfr(i.id)}
                                   title="Scan manufacturer packaging barcode"
                                 >
                                   <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
@@ -14570,10 +15041,7 @@ export function App() {
                                         alignItems: 'center',
                                         gap: '0.25rem',
                                       }}
-                                      onClick={() => {
-                                        setScanMfrInitialItemId(i.id);
-                                        setShowScanMfrModal(true);
-                                      }}
+                                      onClick={() => handleOpenScanMfr(i.id)}
                                       title="Scan new packaging barcode"
                                     >
                                       <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
@@ -14602,19 +15070,7 @@ export function App() {
                                           alignItems: 'center',
                                           gap: '0.25rem',
                                         }}
-                                        onClick={async () => {
-                                          const code = '20' + Date.now().toString().slice(-10);
-                                          let sum = 0;
-                                          for (let k = 0; k < 12; k++) sum += parseInt(code[k], 10) * (k % 2 === 0 ? 1 : 3);
-                                          const fullBc = code + ((10 - (sum % 10)) % 10);
-                                          try {
-                                            await api(`/api/items/${i.id}`, { method: 'PATCH', body: JSON.stringify({ barcode: fullBc }) });
-                                            showToast(`Generated barcode for ${i.name} & saved to DB!`);
-                                            loadItems();
-                                          } catch (err: any) {
-                                            showToast(err.message || 'Failed to generate barcode');
-                                          }
-                                        }}
+                                        onClick={() => handleQuickGenerateBarcode(i)}
                                         title="Generate and save an internal retail barcode to database"
                                       >
                                         <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
@@ -14636,10 +15092,7 @@ export function App() {
                                           alignItems: 'center',
                                           gap: '0.25rem',
                                         }}
-                                        onClick={() => {
-                                          setScanMfrInitialItemId(i.id);
-                                          setShowScanMfrModal(true);
-                                        }}
+                                        onClick={() => handleOpenScanMfr(i.id)}
                                         title="Scan manufacturer packaging barcode"
                                       >
                                         <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
@@ -15716,6 +16169,7 @@ export function App() {
                   parties={parties}
                   invoices={invoices}
                   shop={shop}
+                  loyaltyAllowedByPlan={hasPlanFeature('loyalty')}
                   onAddCustomer={() => openAddPartyModal('customer')}
                   onEditCustomer={(p) => openEditPartyModal(p)}
                   onToggleActive={(p) => handleTogglePartyActive(p)}
@@ -16566,93 +17020,112 @@ export function App() {
             })()}
 
             {/* TAB 6: SETTINGS & BUSINESS CONFIGURATION PACKS */}
-            {user?.role !== 'cashier' && displayTab === 'settings' && (
+            {(user?.role !== 'cashier' || isDeveloperUser) && displayTab === 'settings' && (
               <div className="settings-page-wrapper">
-                {/* Single Horizontal Tab Navigation Bar: ONLY TWO TABS (General & Module Management) */}
-                <div
-                  className="mm-settings-tabs settings-nav-tabs-bar"
-                  style={{
-                    marginBottom: '1.5rem',
-                    background: '#FFFFFF',
-                    padding: '0 1.25rem',
-                    borderRadius: '12px',
-                    border: '1px solid #ECE7EC',
-                    boxShadow: '0 2px 8px rgba(0, 0, 0, 0.02)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '1.75rem',
-                  }}
-                >
-                  <button
-                    type="button"
-                    className={`mm-tab-item ${activeSettingsTab === 'General' ? 'active' : ''}`}
-                    onClick={() => setActiveSettingsTab('General')}
+                {!isDeveloperUser && (
+                  <div
+                    className="mm-settings-tabs settings-nav-tabs-bar"
+                    style={{
+                      marginBottom: '1.5rem',
+                      background: '#FFFFFF',
+                      padding: '0 1.25rem',
+                      borderRadius: '12px',
+                      border: '1px solid #ECE7EC',
+                      boxShadow: '0 2px 8px rgba(0, 0, 0, 0.02)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '1.25rem',
+                      flexWrap: 'wrap',
+                    }}
                   >
-                    General
-                  </button>
-                  {isSuperAdminUser && isDeveloperMode && (
+                    <button
+                      type="button"
+                      className={`mm-tab-item ${activeSettingsTab === 'General' ? 'active' : ''}`}
+                      onClick={() => setActiveSettingsTab('General')}
+                    >
+                      General
+                    </button>
                     <button
                       type="button"
                       className={`mm-tab-item ${activeSettingsTab === 'Payment Integrations' ? 'active' : ''}`}
                       onClick={() => setActiveSettingsTab('Payment Integrations')}
                     >
-                      <span className="dev-mode-tab-badge">
-                        <KeyRound size={12} strokeWidth={2.4} />
-                      </span>
+                      <CreditCardIcon size={14} style={{ marginRight: '5px', verticalAlign: '-2px' }} />
                       Payment Integrations
                     </button>
-                  )}
-                  {isSuperAdminUser && isDeveloperMode && (
-                    <button
-                      type="button"
-                      className={`mm-tab-item ${activeSettingsTab === 'Module Management' ? 'active' : ''}`}
-                      onClick={() => setActiveSettingsTab('Module Management')}
-                    >
-                      <span className="dev-mode-tab-badge">
-                        <KeyRound size={12} strokeWidth={2.4} />
-                      </span>
-                      Module Management
-                    </button>
-                  )}
-                  {isSuperAdminUser && !isDeveloperMode && (
-                    <button
-                      type="button"
-                      title="Developer Access (Ctrl+Shift+D)"
-                      onClick={() => setShowDevModeModal(true)}
-                      style={{
-                        marginLeft: 'auto',
-                        background: 'transparent',
-                        border: 'none',
-                        cursor: 'pointer',
-                        color: '#94a3b8',
-                        padding: '6px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '4px',
-                        fontSize: '0.75rem',
-                        transition: 'color 0.2s',
-                      }}
-                      onMouseEnter={(e) => (e.currentTarget.style.color = '#d97706')}
-                      onMouseLeave={(e) => (e.currentTarget.style.color = '#94a3b8')}
-                    >
-                      <Lock size={13} />
-                      <span style={{ fontSize: '0.72rem', fontWeight: 600 }}>Developer Access</span>
-                    </button>
-                  )}
-                </div>
+                    {isSuperAdminUser && (
+                      <button
+                        type="button"
+                        className={`mm-tab-item ${activeSettingsTab === 'Subscriptions & Plans' ? 'active' : ''}`}
+                        onClick={() => setActiveSettingsTab('Subscriptions & Plans')}
+                      >
+                        <Crown size={14} style={{ marginRight: '5px', verticalAlign: '-2px' }} />
+                        Subscriptions &amp; Plans
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {/* Content below the tabs */}
-                {isDeveloperMode && isSuperAdminUser && activeSettingsTab === 'Module Management' ? (
+                {isDeveloperUser &&
+                [
+                  'Developer Dashboard',
+                  'New Customers',
+                  'Trial Customers',
+                  'Active Customers',
+                  'Plan Management',
+                  'Payment Status',
+                  'Subscription History',
+                ].includes(activeSettingsTab) ? (
+                  <DeveloperSubscriptionPortal
+                    section={
+                      activeSettingsTab === 'New Customers'
+                        ? 'new_customers'
+                        : activeSettingsTab === 'Trial Customers'
+                        ? 'trial_customers'
+                        : activeSettingsTab === 'Active Customers'
+                        ? 'active_customers'
+                        : activeSettingsTab === 'Plan Management'
+                        ? 'plans'
+                        : activeSettingsTab === 'Payment Status'
+                        ? 'payments'
+                        : activeSettingsTab === 'Subscription History'
+                        ? 'history'
+                        : 'dashboard'
+                    }
+                    onChangeSection={(sec: DeveloperSection) => {
+                      const map: Record<DeveloperSection, string> = {
+                        dashboard: 'Developer Dashboard',
+                        new_customers: 'New Customers',
+                        trial_customers: 'Trial Customers',
+                        active_customers: 'Active Customers',
+                        plans: 'Plan Management',
+                        payments: 'Payment Status',
+                        history: 'Subscription History',
+                      };
+                      setActiveSettingsTab(map[sec]);
+                    }}
+                    showToast={showToast}
+                  />
+                ) : isSuperAdminUser && !isDeveloperUser && activeSettingsTab === 'Subscriptions & Plans' ? (
+                  <SubscriptionManagementView
+                    currentTenantId={shop?.id}
+                    isSuperAdmin={isSuperAdminUser}
+                    isDeveloper={false}
+                    onSubscriptionChanged={persistSubscription}
+                    showToast={showToast}
+                  />
+                ) : isDeveloperUser && activeSettingsTab === 'Module Management' ? (
                   <ModuleManagementView
                     onModuleAccessUpdated={(newCfg) => setModuleAccessConfig(newCfg)}
                     onNavigateTab={(tab) => setActiveTab(tab as any)}
                     onSelectSettingsTab={(tab) => setActiveSettingsTab(tab)}
-                    showToast={(msg, type) => showToast(msg, type)}
+                    showToast={showToast}
                   />
                 ) : (
                   <div>
-                    {/* Section 1: Business Profile Editor (Only in General tab) */}
-                    {activeSettingsTab === 'General' && (
+                    {/* Section 1: Business Profile Editor (Only in General tab for store admins/managers, never Developer) */}
+                    {!isDeveloperUser && activeSettingsTab === 'General' && (
                       <div className="card settings-section">
                         <div className="card-title">
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.65rem' }}>
@@ -17234,73 +17707,8 @@ export function App() {
                       </div>
                     )}
 
-                    {/* Developer Notice for Payments & Integrations (Only shown in General tab when Developer Mode is active) */}
-                    {activeSettingsTab === 'General' && isSuperAdminUser && isDeveloperMode && (
-                      <div
-                        style={{
-                          background: 'linear-gradient(135deg, rgba(245, 158, 11, 0.06), rgba(217, 119, 6, 0.02))',
-                          border: '1px solid rgba(245, 158, 11, 0.25)',
-                          borderRadius: '12px',
-                          padding: '1rem 1.25rem',
-                          marginBottom: '2rem',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '1rem',
-                          flexWrap: 'wrap',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                          <div
-                            style={{
-                              width: '34px',
-                              height: '34px',
-                              borderRadius: '8px',
-                              background: '#fef3c7',
-                              color: '#b45309',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              flexShrink: 0,
-                            }}
-                          >
-                            <KeyRound size={16} strokeWidth={2.4} />
-                          </div>
-                          <div>
-                            <div style={{ fontWeight: 700, fontSize: '0.88rem', color: '#1e293b' }}>
-                              Payment Gateways & Tenders (Developer Mode Protected)
-                            </div>
-                            <div style={{ fontSize: '0.8rem', color: '#64748b', marginTop: '2px' }}>
-                              Payment tender methods, Razorpay, Paytm, PhonePe, UPI QR, and terminal configurations are protected in Developer Mode and hidden from client view.
-                            </div>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{
-                            background: '#49364A',
-                            color: '#ffffff',
-                            padding: '0.5rem 1.1rem',
-                            borderRadius: '8px',
-                            fontSize: '0.82rem',
-                            fontWeight: 700,
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '6px',
-                            border: 'none',
-                            cursor: 'pointer',
-                          }}
-                          onClick={() => setActiveSettingsTab('Payment Integrations')}
-                        >
-                          <CreditCardIcon size={14} />
-                          Open Payment Integrations
-                        </button>
-                      </div>
-                    )}
-
-                    {/* Section: Payments & Integrations (Shop Specific) - PROTECTED: ONLY visible when Developer Mode is active & Payment Integrations tab is selected */}
-                    {isDeveloperMode && isSuperAdminUser && activeSettingsTab === 'Payment Integrations' && (
+                    {/* Section: Payments & Integrations (Shop Specific - Client Business Configuration) */}
+                    {!isDeveloperUser && activeSettingsTab === 'Payment Integrations' && (
                       <div className="card settings-section" style={{ background: '#ffffff', borderRadius: '16px', border: '1px solid var(--border)', boxShadow: '0 4px 16px rgba(49, 46, 129, 0.05)', padding: '1.75rem', marginBottom: '2rem' }}>
                         {/* Header with Title and Modern Status Badge */}
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', marginBottom: '1.25rem', paddingBottom: '1rem', borderBottom: '1px solid var(--border)' }}>
@@ -18915,6 +19323,20 @@ export function App() {
               <div className="tab-content-wrapper" style={{ padding: '1.5rem' }}>
                 <GstFilingHistoryView key={selectedBranchScope} onNavigate={(tab) => setActiveTab(tab as any)} />
               </div>
+            )}
+
+            {user?.role !== 'cashier' && displayTab === 'subscription' && (
+              <div className="tab-content-wrapper" style={{ padding: '1.5rem' }}>
+                <SubscriptionManagementView
+                  currentTenantId={shop?.id}
+                  isSuperAdmin={isSuperAdminUser}
+                  isDeveloper={isDeveloperUser}
+                  onSubscriptionChanged={persistSubscription}
+                  showToast={showToast}
+                />
+              </div>
+            )}
+              </>
             )}
           </div>
         </main>
@@ -26688,6 +27110,24 @@ export function App() {
           }}
         />
 
+        {/* + NON-INVENTORY TEMPORARY PRODUCT MODAL */}
+        <TemporaryProductModal
+          isOpen={showTempProductModal}
+          onClose={() => setShowTempProductModal(false)}
+          onAdd={handleAddTemporaryProducts}
+        />
+
+        {/* LATE SALE ENTRY MODAL */}
+        <LateSaleModal
+          isOpen={showLateSaleModal}
+          initialDate={lateSaleMode?.businessDate}
+          onClose={() => setShowLateSaleModal(false)}
+          onConfirm={(businessDate, reason) => {
+            setLateSaleMode({ active: true, businessDate, reason });
+            showToast(`Late Sale Mode enabled for ${businessDate}.`);
+          }}
+        />
+
         {/* Super Admin & Store Manager Logout Confirmation Dialog */}
         <ConfirmModal
           isOpen={showLogoutConfirmModal}
@@ -26738,7 +27178,7 @@ export function App() {
           onSuccess={() => {
             setIsDeveloperMode(true);
             setActiveTab('settings');
-            setActiveSettingsTab('Payment Integrations');
+            setActiveSettingsTab('Developer Dashboard');
           }}
           showToast={(msg, type) => showToast(msg, type)}
         />

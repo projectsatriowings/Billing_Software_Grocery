@@ -1,4 +1,4 @@
-import { requirePerm } from '../auth.ts';
+import { requireFeature, requirePerm } from '../auth.ts';
 import { bad, conflict, notFound, V, type Router, type Ctx } from '../http.ts';
 import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
@@ -338,8 +338,8 @@ export function registerItems(r: Router) {
     };
   };
 
-  r.get('/api/items/generate-barcode', requirePerm('items.write'), generateBarcodeHandler);
-  r.post('/api/items/generate-barcode', requirePerm('items.write'), generateBarcodeHandler);
+  r.get('/api/items/generate-barcode', requireFeature('barcode_management'), requirePerm('items.write'), generateBarcodeHandler);
+  r.post('/api/items/generate-barcode', requireFeature('barcode_management'), requirePerm('items.write'), generateBarcodeHandler);
 
   // Validate / duplicate-check barcode for a branch
   r.get('/api/items/check-barcode', requirePerm('items.view'), async (ctx) => {
@@ -823,7 +823,7 @@ export function registerItems(r: Router) {
   });
 
   // Get all registered barcodes for an item
-  r.get('/api/items/:id/barcodes', requirePerm('items.view'), async (ctx) => {
+  r.get('/api/items/:id/barcodes', requireFeature('barcode_management'), requirePerm('items.view'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const scope = await resolveBranchScope(ctx);
     let targetBranch: { id: string; name: string; code: string } | null = null;
@@ -865,7 +865,7 @@ export function registerItems(r: Router) {
   });
 
   // Add a new barcode (INTERNAL or MANUFACTURER) to an existing product
-  r.post('/api/items/:id/barcodes', requirePerm('items.write'), async (ctx) => {
+  r.post('/api/items/:id/barcodes', requireFeature('barcode_management'), requirePerm('items.write'), async (ctx) => {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
     const scope = await resolveBranchScope(ctx);

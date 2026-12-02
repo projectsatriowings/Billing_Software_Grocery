@@ -17,6 +17,7 @@ import {
 import { parseEmail, parseShopFields, shopView } from '../shopFields.ts';
 import { j } from '../db/index.ts';
 import { enqueuePasswordResetLinkEmail, getMailerConfig } from '../services/mailer.ts';
+import { ensureTenantSubscriptionRow, getTenantSubscription } from '../services/subscriptionService.ts';
 
 export const permsFor = (role: Role): Perm[] => (Object.keys(PERMS) as Perm[]).filter((p) => (PERMS[p] as readonly Role[]).includes(role));
 export const userView = (u: any) => {
@@ -78,6 +79,15 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
           [tenantId, shop.name, shop.businessType, shop.gstin, shop.stateCode, shop.address, shop.phone, shop.upiId, shop.invoicePrefix, shop.language, j(shop.locations)],
         );
         await q.exec(`INSERT INTO users (id, tenant_id, name, email, password_hash, role, last_login_at) VALUES (?, ?, ?, ?, ?, 'owner', now())`, [userId, tenantId, ownerName, email, passwordHash]);
+        await ensureTenantSubscriptionRow(q, tenantId, {
+          customerUserId: userId,
+          activatedBy: userId,
+          activatedByName: ownerName,
+          defaultPlanCode: b.planCode ? String(b.planCode).toUpperCase() : 'STANDARD',
+          status: b.startTrial === true ? 'trial' : 'new',
+          paymentStatus: b.startTrial === true ? 'trial' : 'pending',
+          days: b.startTrial === true ? 14 : 30,
+        });
         await audit(q, ctx, { action: 'shop.create', entity: 'tenant', entityId: tenantId, tenantId, userId, userName: ownerName, detail: { name: shop.name, businessType: shop.businessType } });
       });
     } catch (e: any) {
@@ -85,7 +95,8 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
       throw e;
     }
     const tenant = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [tenantId]);
-    return { token: issueToken({ id: userId, tenantId, passwordHash }), user: { id: userId, name: ownerName, email, role: 'owner' as Role }, shop: shopView(tenant), perms: permsFor('owner') };
+    const subscription = await getTenantSubscription(ctx.db, tenantId, { skipCache: true });
+    return { token: issueToken({ id: userId, tenantId, passwordHash }), user: { id: userId, name: ownerName, email, role: 'owner' as Role }, shop: shopView(tenant), perms: permsFor('owner'), subscription };
   });
 
   r.post('/api/auth/login', async (ctx) => {
@@ -160,14 +171,16 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
 
     await audit(ctx.db, ctx, { action: 'auth.login', entity: 'user', entityId: u.id, tenantId: u.tenantId, userId: u.id, userName: u.name });
     const shop = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId]);
+    const subscription = await getTenantSubscription(ctx.db, u.tenantId, { skipCache: true });
     const uv = userView(u);
-    return { token: issueToken(u), user: uv, shop: shopView(shop), perms: permsFor(u.role), role: uv.role, branchId: uv.branchId };
+    return { token: issueToken(u), user: uv, shop: shopView(shop), perms: permsFor(u.role), role: uv.role, isDeveloper: u.role === 'developer', branchId: uv.branchId, subscription };
   });
 
   r.get('/api/auth/me', requireUser, async (ctx) => {
     const shop = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [ctx.user!.tenantId]);
+    const subscription = await getTenantSubscription(ctx.db, ctx.user!.tenantId, { skipCache: true });
     const uv = userView(ctx.user);
-    return { user: uv, shop: shopView(shop), perms: permsFor(ctx.user!.role), role: uv.role, branchId: uv.branchId };
+    return { user: uv, shop: shopView(shop), perms: permsFor(ctx.user!.role), role: uv.role, isDeveloper: ctx.user!.role === 'developer', branchId: uv.branchId, subscription };
   });
 
   // Tokens are stateless: the browser simply forgets its token. Recorded so the audit trail shows sign-outs.
@@ -247,6 +260,7 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
 
     const token = issueToken(u);
     const shop = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId]);
+    const subscription = await getTenantSubscription(ctx.db, u.tenantId, { skipCache: true });
     const uv = userView(u);
     return {
       token,
@@ -255,6 +269,7 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
       perms: permsFor(u.role),
       role: uv.role,
       branchId: uv.branchId,
+      subscription,
     };
   });
 
@@ -384,7 +399,8 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
     );
     if (!u) throw new HttpError(404, 'NOT_FOUND', 'Demo business account not found');
     const shop = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId]);
-    return { token: issueToken(u), user: userView(u), shop: shopView(shop), perms: permsFor(u.role) };
+    const subscription = await getTenantSubscription(ctx.db, u.tenantId, { skipCache: true });
+    return { token: issueToken(u), user: userView(u), shop: shopView(shop), perms: permsFor(u.role), subscription };
   });
 
   // Return ONLY the businesses belonging to the current authenticated user
@@ -436,6 +452,7 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
       throw new HttpError(403, 'FORBIDDEN', 'Access denied: You do not have permission to access this business.');
     }
     const shop = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId]);
-    return { token: issueToken(u), user: userView(u), shop: shopView(shop), perms: permsFor(u.role) };
+    const subscription = await getTenantSubscription(ctx.db, u.tenantId, { skipCache: true });
+    return { token: issueToken(u), user: userView(u), shop: shopView(shop), perms: permsFor(u.role), subscription };
   });
 }

@@ -1,4 +1,4 @@
-import { requirePerm } from '../auth.ts';
+import { requireFeature, requirePerm } from '../auth.ts';
 import { bad, conflict, notFound, V, type Router } from '../http.ts';
 import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
@@ -73,8 +73,8 @@ export function registerWholesaleCustomers(r: Router) {
     return { customers: rows.map(mapWholesaleCustomerRow) };
   };
 
-  r.get('/api/wholesale/customers', requirePerm('parties.view'), listHandler);
-  r.get('/api/wholesale-customers', requirePerm('parties.view'), listHandler);
+  r.get('/api/wholesale/customers', requireFeature('wholesale'), requirePerm('parties.view'), listHandler);
+  r.get('/api/wholesale-customers', requireFeature('wholesale'), requirePerm('parties.view'), listHandler);
 
   // GET /api/wholesale/customers/:id
   const getHandler = async (ctx: any) => {
@@ -94,8 +94,8 @@ export function registerWholesaleCustomers(r: Router) {
     return { customer: mapWholesaleCustomerRow(row) };
   };
 
-  r.get('/api/wholesale/customers/:id', requirePerm('parties.view'), getHandler);
-  r.get('/api/wholesale-customers/:id', requirePerm('parties.view'), getHandler);
+  r.get('/api/wholesale/customers/:id', requireFeature('wholesale'), requirePerm('parties.view'), getHandler);
+  r.get('/api/wholesale-customers/:id', requireFeature('wholesale'), requirePerm('parties.view'), getHandler);
 
   // POST /api/wholesale/customers
   const createHandler = async (ctx: any) => {
@@ -193,8 +193,8 @@ export function registerWholesaleCustomers(r: Router) {
     return { customer: mapWholesaleCustomerRow(created) };
   };
 
-  r.post('/api/wholesale/customers', requirePerm('parties.write'), createHandler);
-  r.post('/api/wholesale-customers', requirePerm('parties.write'), createHandler);
+  r.post('/api/wholesale/customers', requireFeature('wholesale'), requirePerm('parties.write'), createHandler);
+  r.post('/api/wholesale-customers', requireFeature('wholesale'), requirePerm('parties.write'), createHandler);
 
   // PUT /api/wholesale/customers/:id
   const updateHandler = async (ctx: any) => {
@@ -316,8 +316,8 @@ export function registerWholesaleCustomers(r: Router) {
     return { customer: mapWholesaleCustomerRow(updated) };
   };
 
-  r.put('/api/wholesale/customers/:id', requirePerm('parties.write'), updateHandler);
-  r.put('/api/wholesale-customers/:id', requirePerm('parties.write'), updateHandler);
+  r.put('/api/wholesale/customers/:id', requireFeature('wholesale'), requirePerm('parties.write'), updateHandler);
+  r.put('/api/wholesale-customers/:id', requireFeature('wholesale'), requirePerm('parties.write'), updateHandler);
 
   // DELETE /api/wholesale/customers/:id
   const deleteHandler = async (ctx: any) => {
@@ -357,6 +357,6 @@ export function registerWholesaleCustomers(r: Router) {
     return { ok: true, deleted: true, softDeleted: Boolean(hasInvoices) };
   };
 
-  r.delete('/api/wholesale/customers/:id', requirePerm('parties.write'), deleteHandler);
-  r.delete('/api/wholesale-customers/:id', requirePerm('parties.write'), deleteHandler);
+  r.delete('/api/wholesale/customers/:id', requireFeature('wholesale'), requirePerm('parties.write'), deleteHandler);
+  r.delete('/api/wholesale-customers/:id', requireFeature('wholesale'), requirePerm('parties.write'), deleteHandler);
 }

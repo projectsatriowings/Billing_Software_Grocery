@@ -53,6 +53,8 @@ export const env = {
   jwtSecret,
   jwtTtlSeconds: Number(process.env.JWT_TTL_SECONDS ?? 60 * 60 * 24 * 7),
   developerPasscode: process.env.DEVELOPER_PASSCODE || 'dev@superadmin',
+  developerEmail: process.env.DEVELOPER_EMAIL || 'developer@billing.local',
+  developerPassword: process.env.DEVELOPER_PASSWORD || 'Password123!',
   /** Public base URL used in WhatsApp links. Falls back to the request host. */
   publicUrl: (process.env.PUBLIC_URL ?? '').replace(/\/$/, ''),
   staticDir: process.env.STATIC_DIR ?? 'client/dist',

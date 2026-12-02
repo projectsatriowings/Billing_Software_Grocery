@@ -700,6 +700,23 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
                         {inv.status === 'voided' && (
                           <span className="invoices-tag-voided">VOID</span>
                         )}
+                        {inv.isLateSale && (
+                          <span
+                            title={inv.lateSaleReason ? `Late Sale (${inv.bdate}): ${inv.lateSaleReason}` : `Late Sale Entry for ${inv.bdate}`}
+                            style={{
+                              background: '#fef3c7',
+                              color: '#92400e',
+                              border: '1px solid #fcd34d',
+                              padding: '1px 5px',
+                              borderRadius: '4px',
+                              fontSize: '0.65rem',
+                              fontWeight: 800,
+                              letterSpacing: '0.2px',
+                            }}
+                          >
+                            LATE SALE
+                          </span>
+                        )}
                         <span className="invoices-branch-tag">
                           <Building2Icon size={11} style={{ color: 'var(--primary, #0F766E)' }} />
                           <span>{branchCode}</span>
@@ -707,20 +724,36 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
                       </div>
 
                       <div className="invoices-m-datetime">
-                        <span className="invoices-date-text">
-                          {new Date(inv.createdAt).toLocaleDateString('en-IN', {
-                            day: 'numeric',
-                            month: 'short',
-                            year: 'numeric',
-                          })}
-                        </span>
-                        <span className="invoices-time-text">
-                          {new Date(inv.createdAt).toLocaleTimeString('en-IN', {
-                            hour: 'numeric',
-                            minute: '2-digit',
-                            hour12: true,
-                          })}
-                        </span>
+                        {inv.isLateSale ? (
+                          <>
+                            <span className="invoices-date-text" style={{ color: '#92400e', fontWeight: 700 }}>
+                              B-Date: {inv.bdate}
+                            </span>
+                            <span className="invoices-time-text" title="Actual Entry Date">
+                              Entry: {new Date(inv.lateSaleEntryAt || inv.createdAt).toLocaleDateString('en-IN', {
+                                day: 'numeric',
+                                month: 'short',
+                              })}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="invoices-date-text">
+                              {new Date(inv.createdAt).toLocaleDateString('en-IN', {
+                                day: 'numeric',
+                                month: 'short',
+                                year: 'numeric',
+                              })}
+                            </span>
+                            <span className="invoices-time-text">
+                              {new Date(inv.createdAt).toLocaleTimeString('en-IN', {
+                                hour: 'numeric',
+                                minute: '2-digit',
+                                hour12: true,
+                              })}
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
 
@@ -864,6 +897,23 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
                           {inv.status === 'voided' && (
                             <span className="invoices-tag-voided">VOID</span>
                           )}
+                          {inv.isLateSale && (
+                            <span
+                              title={inv.lateSaleReason ? `Late Sale (${inv.bdate}): ${inv.lateSaleReason}` : `Late Sale Entry for ${inv.bdate}`}
+                              style={{
+                                background: '#fef3c7',
+                                color: '#92400e',
+                                border: '1px solid #fcd34d',
+                                padding: '1px 5px',
+                                borderRadius: '4px',
+                                fontSize: '0.65rem',
+                                fontWeight: 800,
+                                letterSpacing: '0.2px',
+                              }}
+                            >
+                              LATE SALE
+                            </span>
+                          )}
                         </div>
                       </td>
 
@@ -882,20 +932,37 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
                       {/* Date & Time */}
                       <td>
                         <div className="invoices-datetime-wrap">
-                          <span className="invoices-date-text">
-                            {new Date(inv.createdAt).toLocaleDateString('en-IN', {
-                              day: 'numeric',
-                              month: 'short',
-                              year: 'numeric',
-                            })}
-                          </span>
-                          <span className="invoices-time-text">
-                            {new Date(inv.createdAt).toLocaleTimeString('en-IN', {
-                              hour: 'numeric',
-                              minute: '2-digit',
-                              hour12: true,
-                            })}
-                          </span>
+                          {inv.isLateSale ? (
+                            <>
+                              <span className="invoices-date-text" style={{ color: '#92400e', fontWeight: 700 }}>
+                                B-Date: {inv.bdate}
+                              </span>
+                              <span className="invoices-time-text" title="Actual Entry Timestamp">
+                                Entry: {new Date(inv.lateSaleEntryAt || inv.createdAt).toLocaleDateString('en-IN', {
+                                  day: 'numeric',
+                                  month: 'short',
+                                  year: 'numeric',
+                                })}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="invoices-date-text">
+                                {new Date(inv.createdAt).toLocaleDateString('en-IN', {
+                                  day: 'numeric',
+                                  month: 'short',
+                                  year: 'numeric',
+                                })}
+                              </span>
+                              <span className="invoices-time-text">
+                                {new Date(inv.createdAt).toLocaleTimeString('en-IN', {
+                                  hour: 'numeric',
+                                  minute: '2-digit',
+                                  hour12: true,
+                                })}
+                              </span>
+                            </>
+                          )}
                         </div>
                       </td>
 

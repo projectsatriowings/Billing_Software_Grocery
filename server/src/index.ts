@@ -6,6 +6,7 @@ import { env } from './env.ts'; // must be first: it loads .env before anything 
 import { connectDb, migrate } from './db/index.ts';
 import { createApp } from './app.ts';
 import { verifyMailer } from './services/mailer.ts';
+import { ensureDeveloperPlatformAccount } from './services/subscriptionService.ts';
 
 // Guard process against unhandled socket resets (e.g. ECONNRESET on idle postgres connection drops)
 process.on('uncaughtException', (err: any) => {
@@ -24,6 +25,7 @@ async function main() {
   const db = await connectDb();
   const applied = await migrate(db);
   if (applied.length) console.log(JSON.stringify({ level: 'info', msg: 'migrations applied', versions: applied }));
+  await ensureDeveloperPlatformAccount(db).catch((err) => console.warn('[DeveloperSeed] Error:', err?.message));
 
   const staticDir = fs.existsSync(env.staticDir) ? env.staticDir : undefined;
   const app = createApp(db, { secret: env.jwtSecret, ttlSeconds: env.jwtTtlSeconds, staticDir });

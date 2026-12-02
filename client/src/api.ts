@@ -1,6 +1,16 @@
 // Typed client API wrapper for Adaptive Billing Platform
 import type { StockTransfer, StockTransferLine, CreateStockTransferInput, StockMove } from '../../shared/types.ts';
 import type { RoleModuleAccessConfig } from '../../shared/modules.ts';
+import type {
+  BillingCycle,
+  FeatureKey,
+  PlanFeatureMap,
+  PlanFeatureMeta,
+  SubscriptionPaymentStatus,
+  SubscriptionPlan,
+  SubscriptionStatus,
+  TenantSubscriptionInfo,
+} from '../../shared/plans.ts';
 
 export const getToken = (): string =>
   sessionStorage.getItem('billing_token') || sessionStorage.getItem('token') ||
@@ -138,6 +148,22 @@ export async function api<T = any>(path: string, options: RequestInit = {}): Pro
   if (res.status === 403 && (data?.code === 'DEVELOPER_TOKEN_EXPIRED' || data?.error?.code === 'DEVELOPER_TOKEN_EXPIRED' || data?.code === 'DEVELOPER_MODE_REQUIRED')) {
     clearDeveloperToken();
     window.dispatchEvent(new CustomEvent('developer_mode_locked'));
+  }
+
+  const errCode = data?.code || data?.error?.code;
+  if (
+    res.status === 403 &&
+    (errCode === 'SUBSCRIPTION_EXPIRED' || errCode === 'SUBSCRIPTION_SUSPENDED' || errCode === 'PLAN_FEATURE_RESTRICTED')
+  ) {
+    window.dispatchEvent(
+      new CustomEvent('subscription_restricted', {
+        detail: {
+          code: errCode,
+          message: data?.error?.message || data?.message,
+          details: data?.error?.details || data?.details,
+        },
+      })
+    );
   }
 
   if (!res.ok) {
@@ -522,6 +548,9 @@ export interface Invoice {
   invoiceType?: 'retail' | 'wholesale';
   profileSnapshot?: Record<string, any> | null;
   custom?: Record<string, any>;
+  isLateSale?: boolean;
+  lateSaleReason?: string | null;
+  lateSaleEntryAt?: string | null;
 }
 
 export interface ReturnInfoLine {
@@ -1539,6 +1568,9 @@ export interface BulkImportResult {
   purchaseNumber?: string | null;
   supplierId?: string | null;
   supplierName?: string | null;
+  supplierInvoiceNumber?: string | null;
+  reconciledCount?: number;
+  reconciledQty?: number;
   totalRows: number;
   created: number;
   restocked: number;
@@ -1552,6 +1584,11 @@ export const bulkImportItems = (
   importBatchId?: string,
   branchId?: string | null,
   supplierId?: string | null,
+  options?: {
+    supplierInvoiceNumber?: string | null;
+    gstAmountMinor?: number | null;
+    purchaseDate?: string | null;
+  },
 ) =>
   api<BulkImportResult>('/api/items/bulk-import', {
     method: 'POST',
@@ -1560,8 +1597,48 @@ export const bulkImportItems = (
       importBatchId,
       branchId: branchId || undefined,
       supplierId: supplierId || undefined,
+      supplierInvoiceNumber: options?.supplierInvoiceNumber || undefined,
+      gstAmountMinor: options?.gstAmountMinor ?? undefined,
+      purchaseDate: options?.purchaseDate || undefined,
     }),
   });
+
+export interface PendingTemporarySale {
+  id: string;
+  invoiceId: string;
+  invoiceLineId: string;
+  invoiceNumber: string;
+  invoiceBdate: string;
+  supplierInvoiceNumber: string;
+  productName: string;
+  normalizedName: string;
+  unit: string;
+  sellingPriceMinor: number;
+  soldQuantity: number;
+  soldQtyMilli: number;
+  reconciledQuantity: number;
+  remainingQuantity: number;
+  remainingQtyMilli: number;
+  reconciliationStatus: 'pending' | 'partially_reconciled' | 'reconciled';
+  createdAt: string;
+}
+
+export const fetchPendingTemporarySales = (supplierInvoiceNumber?: string) => {
+  const qs = supplierInvoiceNumber
+    ? `?supplierInvoiceNumber=${encodeURIComponent(supplierInvoiceNumber.trim().toUpperCase())}`
+    : '';
+  return api<{
+    success: boolean;
+    pendingSales: PendingTemporarySale[];
+    summary: { totalPendingCount: number; totalRemainingQty: number };
+  }>(`/api/temporary-sales/pending${qs}`);
+};
+
+export const fetchClosedBusinessDates = () =>
+  api<{
+    success: boolean;
+    closedDates: Array<{ bdate: string; status: string; branchId: string }>;
+  }>('/api/day-closing/closed-dates');
 
 export const generateInternalBarcodeApi = (branchId?: string) =>
   api<{ barcode: string; barcodeType: string; branchId: string | null }>(
@@ -3386,6 +3463,259 @@ export async function checkDeveloperStatus(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+// ============================================================================
+// Subscription Plans & Customer Subscription Management API
+// ============================================================================
+
+export type {
+  SubscriptionPlan,
+  TenantSubscriptionInfo,
+  FeatureKey,
+  PlanFeatureMap,
+  PlanFeatureMeta,
+  BillingCycle,
+  SubscriptionStatus,
+  SubscriptionPaymentStatus,
+};
+
+export interface AdminCustomerSubscriptionRow extends TenantSubscriptionInfo {
+  businessType?: string;
+  phone?: string | null;
+  gstin?: string | null;
+  usersCount: number;
+  branchesCount: number;
+}
+
+export async function fetchActivePlans() {
+  return api<{ success: boolean; plans: SubscriptionPlan[]; featureCatalog: PlanFeatureMeta[] }>(
+    '/api/subscription/plans'
+  );
+}
+
+export async function fetchMySubscription() {
+  return api<{ success: boolean; subscription: TenantSubscriptionInfo; featureCatalog: PlanFeatureMeta[] }>(
+    '/api/subscription/me'
+  );
+}
+
+export async function renewMySubscription(payload: {
+  planId?: string;
+  planCode?: string;
+  billingCycle?: BillingCycle;
+  paymentRef?: string;
+  notes?: string;
+}) {
+  return api<{ success: boolean; subscription: TenantSubscriptionInfo; message: string }>(
+    '/api/subscription/me/renew',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function fetchAdminPlans() {
+  return api<{ success: boolean; plans: SubscriptionPlan[]; featureCatalog: PlanFeatureMeta[] }>(
+    '/api/admin/plans'
+  );
+}
+
+export async function createAdminPlan(payload: Partial<SubscriptionPlan>) {
+  return api<{ success: boolean; plan: SubscriptionPlan }>('/api/admin/plans', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateAdminPlan(planId: string, payload: Partial<SubscriptionPlan>) {
+  return api<{ success: boolean; plan: SubscriptionPlan }>(`/api/admin/plans/${encodeURIComponent(planId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function toggleAdminPlanStatus(planId: string, active: boolean) {
+  return api<{ success: boolean; plan: SubscriptionPlan }>(`/api/admin/plans/${encodeURIComponent(planId)}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify({ active }),
+  });
+}
+
+export interface GlobalSubscriptionHistoryRow {
+  id: string;
+  subscriptionId: string;
+  tenantId: string;
+  customerUserId?: string | null;
+  tenantName?: string | null;
+  customerName?: string | null;
+  customerEmail?: string | null;
+  phone?: string | null;
+  action: string;
+  previousPlanId?: string | null;
+  previousPlanName?: string | null;
+  previousPlanCode?: string | null;
+  newPlanId?: string | null;
+  newPlanName?: string | null;
+  newPlanCode?: string | null;
+  previousStatus?: string | null;
+  newStatus?: string | null;
+  billingCycle?: string | null;
+  amountMinor: number;
+  paymentStatus: string;
+  paymentRef?: string | null;
+  startDate?: string | null;
+  expiryDate?: string | null;
+  performedBy?: string | null;
+  performedByName?: string | null;
+  notes?: string | null;
+  createdAt: string;
+}
+
+export async function fetchAdminSubscriptions(params?: {
+  q?: string;
+  status?: string;
+  planCode?: string;
+  paymentStatus?: string;
+}) {
+  const qs = new URLSearchParams();
+  if (params?.q) qs.set('q', params.q);
+  if (params?.status && params.status !== 'all') qs.set('status', params.status);
+  if (params?.planCode && params.planCode !== 'ALL') qs.set('planCode', params.planCode);
+  if (params?.paymentStatus && params.paymentStatus !== 'all') qs.set('paymentStatus', params.paymentStatus);
+  const query = qs.toString();
+  return api<{
+    success: boolean;
+    subscriptions: AdminCustomerSubscriptionRow[];
+    plans: SubscriptionPlan[];
+    featureCatalog: PlanFeatureMeta[];
+  }>(`/api/admin/subscriptions${query ? `?${query}` : ''}`);
+}
+
+export async function fetchAdminSubscriptionHistory(params?: {
+  q?: string;
+  action?: string;
+  paymentStatus?: string;
+  tenantId?: string;
+  limit?: number;
+}) {
+  const qs = new URLSearchParams();
+  if (params?.q) qs.set('q', params.q);
+  if (params?.action && params.action !== 'all') qs.set('action', params.action);
+  if (params?.paymentStatus && params.paymentStatus !== 'all') qs.set('paymentStatus', params.paymentStatus);
+  if (params?.tenantId) qs.set('tenantId', params.tenantId);
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const query = qs.toString();
+  return api<{ success: boolean; history: GlobalSubscriptionHistoryRow[] }>(
+    `/api/admin/subscription-history${query ? `?${query}` : ''}`
+  );
+}
+
+export async function manageCustomerTrial(
+  tenantId: string,
+  payload?: {
+    action?: 'start_trial' | 'extend_trial' | 'manage_trial';
+    planCode?: string;
+    startDate?: string;
+    expiryDate?: string;
+    durationDays?: number;
+    notes?: string;
+  }
+) {
+  return api<{ success: boolean; subscription: TenantSubscriptionInfo }>(
+    `/api/admin/subscriptions/${encodeURIComponent(tenantId)}/trial`,
+    { method: 'POST', body: JSON.stringify(payload ?? {}) }
+  );
+}
+
+export async function fetchAdminSubscriptionDetail(tenantId: string) {
+  return api<{ success: boolean; subscription: TenantSubscriptionInfo }>(
+    `/api/admin/subscriptions/${encodeURIComponent(tenantId)}`
+  );
+}
+
+export async function updateAdminSubscription(
+  tenantId: string,
+  payload: {
+    action?: string;
+    planId?: string;
+    planCode?: string;
+    billingCycle?: BillingCycle;
+    startDate?: string;
+    expiryDate?: string;
+    durationDays?: number;
+    status?: SubscriptionStatus;
+    paymentStatus?: SubscriptionPaymentStatus;
+    amountMinor?: number;
+    paymentRef?: string;
+    notes?: string;
+  }
+) {
+  return api<{ success: boolean; subscription: TenantSubscriptionInfo; message: string }>(
+    `/api/admin/subscriptions/${encodeURIComponent(tenantId)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function activateAdminSubscription(tenantId: string, payload?: Record<string, unknown>) {
+  return api<{ success: boolean; subscription: TenantSubscriptionInfo }>(
+    `/api/admin/subscriptions/${encodeURIComponent(tenantId)}/activate`,
+    { method: 'POST', body: JSON.stringify(payload ?? {}) }
+  );
+}
+
+export async function renewAdminSubscription(tenantId: string, payload?: Record<string, unknown>) {
+  return api<{ success: boolean; subscription: TenantSubscriptionInfo }>(
+    `/api/admin/subscriptions/${encodeURIComponent(tenantId)}/renew`,
+    { method: 'POST', body: JSON.stringify(payload ?? {}) }
+  );
+}
+
+export async function suspendAdminSubscription(tenantId: string, payload?: Record<string, unknown>) {
+  return api<{ success: boolean; subscription: TenantSubscriptionInfo }>(
+    `/api/admin/subscriptions/${encodeURIComponent(tenantId)}/suspend`,
+    { method: 'POST', body: JSON.stringify(payload ?? {}) }
+  );
+}
+
+export async function updateAdminCustomerModules(
+  tenantId: string,
+  payload: {
+    moduleOverrides?: Partial<Record<FeatureKey, boolean | null>>;
+    resetToPlanDefaults?: boolean;
+    notes?: string;
+  }
+) {
+  return api<{ success: boolean; subscription: TenantSubscriptionInfo; message: string }>(
+    `/api/admin/subscriptions/${encodeURIComponent(tenantId)}/modules`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function fetchAdminCustomerRoleModules(tenantId: string) {
+  return api<{ success: boolean; tenantId: string; access: RoleModuleAccessConfig }>(
+    `/api/admin/subscriptions/${encodeURIComponent(tenantId)}/role-modules`
+  );
+}
+
+export async function updateAdminCustomerRoleModules(
+  tenantId: string,
+  payload: { access?: RoleModuleAccessConfig; changes?: ModuleAccessChangeItem[] }
+) {
+  return api<{ success: boolean; message: string; access: RoleModuleAccessConfig; updatedCount: number }>(
+    `/api/admin/subscriptions/${encodeURIComponent(tenantId)}/role-modules`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }
+  );
 }
 
 

@@ -8,6 +8,8 @@ import {
   DEFAULT_ROLE_MODULE_ACCESS,
   type RoleModuleAccessConfig,
 } from '../../../shared/modules.ts';
+import { isModuleAllowedBySubscription } from '../../../shared/plans.ts';
+import { getTenantSubscription } from '../services/subscriptionService.ts';
 
 // In-memory cache for fast module authorization checks (5-minute TTL, invalidated on update)
 const accessCache = new Map<string, { config: RoleModuleAccessConfig; timestamp: number }>();
@@ -47,8 +49,9 @@ export async function getTenantModuleAccess(
     console.warn('[ModuleManagement] Falling back to default role access:', (err as any)?.message);
   }
 
-  // Super Admin Settings is PERMANENTLY locked on
+  // Super Admin Settings & Core POS Billing are ALWAYS protected on
   result.owner.settings = true;
+  result.owner.pos = true;
 
   accessCache.set(tenantId, { config: result, timestamp: now });
   return result;
@@ -65,6 +68,21 @@ export function invalidateModuleAccessCache(tenantId: string) {
 export function requireModule(moduleKey: string): Handler {
   return async (ctx) => {
     if (!ctx.user) throw forbidden('Authentication required');
+
+    if (ctx.user.role === 'developer') return;
+
+    // Enforce subscription-plan permission first for all business users
+    const subscription = await getTenantSubscription(ctx.db, ctx.user.tenantId);
+    if (!isModuleAllowedBySubscription(subscription, moduleKey)) {
+      throw forbidden(
+        subscription.isExpired
+          ? 'Your subscription has expired. Please renew your plan to continue.'
+          : 'This module is not included in your current subscription plan. Please upgrade.',
+        subscription.isExpired ? 'SUBSCRIPTION_EXPIRED' : 'PLAN_FEATURE_RESTRICTED',
+        { module: moduleKey, currentPlan: subscription.planCode }
+      );
+    }
+
     const isSuperAdmin = ctx.user.role === 'owner' || String(ctx.user.role).toUpperCase() === 'SUPER_ADMIN';
 
     // Super Admin always has access to Settings
@@ -97,7 +115,7 @@ export function requireModule(moduleKey: string): Handler {
 }
 
 export function registerModuleManagement(r: Router, tokens: { secret: string }) {
-  // 1. GET /api/module-access - Load current configuration for tenant
+  // 1. GET /api/module-access - Load current role module access configuration for caller's tenant
   r.get('/api/module-access', requireUser, async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const config = await getTenantModuleAccess(ctx.db, tenantId);
@@ -107,28 +125,36 @@ export function registerModuleManagement(r: Router, tokens: { secret: string }) 
     };
   });
 
-  // 2. PUT /api/module-access - Save module access configuration (Developer Mode REQUIRED)
-  r.put('/api/module-access', requireUser, requireDeveloperMode(tokens), async (ctx) => {
-    const user = ctx.user!;
-    const isSuperAdmin = user.role === 'owner' || String(user.role).toUpperCase() === 'SUPER_ADMIN';
-
-    if (!isSuperAdmin) {
-      throw forbidden('Only Super Admin with Developer Mode can manage module access permissions.', 'SUPER_ADMIN_REQUIRED');
+  // 1b. GET /api/admin/subscriptions/:tenantId/role-modules - Developer reads Admin & Store Manager role config for a specific customer
+  r.get('/api/admin/subscriptions/:tenantId/role-modules', requireUser, async (ctx) => {
+    if (ctx.user!.role !== 'developer') {
+      throw forbidden('Only the authenticated Developer account can inspect customer role module configuration.', 'DEVELOPER_REQUIRED');
     }
+    const targetTenantId = ctx.params.tenantId;
+    const config = await getTenantModuleAccess(ctx.db, targetTenantId);
+    return {
+      success: true,
+      tenantId: targetTenantId,
+      access: config,
+    };
+  });
 
-    const body = ctx.body as {
+  // Shared scoped saver for role_module_access (completely separate from customer_subscriptions & subscription_plans)
+  const applyRoleModuleUpdates = async (
+    ctx: any,
+    tenantId: string,
+    body: {
       access?: RoleModuleAccessConfig;
       changes?: Array<{ role: 'owner' | 'manager' | 'cashier'; moduleKey: string; enabled: boolean }>;
-    };
-
+    }
+  ) => {
+    const user = ctx.user!;
     if (!body || typeof body !== 'object') {
       throw bad('Invalid configuration payload provided.', 'INVALID_PAYLOAD');
     }
 
-    const tenantId = user.tenantId;
     const currentConfig = await getTenantModuleAccess(ctx.db, tenantId);
 
-    // Collect all requested changes to evaluate (only Super Admin and Store Manager)
     const candidateChanges: Array<{
       role: 'owner' | 'manager';
       moduleKey: string;
@@ -165,7 +191,6 @@ export function registerModuleManagement(r: Router, tokens: { secret: string }) 
       throw bad('Payload must provide either "changes" array or "access" object.', 'INVALID_PAYLOAD');
     }
 
-    // Validate mandatory locks and filter only items that actually changed compared to currentConfig
     const toUpdate: Array<{
       role: 'owner' | 'manager';
       moduleKey: string;
@@ -175,15 +200,17 @@ export function registerModuleManagement(r: Router, tokens: { secret: string }) 
     const seen = new Set<string>();
 
     for (const ch of candidateChanges) {
-      // Super Admin Settings cannot be disabled
       if (ch.role === 'owner' && ch.moduleKey === 'settings' && ch.enabled === false) {
         throw bad('Settings is mandatory for Super Admin and cannot be disabled.', 'SETTINGS_LOCKED');
       }
+      if (ch.role === 'owner' && ch.moduleKey === 'pos' && ch.enabled === false) {
+        throw bad('POS Billing is a core operational module for Admin and cannot be disabled.', 'POS_LOCKED');
+      }
 
-      const effectiveEnabled = ch.role === 'owner' && ch.moduleKey === 'settings' ? true : ch.enabled;
+      const effectiveEnabled =
+        ch.role === 'owner' && (ch.moduleKey === 'settings' || ch.moduleKey === 'pos') ? true : ch.enabled;
       const currentVal = currentConfig[ch.role]?.[ch.moduleKey];
 
-      // Only update if value actually changed in DB
       if (currentVal !== effectiveEnabled) {
         const compositeKey = `${ch.role}:${ch.moduleKey}`;
         if (!seen.has(compositeKey)) {
@@ -197,17 +224,15 @@ export function registerModuleManagement(r: Router, tokens: { secret: string }) 
       }
     }
 
-    // If no changes exist, return early without any DB queries
     if (toUpdate.length === 0) {
       return {
         success: true,
-        message: 'Module access is up to date (no changes detected)',
+        message: 'Role module access is up to date (no changes detected)',
         access: currentConfig,
         updatedCount: 0,
       };
     }
 
-    // Execute a single bulk INSERT statement in one database roundtrip
     const rowPlaceholders = '(?, ?, ?, ?, ?, ?, now())';
     const sql = `INSERT INTO role_module_access (id, tenant_id, role, module_key, enabled, updated_by, updated_at)
                  VALUES ${toUpdate.map(() => rowPlaceholders).join(', ')}
@@ -223,7 +248,6 @@ export function registerModuleManagement(r: Router, tokens: { secret: string }) 
       await tx.exec(sql, params);
     });
 
-    // Update in-memory cache directly without re-querying the database
     const updatedConfig: RoleModuleAccessConfig = {
       owner: { ...currentConfig.owner },
       manager: { ...currentConfig.manager },
@@ -234,14 +258,15 @@ export function registerModuleManagement(r: Router, tokens: { secret: string }) 
       updatedConfig[item.role][item.moduleKey] = item.effectiveEnabled;
     }
     updatedConfig.owner.settings = true;
+    updatedConfig.owner.pos = true;
 
     accessCache.set(tenantId, { config: updatedConfig, timestamp: Date.now() });
 
-    // Non-blocking audit log
     audit(ctx.db, ctx, {
       action: 'module_access.update',
       entity: 'role_module_access',
-      entityId: 'role_modules',
+      entityId: tenantId,
+      tenantId,
       detail: {
         updatedBy: user.name,
         updatedCount: toUpdate.length,
@@ -251,9 +276,27 @@ export function registerModuleManagement(r: Router, tokens: { secret: string }) 
 
     return {
       success: true,
-      message: `Successfully updated ${toUpdate.length} module configuration${toUpdate.length > 1 ? 's' : ''}`,
+      message: `Successfully updated ${toUpdate.length} role module setting${toUpdate.length > 1 ? 's' : ''}`,
       access: updatedConfig,
       updatedCount: toUpdate.length,
     };
+  };
+
+  // 2. PUT /api/module-access - Admin updates role module config for own tenant (or Developer via requireDeveloperMode)
+  r.put('/api/module-access', requireUser, async (ctx) => {
+    const user = ctx.user!;
+    const isSuperAdmin = user.role === 'owner' || String(user.role).toUpperCase() === 'SUPER_ADMIN';
+    if (user.role !== 'developer' && !isSuperAdmin) {
+      throw forbidden('Only Admin or Developer can manage role module access permissions.', 'FORBIDDEN');
+    }
+    return applyRoleModuleUpdates(ctx, user.tenantId, ctx.body as any);
+  });
+
+  // 2b. PUT /api/admin/subscriptions/:tenantId/role-modules - Developer updates Admin & Store Manager role config for a specific customer
+  r.put('/api/admin/subscriptions/:tenantId/role-modules', requireUser, async (ctx) => {
+    if (ctx.user!.role !== 'developer') {
+      throw forbidden('Only the authenticated Developer account can manage customer role module configuration.', 'DEVELOPER_REQUIRED');
+    }
+    return applyRoleModuleUpdates(ctx, ctx.params.tenantId, ctx.body as any);
   });
 }

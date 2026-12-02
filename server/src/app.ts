@@ -42,6 +42,8 @@ import { registerSupplierInvoices } from './routes/supplierInvoices.ts';
 import { registerWholesaleCustomers } from './routes/wholesaleCustomers.ts';
 import { registerModuleManagement } from './routes/moduleManagement.ts';
 import { registerDeveloper } from './routes/developer.ts';
+import { registerSubscriptions } from './routes/subscriptions.ts';
+import { registerTemporarySales } from './routes/temporarySales.ts';
 
 /** Every module adds one `registerXxx(r)` line here. Nothing else in the server needs to change. */
 export function buildRouter(tokens: { secret: string; ttlSeconds: number }): Router {
@@ -86,6 +88,8 @@ export function buildRouter(tokens: { secret: string; ttlSeconds: number }): Rou
   registerWholesaleCustomers(r);
   registerDeveloper(r, tokens);
   registerModuleManagement(r, tokens);
+  registerSubscriptions(r);
+  registerTemporarySales(r);
   return r;
 }
 
