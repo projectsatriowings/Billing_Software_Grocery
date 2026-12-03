@@ -603,7 +603,7 @@ export function registerExchanges(r: Router) {
       customerLoyaltyPoints = null;
       if (finalPartyId) {
         const shop = await q.one<any>('SELECT * FROM tenants WHERE id = ?', [tenantId]);
-        const tenantSub = await getTenantSubscription(ctx.db, tenantId);
+        const tenantSub = await getTenantSubscription(ctx.masterDb, tenantId);
         const planAllowsLoyalty = Boolean(tenantSub?.effectiveFeatures?.loyalty);
         const isLoyaltyActive = planAllowsLoyalty && Boolean(shop?.loyaltyEnabled ?? shop?.loyalty_enabled ?? true);
         const ptsPer100 = Number(shop?.loyaltyPointsPer100 ?? shop?.loyalty_points_per_100 ?? 10);

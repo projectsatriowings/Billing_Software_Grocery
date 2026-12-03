@@ -414,12 +414,21 @@ export interface GridRow {
   errors: RowErrorItem[];
 }
 
+const CrownIcon = ({ size = 14, color = '#f59e0b' }: { size?: number; color?: string }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ display: 'inline-block', verticalAlign: 'middle', flexShrink: 0 }}>
+    <path d="M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z" />
+    <path d="M5 21h14" />
+  </svg>
+);
+
 interface Props {
   categories: Category[];
   existingItems?: Item[];
   shopName?: string;
   branchId?: string | null;
   suppliers?: Party[];
+  photoToExcelAllowed?: boolean;
+  maxProductsLimit?: number | null;
   onClose: () => void;
   onImportDone: () => void;
   onOpenSupplierInvoiceConverter?: () => void;
@@ -480,7 +489,7 @@ export function downloadExcelTemplate(): void {
 
 // ── Main Component ────────────────────────────────────────────────────────────
 
-export function BulkImportModal({ categories, existingItems = [], shopName, branchId, suppliers, onClose, onImportDone, onOpenSupplierInvoiceConverter }: Props) {
+export function BulkImportModal({ categories, existingItems = [], shopName, branchId, suppliers, photoToExcelAllowed = true, maxProductsLimit = null, onClose, onImportDone, onOpenSupplierInvoiceConverter }: Props) {
   const [step, setStep] = useState<WizardStep>('choose');
   const [importSource, setImportSource] = useState<string>('Uploaded File');
   const [activeTab, setActiveTab] = useState<'upload' | 'paste' | 'manual'>('upload');
@@ -2464,18 +2473,28 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                     <button
                       type="button"
                       id="bulk-tab-convert-invoice"
-                      onClick={onOpenSupplierInvoiceConverter}
+                      onClick={() => {
+                        if (!photoToExcelAllowed) {
+                          setParseError('Upgrade Plan: Convert Supplier Invoice to Excel (Photo to Excel) requires Premium plan.');
+                          return;
+                        }
+                        onOpenSupplierInvoiceConverter();
+                      }}
                       className="bulk-method-pill"
-                      title="Upload PDF, JPG, or PNG supplier invoices to extract products"
                       style={{
                         background: 'var(--primary-soft, #f5f3ff)',
-                        border: '1px solid var(--border, #ddd6fe)',
+                        border: !photoToExcelAllowed ? '1px dashed var(--border, #ddd6fe)' : '1px solid var(--border, #ddd6fe)',
                         color: 'var(--primary)',
                         fontWeight: 600,
+                        opacity: photoToExcelAllowed ? 1 : 0.78,
                       }}
                     >
-                      <FileSpreadsheetIcon size={16} color="var(--primary)" />
-                      <span>Convert Supplier Invoice to Excel</span>
+                      {!photoToExcelAllowed ? (
+                        <CrownIcon size={15} />
+                      ) : (
+                        <FileSpreadsheetIcon size={16} color="var(--primary)" />
+                      )}
+                      <span>{photoToExcelAllowed ? 'Convert Supplier Invoice to Excel' : 'Photo to Excel (Upgrade Plan)'}</span>
                     </button>
                   )}
                 </div>
@@ -2603,23 +2622,33 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                             <div
                               className="bulk-template-tile"
                               id="bulk-open-invoice-converter-btn"
-                              onClick={onOpenSupplierInvoiceConverter}
-                              title="Upload a supplier invoice in PDF, JPG, or PNG to convert to Excel import template"
+                              onClick={() => {
+                                if (!photoToExcelAllowed) {
+                                  setParseError('Upgrade Plan: Convert Supplier Invoice to Excel (Photo to Excel) requires Premium plan.');
+                                  return;
+                                }
+                                onOpenSupplierInvoiceConverter();
+                              }}
                               style={{
                                 gridColumn: '1 / -1',
                                 background: 'var(--primary-soft, #f5f3ff)',
                                 border: '1.5px dashed var(--border, #a5b4fc)',
+                                opacity: photoToExcelAllowed ? 1 : 0.78,
                               }}
                             >
                               <div className="bulk-template-icon-squircle purple">
-                                <FileSpreadsheetIcon size={16} color="var(--primary)" />
+                                {!photoToExcelAllowed ? (
+                                  <CrownIcon size={16} />
+                                ) : (
+                                  <FileSpreadsheetIcon size={16} color="var(--primary)" />
+                                )}
                               </div>
                               <div className="bulk-template-info">
                                 <span className="bulk-template-name" style={{ color: 'var(--primary)', fontWeight: 700 }}>
-                                  Convert Supplier Invoice to Excel
+                                  {photoToExcelAllowed ? 'Convert Supplier Invoice to Excel' : 'Photo to Excel (Upgrade Plan)'}
                                 </span>
                                 <span className="bulk-template-sub">
-                                  Scan PDF, JPG, or PNG invoice
+                                  {photoToExcelAllowed ? 'Scan PDF, JPG, or PNG invoice' : 'Upgrade Plan to Premium to unlock Photo to Excel'}
                                 </span>
                               </div>
                               <div

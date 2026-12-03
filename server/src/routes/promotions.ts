@@ -575,7 +575,7 @@ export function registerPromotions(r: Router) {
   // 8. Authoritative POS promotion evaluation
   r.post('/api/promotions/evaluate', requireUser, async (ctx) => {
     const tenantId = ctx.user!.tenantId;
-    const sub = await getTenantSubscription(ctx.db, tenantId);
+    const sub = await getTenantSubscription(ctx.masterDb, tenantId);
     if (!checkSubscriptionFeature(sub, 'promotions').allowed) {
       return { applied: [], totalDiscountMinor: 0, freeItems: [] };
     }

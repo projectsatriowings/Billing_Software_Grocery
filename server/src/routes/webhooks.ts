@@ -5,6 +5,7 @@ import { verifyPhonePeSignature } from '../services/phonepeService.ts';
 import { env } from '../env.ts';
 import { settleInvoiceWithAttempt } from './qrPayments.ts';
 import { j } from '../db/index.ts';
+import { getTenantDb } from '../db/tenantManager.ts';
 
 const MASTER_KEY = env.jwtSecret || 'adaptive-billing-payment-master-secret-32-chars';
 
@@ -13,8 +14,9 @@ export function registerWebhooks(r: Router) {
   r.post('/api/webhooks/razorpay/:tenantId', async (ctx) => {
     const tenantId = ctx.params.tenantId;
     if (!tenantId) throw bad('Missing tenant identifier.');
+    const db = await getTenantDb(tenantId, ctx.masterDb);
 
-    const settings = await ctx.db.one('SELECT * FROM shop_payment_settings WHERE tenant_id = ?', [tenantId]);
+    const settings = await db.one('SELECT * FROM shop_payment_settings WHERE tenant_id = ?', [tenantId]);
     if (!settings) throw notFound('Tenant payment settings');
 
     const webhookSecretEnc = settings.rzpWebhookSecretEncrypted || settings.rzp_webhook_secret_encrypted;
@@ -35,7 +37,7 @@ export function registerWebhooks(r: Router) {
     const eventType = event.event || 'unknown';
 
     // Idempotency: Prevent duplicate webhook processing
-    const alreadyProcessed = await ctx.db.one(
+    const alreadyProcessed = await db.one(
       'SELECT id FROM payment_webhook_events WHERE tenant_id = ? AND event_id = ?',
       [tenantId, eventId]
     );
@@ -43,7 +45,7 @@ export function registerWebhooks(r: Router) {
       return { status: 'ok', deduplicated: true };
     }
 
-    await ctx.db.exec(
+    await db.exec(
       `INSERT INTO payment_webhook_events (id, tenant_id, event_id, event_type, payload)
        VALUES (?, ?, ?, ?, ?)`,
       [newId('pwe'), tenantId, eventId, eventType, j(event)]
@@ -70,20 +72,20 @@ export function registerWebhooks(r: Router) {
     if (eventType === 'payment.captured' || paymentStatus === 'captured' || paymentStatus === 'authorized') {
       let attempt = null;
       if (providerQrId) {
-        attempt = await ctx.db.one(
+        attempt = await db.one(
           'SELECT * FROM payment_attempts WHERE tenant_id = ? AND provider_qr_id = ?',
           [tenantId, providerQrId]
         );
       }
       if (!attempt && providerPaymentId) {
-        attempt = await ctx.db.one(
+        attempt = await db.one(
           'SELECT * FROM payment_attempts WHERE tenant_id = ? AND (provider_payment_id = ? OR id = ?)',
           [tenantId, providerPaymentId, providerPaymentId]
         );
       }
 
       if (attempt && attempt.status !== 'paid') {
-        await ctx.db.tx(async (q) => {
+        await db.tx(async (q) => {
           await q.exec(
             `UPDATE payment_attempts
              SET status = 'paid', provider_payment_id = ?, verified_at = now(), updated_at = now()
@@ -112,8 +114,9 @@ export function registerWebhooks(r: Router) {
   r.post('/api/webhooks/paytm/:tenantId', async (ctx) => {
     const tenantId = ctx.params.tenantId;
     if (!tenantId) throw bad('Missing tenant identifier.');
+    const db = await getTenantDb(tenantId, ctx.masterDb);
 
-    const settings = await ctx.db.one('SELECT * FROM shop_payment_settings WHERE tenant_id = ?', [tenantId]);
+    const settings = await db.one('SELECT * FROM shop_payment_settings WHERE tenant_id = ?', [tenantId]);
     if (!settings) throw notFound('Tenant payment settings');
 
     const mKeyEnc = settings.paytmMerchantKeyEncrypted || settings.paytm_merchant_key_encrypted;
@@ -127,7 +130,7 @@ export function registerWebhooks(r: Router) {
     const eventId = body.ORDERID || body.body?.orderId || `paytm_${Date.now()}`;
 
     // Deduplication check
-    const alreadyProcessed = await ctx.db.one(
+    const alreadyProcessed = await db.one(
       'SELECT id FROM payment_webhook_events WHERE tenant_id = ? AND event_id = ?',
       [tenantId, eventId]
     );
@@ -135,7 +138,7 @@ export function registerWebhooks(r: Router) {
       return { status: 'ok', deduplicated: true };
     }
 
-    await ctx.db.exec(
+    await db.exec(
       `INSERT INTO payment_webhook_events (id, tenant_id, event_id, event_type, payload)
        VALUES (?, ?, ?, 'paytm.callback', ?)`,
       [newId('pwe'), tenantId, eventId, j(body)]
@@ -146,13 +149,13 @@ export function registerWebhooks(r: Router) {
     const txnId = body.TXNID || body.body?.txnId;
 
     if (status === 'TXN_SUCCESS' && orderId) {
-      const attempt = await ctx.db.one(
+      const attempt = await db.one(
         'SELECT * FROM payment_attempts WHERE tenant_id = ? AND id = ?',
         [tenantId, orderId]
       );
 
       if (attempt && attempt.status !== 'paid') {
-        await ctx.db.tx(async (q) => {
+        await db.tx(async (q) => {
           await q.exec(
             `UPDATE payment_attempts
              SET status = 'paid', provider_payment_id = ?, verified_at = now(), updated_at = now()
@@ -181,8 +184,9 @@ export function registerWebhooks(r: Router) {
   r.post('/api/webhooks/phonepe/:tenantId', async (ctx) => {
     const tenantId = ctx.params.tenantId;
     if (!tenantId) throw bad('Missing tenant identifier.');
+    const db = await getTenantDb(tenantId, ctx.masterDb);
 
-    const settings = await ctx.db.one('SELECT * FROM shop_payment_settings WHERE tenant_id = ?', [tenantId]);
+    const settings = await db.one('SELECT * FROM shop_payment_settings WHERE tenant_id = ?', [tenantId]);
     if (!settings) throw notFound('Tenant payment settings');
 
     const saltEnc = settings.phonepeSaltKeyEncrypted || settings.phonepe_salt_key_encrypted;
@@ -209,7 +213,7 @@ export function registerWebhooks(r: Router) {
     const eventId = decoded.data?.merchantTransactionId || `phonepe_${Date.now()}`;
 
     // Deduplication check
-    const alreadyProcessed = await ctx.db.one(
+    const alreadyProcessed = await db.one(
       'SELECT id FROM payment_webhook_events WHERE tenant_id = ? AND event_id = ?',
       [tenantId, eventId]
     );
@@ -217,7 +221,7 @@ export function registerWebhooks(r: Router) {
       return { status: 'ok', deduplicated: true };
     }
 
-    await ctx.db.exec(
+    await db.exec(
       `INSERT INTO payment_webhook_events (id, tenant_id, event_id, event_type, payload)
        VALUES (?, ?, ?, 'phonepe.callback', ?)`,
       [newId('pwe'), tenantId, eventId, j(decoded)]
@@ -228,13 +232,13 @@ export function registerWebhooks(r: Router) {
     const merchantTxnId = decoded.data?.merchantTransactionId;
 
     if (isSuccess && merchantTxnId) {
-      const attempt = await ctx.db.one(
+      const attempt = await db.one(
         'SELECT * FROM payment_attempts WHERE tenant_id = ? AND id = ?',
         [tenantId, merchantTxnId]
       );
 
       if (attempt && attempt.status !== 'paid') {
-        await ctx.db.tx(async (q) => {
+        await db.tx(async (q) => {
           await q.exec(
             `UPDATE payment_attempts
              SET status = 'paid', provider_payment_id = ?, verified_at = now(), updated_at = now()

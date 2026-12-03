@@ -15,6 +15,7 @@ import { invalidateTodayDashboardCache } from './dashboard.ts';
 import { sendInvoiceBillSms } from '../services/smsService.ts';
 import { generateInvoicePdf } from '../services/invoicePdfGenerator.ts';
 import { syncItemStockStatus } from '../services/stockStatus.ts';
+import { getTenantDb } from '../db/tenantManager.ts';
 
 export function registerInvoices(r: Router) {
   // List invoices
@@ -272,7 +273,7 @@ export function registerInvoices(r: Router) {
     if (isWholesale) {
       await assertFeatureAccess(ctx, 'wholesale');
     }
-    const tenantSub = await getTenantSubscription(ctx.db, tenantId);
+    const tenantSub = await getTenantSubscription(ctx.masterDb, tenantId);
     const isLateSale = Boolean(b.isLateSale);
     const lateSaleReason = V.optStr(b.lateSaleReason, 'Late sale reason', 300);
     const todayStr = new Date().toISOString().slice(0, 10);
@@ -1060,6 +1061,12 @@ export function registerInvoices(r: Router) {
       }
     }
 
+    // Record shareToken -> tenant_id mapping in Master DB so public /b/:token resolves across isolated DBs
+    ctx.masterDb.exec(
+      `INSERT INTO master_bill_shares (share_token, tenant_id, invoice_id) VALUES (?, ?, ?) ON CONFLICT (share_token) DO NOTHING`,
+      [shareToken, tenantId, invoiceId]
+    ).catch(() => {});
+
     return {
       id: invoiceId,
       invoiceId,
@@ -1390,13 +1397,22 @@ export function registerInvoices(r: Router) {
 
   // Public Hosted Bill Link (/b/:token)
   r.get('/b/:token', async (ctx) => {
-    const inv = await ctx.db.one('SELECT * FROM invoices WHERE share_token = ?', [ctx.params.token]);
+    let targetDb = ctx.masterDb;
+    const shareEntry = await ctx.masterDb.one<{ tenantId: string }>(
+      'SELECT tenant_id FROM master_bill_shares WHERE share_token = ? LIMIT 1',
+      [ctx.params.token]
+    ).catch(() => null);
+    if (shareEntry?.tenantId) {
+      targetDb = await getTenantDb(shareEntry.tenantId, ctx.masterDb).catch(() => ctx.masterDb);
+    }
+
+    const inv = await targetDb.one('SELECT * FROM invoices WHERE share_token = ?', [ctx.params.token]);
     if (!inv) throw notFound('Bill not found or link has expired.');
 
-    const shop = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [inv.tenantId ?? inv.tenant_id]);
+    const shop = await targetDb.one('SELECT * FROM tenants WHERE id = ?', [inv.tenantId ?? inv.tenant_id]);
     if (!shop) throw notFound('Shop');
 
-    const lines = await ctx.db.query(
+    const lines = await targetDb.query(
       `SELECT il.*, it.custom AS item_custom
        FROM invoice_lines il
        LEFT JOIN items it ON it.id = il.item_id
@@ -1404,7 +1420,7 @@ export function registerInvoices(r: Router) {
        ORDER BY il.pos ASC`,
       [inv.id],
     );
-    const payments = await ctx.db.query('SELECT * FROM payments WHERE invoice_id = ? ORDER BY created_at ASC', [inv.id]);
+    const payments = await targetDb.query('SELECT * FROM payments WHERE invoice_id = ? ORDER BY created_at ASC', [inv.id]);
 
     const custName = inv.customerName ?? inv.customer_name;
     const custPhone = inv.customerPhone ?? inv.customer_phone;
@@ -1415,7 +1431,7 @@ export function registerInvoices(r: Router) {
     const pId = inv.partyId ?? inv.party_id;
     let partyRow: any = null;
     if (pId) {
-      partyRow = await ctx.db.one(
+      partyRow = await targetDb.one(
         'SELECT name, phone, email, loyalty_points, gstin, address, state_code, custom FROM parties WHERE id = ?',
         [pId]
       );
@@ -1423,7 +1439,7 @@ export function registerInvoices(r: Router) {
     const wcId = inv.wholesaleCustomerId ?? inv.wholesale_customer_id;
     let wholesaleCustomerRow: any = null;
     if (wcId) {
-      wholesaleCustomerRow = await ctx.db.one(
+      wholesaleCustomerRow = await targetDb.one(
         'SELECT name, company_name, phone, email, gstin, state_code, billing_address, shipping_address, contact_person, custom FROM wholesale_customers WHERE id = ?',
         [wcId]
       );

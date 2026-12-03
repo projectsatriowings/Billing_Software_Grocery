@@ -1,6 +1,6 @@
-import { requirePerm } from '../auth.ts';
+import { getTenantPlanLimits, requirePerm } from '../auth.ts';
 import { resolveBranchScope } from '../branchScope.ts';
-import { bad, conflict, type Router } from '../http.ts';
+import { bad, conflict, forbidden, type Router } from '../http.ts';
 import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
 import { generateUniqueShortSku, generateUniqueInternalBarcode, parseImportNumeric } from '../../../shared/bulkImport.ts';
@@ -528,6 +528,25 @@ export function registerItemsBulk(r: Router) {
       } else {
         // No category provided
         rowsReadyForInsert.push(row);
+      }
+    }
+
+    if (rowsReadyForInsert.length > 0) {
+      const { subscription, limits, isDeveloper } = await getTenantPlanLimits(ctx);
+      if (!isDeveloper && limits.maxProducts !== null) {
+        const cntRow = await ctx.db.one<{ cnt: number }>(
+          'SELECT count(*)::int AS cnt FROM items WHERE tenant_id = ?',
+          [tenantId]
+        );
+        const currentProducts = Number(cntRow?.cnt ?? 0);
+        if (currentProducts + rowsReadyForInsert.length > limits.maxProducts) {
+          const remaining = Math.max(0, limits.maxProducts - currentProducts);
+          throw forbidden(
+            `Upgrade Plan: Your ${subscription.planName} plan allows up to ${limits.maxProducts.toLocaleString('en-IN')} products in the database (${currentProducts.toLocaleString('en-IN')} used, ${remaining.toLocaleString('en-IN')} slots remaining, importing ${rowsReadyForInsert.length.toLocaleString('en-IN')} new). Upgrade Plan to import more products.`,
+            'PLAN_LIMIT_REACHED',
+            { upgradeRequired: true, recommendedPlan: subscription.planCode === 'STANDARD' ? 'PRO' : 'PREMIUM', currentPlan: subscription.planCode, limitType: 'products', maxAllowed: limits.maxProducts, currentCount: currentProducts }
+          );
+        }
       }
     }
 

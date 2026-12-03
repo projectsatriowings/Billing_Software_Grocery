@@ -11,6 +11,7 @@ import {
 import {
   fetchMySubscription,
   fetchActivePlans,
+  getSubscriptionLimits,
   renewMySubscription,
   type PlanFeatureMeta,
   type SubscriptionPlan,
@@ -41,8 +42,9 @@ function statusBadgeStyle(status: string): React.CSSProperties {
   const s = String(status || '').toLowerCase();
   if (s === 'active') return { background: '#dcfce7', color: '#15803d', border: '1px solid #bbf7d0' };
   if (s === 'trial') return { background: '#dbeafe', color: '#1d4ed8', border: '1px solid #bfdbfe' };
-  if (s === 'expired') return { background: '#fee2e2', color: '#b91c1c', border: '1px solid #fecaca' };
-  if (s === 'suspended' || s === 'cancelled') return { background: '#fef3c7', color: '#92400e', border: '1px solid #fde68a' };
+  if (s === 'payment_verified' || s === 'provisioning') return { background: '#e0e7ff', color: '#3730a3', border: '1px solid #c7d2fe' };
+  if (s === 'expired' || s === 'provisioning_failed') return { background: '#fee2e2', color: '#b91c1c', border: '1px solid #fecaca' };
+  if (s === 'suspended' || s === 'cancelled' || s === 'pending_payment') return { background: '#fef3c7', color: '#92400e', border: '1px solid #fde68a' };
   return { background: '#f1f5f9', color: '#475569', border: '1px solid #e2e8f0' };
 }
 
@@ -66,6 +68,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
   const [activePlans, setActivePlans] = useState<SubscriptionPlan[]>([]);
   const [featureCatalog, setFeatureCatalog] = useState<PlanFeatureMeta[]>(PLAN_FEATURES);
   const [myBillingCycle, setMyBillingCycle] = useState<'monthly' | 'yearly'>('monthly');
+  const [myProStoreOption, setMyProStoreOption] = useState<3 | 5>(3);
   const [myRenewBusy, setMyRenewBusy] = useState(false);
 
   const onSubscriptionChangedRef = useRef(onSubscriptionChanged);
@@ -86,6 +89,11 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
       ]);
       if (myRes?.subscription) {
         setMySub(myRes.subscription);
+        if (myRes.subscription.requestedProStoreOption === 5 || myRes.subscription.proStoreOption === 5) {
+          setMyProStoreOption(5);
+        } else {
+          setMyProStoreOption(3);
+        }
         onSubscriptionChangedRef.current?.(myRes.subscription);
       }
       if (plansRes?.plans) setActivePlans(plansRes.plans);
@@ -108,6 +116,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
     try {
       const res = await renewMySubscription({
         planCode,
+        proStoreOption: planCode === 'PRO' ? myProStoreOption : undefined,
         billingCycle: myBillingCycle,
         paymentRef: `REN-${Date.now()}`,
       });
@@ -130,10 +139,38 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
       {mySub && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
-          {mySub.effectiveStatus === 'new' && (
+          {['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(mySub.effectiveStatus) && (
             <div
               style={{
                 padding: '1rem 1.25rem',
+                borderRadius: '14px',
+                background: mySub.effectiveStatus === 'provisioning_failed' ? '#fef2f2' : '#fffbeb',
+                border: mySub.effectiveStatus === 'provisioning_failed' ? '1.5px solid #fecaca' : '1.5px solid #fde68a',
+                color: mySub.effectiveStatus === 'provisioning_failed' ? '#991b1b' : '#92400e',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.75rem',
+              }}
+            >
+              <Clock size={22} />
+              <div>
+                <div style={{ fontWeight: 800, fontSize: '0.95rem' }}>
+                  {mySub.effectiveStatus === 'provisioning'
+                    ? 'Payment Verified — Provisioning Your Dedicated Database Workspace...'
+                    : mySub.effectiveStatus === 'provisioning_failed'
+                    ? 'Payment Verified — Workspace Database Provisioning Needs Attention'
+                    : `Account Registered — Plan Activation Pending Payment (${mySub.paymentStatus})`}
+                </div>
+                <div style={{ fontSize: '0.83rem', marginTop: '2px' }}>
+                  Selected Plan: <strong>{mySub.planName}</strong>. Paid modules unlock automatically once your payment is marked Paid and your database is provisioned.
+                </div>
+              </div>
+            </div>
+          )}
+          {mySub.hasPendingUpgrade && mySub.requestedPlanName && (
+            <div
+              style={{
+                padding: '0.95rem 1.25rem',
                 borderRadius: '14px',
                 background: '#fffbeb',
                 border: '1.5px solid #fde68a',
@@ -143,13 +180,15 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                 gap: '0.75rem',
               }}
             >
-              <Clock size={22} />
+              <Clock size={20} />
               <div>
-                <div style={{ fontWeight: 800, fontSize: '0.95rem' }}>
-                  Account Registered — Plan Activation Pending Payment ({mySub.paymentStatus})
+                <div style={{ fontWeight: 800, fontSize: '0.92rem' }}>
+                  Pending Plan Upgrade Request: {mySub.requestedPlanName}
+                  {mySub.requestedPlanCode === 'PRO' && mySub.requestedProStoreOption ? ` (${mySub.requestedProStoreOption} Stores)` : ''}
+                  {mySub.requestedBillingCycle ? ` (${mySub.requestedBillingCycle})` : ''}
                 </div>
-                <div style={{ fontSize: '0.83rem', marginTop: '2px' }}>
-                  Selected Plan: <strong>{mySub.planName}</strong>. Paid modules unlock once your payment is verified and activated.
+                <div style={{ fontSize: '0.82rem', marginTop: '2px' }}>
+                  Awaiting Developer payment verification. Your current <strong>{mySub.planName}</strong> subscription remains active without interruption.
                 </div>
               </div>
             </div>
@@ -185,7 +224,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
                   <span style={{ ...planBadgeStyle(mySub.planCode), padding: '4px 12px', borderRadius: '999px', fontSize: '0.76rem', fontWeight: 800 }}>
-                    {mySub.planName} Plan ({mySub.planCode})
+                    {mySub.planName}{mySub.planCode === 'PRO' && mySub.proStoreOption ? ` (${mySub.proStoreOption} Stores)` : ''} Plan ({mySub.planCode})
                   </span>
                   <span style={{ ...statusBadgeStyle(mySub.effectiveStatus), padding: '4px 12px', borderRadius: '999px', fontSize: '0.76rem', fontWeight: 800, textTransform: 'capitalize' }}>
                     {mySub.effectiveStatus}
@@ -208,6 +247,28 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                 <p style={{ margin: 0, fontSize: '0.84rem', color: '#64748b' }}>
                   {mySub.planDescription}
                 </p>
+                {(() => {
+                  const lim = getSubscriptionLimits(mySub);
+                  return (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.55rem' }}>
+                      <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '3px 9px', borderRadius: '8px', background: '#f1f5f9', color: '#334155' }}>
+                        Branches: {lim.allowBranchCreation ? (lim.maxBranches === null ? 'Unlimited' : `Up to ${lim.maxBranches}`) : '1 Only (Upgrade for more)'}
+                      </span>
+                      <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '3px 9px', borderRadius: '8px', background: '#f1f5f9', color: '#334155' }}>
+                        Managers: {lim.maxManagers === 0 ? 'None (Upgrade)' : lim.maxManagers === null ? 'Unlimited' : `Up to ${lim.maxManagers}`}
+                      </span>
+                      <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '3px 9px', borderRadius: '8px', background: '#f1f5f9', color: '#334155' }}>
+                        Counters: {lim.maxCountersTotal !== null ? `Max ${lim.maxCountersTotal} Total` : lim.maxCountersPerBranch !== null ? `${lim.maxCountersPerBranch} / Branch` : 'Unlimited'}
+                      </span>
+                      <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '3px 9px', borderRadius: '8px', background: '#f1f5f9', color: '#334155' }}>
+                        Cashiers: {lim.maxCashiersPerBranch === null ? 'Unlimited' : `${lim.maxCashiersPerBranch} / Branch`}
+                      </span>
+                      <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '3px 9px', borderRadius: '8px', background: '#f1f5f9', color: '#334155' }}>
+                        Products DB: {lim.maxProducts === null ? 'Unlimited' : `${lim.maxProducts.toLocaleString('en-IN')} max`}
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
 
               <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap', background: '#f8fafc', padding: '0.85rem 1.15rem', borderRadius: '12px', border: '1px solid #e2e8f0' }}>
@@ -315,6 +376,35 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                           </span>
                         </div>
                         <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '0 0 0.75rem' }}>{p.description}</p>
+                        {p.code === 'PRO' && (
+                          <div style={{ display: 'flex', gap: '0.45rem', marginBottom: '0.75rem' }}>
+                            {([3, 5] as const).map((stores) => {
+                              const chosen = myProStoreOption === stores;
+                              return (
+                                <button
+                                  key={stores}
+                                  type="button"
+                                  onClick={() => setMyProStoreOption(stores)}
+                                  style={{
+                                    flex: 1,
+                                    textAlign: 'left',
+                                    padding: '0.45rem 0.6rem',
+                                    borderRadius: '9px',
+                                    border: chosen ? '1.5px solid #4f46e5' : '1px solid #cbd5e1',
+                                    background: chosen ? '#eef2ff' : '#ffffff',
+                                    color: chosen ? '#312e81' : '#334155',
+                                    cursor: 'pointer',
+                                  }}
+                                >
+                                  <div style={{ fontWeight: 800, fontSize: '0.76rem' }}>{stores} Stores</div>
+                                  <div style={{ fontSize: '0.67rem', opacity: 0.85 }}>
+                                    {stores} Br · {stores} Mgr · {stores === 5 ? 7 : 5} Cnt/Br
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.28rem' }}>
                           {featureCatalog.map((f) => {
                             const has = Boolean(p.features?.[f.key]);

@@ -1,15 +1,22 @@
 // Typed client API wrapper for Adaptive Billing Platform
 import type { StockTransfer, StockTransferLine, CreateStockTransferInput, StockMove } from '../../shared/types.ts';
 import type { RoleModuleAccessConfig } from '../../shared/modules.ts';
-import type {
-  BillingCycle,
-  FeatureKey,
-  PlanFeatureMap,
-  PlanFeatureMeta,
-  SubscriptionPaymentStatus,
-  SubscriptionPlan,
-  SubscriptionStatus,
-  TenantSubscriptionInfo,
+import {
+  getPlanLimits,
+  getSubscriptionLimits,
+  mergePlanLimits,
+  normalizeLimitOverrides,
+  type BillingCycle,
+  type FeatureKey,
+  type PlanFeatureMap,
+  type PlanFeatureMeta,
+  type PlanLimitOverrides,
+  type PlanLimits,
+  type ProStoreOption,
+  type SubscriptionPaymentStatus,
+  type SubscriptionPlan,
+  type SubscriptionStatus,
+  type TenantSubscriptionInfo,
 } from '../../shared/plans.ts';
 
 export const getToken = (): string =>
@@ -3469,12 +3476,16 @@ export async function checkDeveloperStatus(): Promise<boolean> {
 // Subscription Plans & Customer Subscription Management API
 // ============================================================================
 
+export { getPlanLimits, getSubscriptionLimits, mergePlanLimits, normalizeLimitOverrides };
 export type {
   SubscriptionPlan,
   TenantSubscriptionInfo,
   FeatureKey,
   PlanFeatureMap,
   PlanFeatureMeta,
+  PlanLimitOverrides,
+  PlanLimits,
+  ProStoreOption,
   BillingCycle,
   SubscriptionStatus,
   SubscriptionPaymentStatus,
@@ -3503,6 +3514,7 @@ export async function fetchMySubscription() {
 export async function renewMySubscription(payload: {
   planId?: string;
   planCode?: string;
+  proStoreOption?: ProStoreOption | null;
   billingCycle?: BillingCycle;
   paymentRef?: string;
   notes?: string;
@@ -3617,6 +3629,7 @@ export async function manageCustomerTrial(
   payload?: {
     action?: 'start_trial' | 'extend_trial' | 'manage_trial';
     planCode?: string;
+    proStoreOption?: ProStoreOption | null;
     startDate?: string;
     expiryDate?: string;
     durationDays?: number;
@@ -3641,6 +3654,7 @@ export async function updateAdminSubscription(
     action?: string;
     planId?: string;
     planCode?: string;
+    proStoreOption?: ProStoreOption | null;
     billingCycle?: BillingCycle;
     startDate?: string;
     expiryDate?: string;
@@ -3686,6 +3700,7 @@ export async function updateAdminCustomerModules(
   tenantId: string,
   payload: {
     moduleOverrides?: Partial<Record<FeatureKey, boolean | null>>;
+    limitOverrides?: PlanLimitOverrides | null;
     resetToPlanDefaults?: boolean;
     notes?: string;
   }
@@ -3716,6 +3731,167 @@ export async function updateAdminCustomerRoleModules(
       body: JSON.stringify(payload),
     }
   );
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Tenant Billing, Neon Provisioning & Isolated Backup API Helpers
+// ---------------------------------------------------------------------------
+
+export async function fetchPublicPlans() {
+  return api<{ success: boolean; plans: SubscriptionPlan[] }>('/api/plans/public');
+}
+
+export async function createSubscriptionPaymentOrder(payload: {
+  planCode: string;
+  billingCycle: BillingCycle;
+}) {
+  return api<{
+    success: boolean;
+    orderId: string;
+    gatewayOrderId: string | null;
+    gateway: string;
+    keyId: string | null;
+    amountMinor: number;
+    currency: string;
+    planCode: string;
+    billingCycle: BillingCycle;
+  }>('/api/billing/subscription/create-order', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function verifySubscriptionPayment(payload: {
+  orderId?: string;
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+}) {
+  return api<{
+    success: boolean;
+    provisioning: {
+      tenantId: string;
+      databaseName: string;
+      provisioningStatus: string;
+      error?: string;
+    };
+    subscription: TenantSubscriptionInfo;
+  }>('/api/billing/subscription/verify-payment', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchProvisioningStatus() {
+  return api<{
+    success: boolean;
+    tenantId: string;
+    shopName: string;
+    databaseName: string | null;
+    databaseHost: string | null;
+    subscriptionPlan: string;
+    subscriptionStatus: string;
+    paymentStatus: string;
+    provisioningStatus: string;
+    provisioningError: string | null;
+    provisionedAt: string | null;
+  }>('/api/billing/subscription/provisioning-status');
+}
+
+export async function retryTenantProvisioning() {
+  return api<{
+    success: boolean;
+    provisioning: {
+      tenantId: string;
+      databaseName: string;
+      provisioningStatus: string;
+      error?: string;
+    };
+    subscription: TenantSubscriptionInfo;
+  }>('/api/billing/subscription/retry-provisioning', {
+    method: 'POST',
+  });
+}
+
+export async function triggerAdminTenantBackup(tenantId: string) {
+  return api<{
+    success: boolean;
+    backup: {
+      backupId: string;
+      databaseName: string;
+      tableCount: number;
+      totalRows: number;
+    };
+  }>(`/api/admin/tenants/${encodeURIComponent(tenantId)}/backup`, {
+    method: 'POST',
+  });
+}
+
+export interface AdminTenantDbRow {
+  id: string;
+  shopName?: string | null;
+  ownerName?: string | null;
+  email?: string | null;
+  mobileNumber?: string | null;
+  databaseName?: string | null;
+  databaseHost?: string | null;
+  subscriptionPlan?: string | null;
+  subscriptionStatus?: string | null;
+  paymentStatus?: string | null;
+  provisioningStatus?: string | null;
+  provisioningError?: string | null;
+  provisionedAt?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface ActiveTenantPoolRow {
+  tenantId: string;
+  databaseName: string | null;
+  databaseHost: string | null;
+  lastUsedAt: string;
+}
+
+export async function fetchAdminTenants() {
+  return api<{
+    success: boolean;
+    tenants: AdminTenantDbRow[];
+    activePools: ActiveTenantPoolRow[];
+    neonConfigured: boolean;
+    provisionMode: string;
+  }>('/api/admin/tenants');
+}
+
+export async function provisionAdminTenantDb(tenantId: string, forceRetry = false) {
+  return api<{
+    success: boolean;
+    provisioning: {
+      tenantId: string;
+      databaseName: string;
+      databaseHost?: string | null;
+      provisioningStatus: string;
+      alreadyProvisioned?: boolean;
+      error?: string;
+    };
+    subscription: TenantSubscriptionInfo;
+  }>(`/api/admin/tenants/${encodeURIComponent(tenantId)}/provision`, {
+    method: 'POST',
+    body: JSON.stringify({ forceRetry }),
+  });
+}
+
+export async function deleteAdminTenantDb(tenantId: string, deleteTenantRecord = false) {
+  return api<{
+    success: boolean;
+    tenantId: string;
+    databaseName: string | null;
+    deletedFromNeon: boolean;
+    deletedTenantRecord: boolean;
+    message: string;
+  }>(`/api/admin/tenants/${encodeURIComponent(tenantId)}/database`, {
+    method: 'DELETE',
+    body: JSON.stringify({ deleteTenantRecord }),
+  });
 }
 
 

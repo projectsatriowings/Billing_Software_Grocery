@@ -50,6 +50,27 @@ export const env = {
   production,
   port: Number(process.env.PORT ?? 3001),
   databaseUrl: process.env.DATABASE_URL ?? '',
+  /** Central Master PostgreSQL connection URL. Falls back to DATABASE_URL when not set separately. */
+  masterDatabaseUrl: process.env.MASTER_DATABASE_URL || process.env.DATABASE_URL || '',
+  /** Dedicated AES-256-GCM key for encrypting tenant DB URLs at rest (falls back to JWT_SECRET). */
+  dbEncryptionKey: process.env.DB_ENCRYPTION_KEY || jwtSecret,
+  /** Neon API v2 provisioning configuration. */
+  neonApiKey: process.env.NEON_API_KEY ?? '',
+  neonProjectId: process.env.NEON_PROJECT_ID ?? '',
+  neonBranchId: process.env.NEON_BRANCH_ID ?? '',
+  neonProvisionMode: (process.env.NEON_PROVISION_MODE ?? (process.env.NEON_PROJECT_ID ? 'database' : 'project')) as 'database' | 'project',
+  neonRegionId: process.env.NEON_REGION_ID ?? 'aws-ap-southeast-1',
+  neonPgVersion: Number(process.env.NEON_PG_VERSION ?? 16),
+  /** Dynamic tenant connection pool limits & idle eviction. */
+  tenantPoolMax: Math.max(1, Number(process.env.TENANT_DB_POOL_MAX ?? 10)),
+  tenantPoolIdleTimeoutMs: Math.max(10_000, Number(process.env.TENANT_DB_IDLE_TIMEOUT_MS ?? 300_000)),
+  tenantPoolIdleEvictMs: Math.max(60_000, Number(process.env.TENANT_POOL_IDLE_TTL_MS ?? 900_000)),
+  tenantPoolMaxActive: Math.max(5, Number(process.env.TENANT_POOL_MAX_ACTIVE ?? 100)),
+  /** Platform SaaS payment gateway & webhook verification (kept separate from shop POS gateways). */
+  platformRazorpayKeyId: process.env.PLATFORM_RAZORPAY_KEY_ID ?? '',
+  platformRazorpayKeySecret: process.env.PLATFORM_RAZORPAY_KEY_SECRET ?? '',
+  platformRazorpayWebhookSecret: process.env.PLATFORM_RAZORPAY_WEBHOOK_SECRET ?? '',
+  platformWebhookSecret: process.env.PLATFORM_WEBHOOK_SECRET ?? '',
   jwtSecret,
   jwtTtlSeconds: Number(process.env.JWT_TTL_SECONDS ?? 60 * 60 * 24 * 7),
   developerPasscode: process.env.DEVELOPER_PASSCODE || 'dev@superadmin',

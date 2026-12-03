@@ -1,8 +1,9 @@
-import { requirePerm, requireUser } from '../auth.ts';
+import { getTenantPlanLimits, requirePerm, requireUser } from '../auth.ts';
 import { audit } from '../audit.ts';
-import { bad, conflict, notFound, HttpError, V, type Router } from '../http.ts';
+import { bad, conflict, forbidden, notFound, HttpError, V, type Router } from '../http.ts';
 import { newId } from '../security.ts';
 import { j, type Queryable } from '../db/index.ts';
+import { removeUserFromDirectory } from '../db/tenantManager.ts';
 import type { Branch, BranchInput } from '../../../shared/types.ts';
 import { getOwnerEmailForTenant, enqueueDeletionAlertEmail } from '../services/mailer.ts';
 
@@ -69,20 +70,42 @@ export const branchView = (b: any): Branch => {
  * - Single tenant-wide Super Admin POS Counter: ADMIN-POS ('Admin Counter') linked to MAIN branch.
  * - Dedicated Store Manager Counter per branch: ${branch.code}-MGR ('Manager Counter (${branch.code})').
  */
-export async function ensureDedicatedCounters(db: Queryable, tenantId: string): Promise<void> {
+export async function ensureDedicatedCounters(
+  db: Queryable,
+  tenantId: string,
+  opts?: { allowManagerCounter?: boolean }
+): Promise<void> {
   try {
-    // 1. Ensure Manager Counter for every branch
-    await db.exec(
-      `INSERT INTO counters (id, tenant_id, branch_id, name, code, status, created_at, updated_at)
-       SELECT 'cnt_' || substr(md5(b.id || '_mgr'), 1, 16), b.tenant_id, b.id, 'Manager Counter (' || b.code || ')', b.code || '-MGR', 'ACTIVE', now(), now()
-       FROM branches b
-       WHERE b.tenant_id = ?
-         AND NOT EXISTS (
-           SELECT 1 FROM counters c WHERE c.tenant_id = b.tenant_id AND c.branch_id = b.id AND (upper(c.code) = upper(b.code || '-MGR') OR lower(c.name) LIKE 'manager counter%')
-         )
-       ON CONFLICT (id) DO NOTHING`,
-      [tenantId],
-    );
+    const allowManagerCounter = opts?.allowManagerCounter !== false;
+
+    if (allowManagerCounter) {
+      // 1. Ensure Manager Counter for every branch when multi-branch / managers are enabled
+      await db.exec(
+        `INSERT INTO counters (id, tenant_id, branch_id, name, code, status, created_at, updated_at)
+         SELECT 'cnt_' || substr(md5(b.id || '_mgr'), 1, 16), b.tenant_id, b.id, 'Manager Counter (' || b.code || ')', b.code || '-MGR', 'ACTIVE', now(), now()
+         FROM branches b
+         WHERE b.tenant_id = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM counters c WHERE c.tenant_id = b.tenant_id AND c.branch_id = b.id AND (upper(c.code) = upper(b.code || '-MGR') OR lower(c.name) LIKE 'manager counter%')
+           )
+         ON CONFLICT (id) DO NOTHING`,
+        [tenantId],
+      );
+    } else {
+      // Multi-branch / managers disabled: detach historical FKs safely and remove any Manager Counter rows
+      const mgrCounters = await db.query<{ id: string; code: string; name: string }>(
+        `SELECT id, code, name FROM counters WHERE tenant_id = ? AND (upper(code) LIKE '%-MGR' OR lower(name) LIKE 'manager counter%')`,
+        [tenantId],
+      );
+      for (const mc of mgrCounters) {
+        const snap = mc.name || mc.code;
+        await db.exec('UPDATE invoices SET counter_name_snapshot = COALESCE(counter_name_snapshot, ?), counter_id = NULL WHERE counter_id = ?', [snap, mc.id]);
+        await db.exec('UPDATE payments SET counter_name_snapshot = COALESCE(counter_name_snapshot, ?), counter_id = NULL WHERE counter_id = ?', [snap, mc.id]);
+        await db.exec('UPDATE shifts SET counter_name_snapshot = COALESCE(counter_name_snapshot, ?), counter_id = NULL WHERE counter_id = ?', [snap, mc.id]);
+        await db.exec('UPDATE users SET counter_id = NULL WHERE counter_id = ?', [mc.id]);
+        await db.exec('DELETE FROM counters WHERE id = ? AND tenant_id = ?', [mc.id, tenantId]);
+      }
+    }
 
     // 2. Ensure strictly ONE dedicated Super Admin POS Counter per tenant (linked to MAIN branch or first branch)
     const mainBranch =
@@ -130,8 +153,10 @@ export function registerBranches(r: Router) {
     const tenantId = ctx.user!.tenantId;
     const role = ctx.user!.role;
 
-    // Auto-ensure dedicated Admin & Manager counters exist
-    await ensureDedicatedCounters(ctx.db, tenantId);
+    // Auto-ensure dedicated Admin & (when Multi-Branch enabled) Manager counters exist
+    const { limits, isDeveloper } = await getTenantPlanLimits(ctx);
+    const allowManagerCounter = isDeveloper || (limits.allowBranchCreation && limits.maxManagers !== 0);
+    await ensureDedicatedCounters(ctx.db, tenantId, { allowManagerCounter });
 
     const isSuperAdmin = role === 'owner' || String(role).toUpperCase() === 'SUPER_ADMIN';
 
@@ -210,6 +235,31 @@ r.post('/api/branches', requirePerm('settings'), async (ctx) => {
   const b = ctx.body ?? {};
   const tenantId = ctx.user!.tenantId;
 
+  const { subscription, limits, isDeveloper } = await getTenantPlanLimits(ctx);
+  if (!isDeveloper) {
+    if (!limits.allowBranchCreation) {
+      throw forbidden(
+        'Upgrade Plan: Branch creation is not available on the Standard plan. Upgrade to Pro or Premium to create branches.',
+        'PLAN_LIMIT_REACHED',
+        { upgradeRequired: true, recommendedPlan: 'PRO', currentPlan: subscription.planCode, limitType: 'branches', maxAllowed: limits.maxBranches }
+      );
+    }
+    if (limits.maxBranches !== null) {
+      const cntRow = await ctx.db.one<{ cnt: number }>(
+        'SELECT count(*)::int AS cnt FROM branches WHERE tenant_id = ? AND deleted_at IS NULL',
+        [tenantId]
+      );
+      const currentBranches = Number(cntRow?.cnt ?? 0);
+      if (currentBranches >= limits.maxBranches) {
+        throw forbidden(
+          `Upgrade Plan: Your ${subscription.planName}${limits.proStoreOption ? ` (${limits.proStoreOption} Stores)` : ''} plan allows up to ${limits.maxBranches} branch${limits.maxBranches === 1 ? '' : 'es'}. Upgrade Plan to add more branches.`,
+          'PLAN_LIMIT_REACHED',
+          { upgradeRequired: true, recommendedPlan: limits.proStoreOption === 3 ? 'PRO' : 'PREMIUM', currentPlan: subscription.planCode, limitType: 'branches', maxAllowed: limits.maxBranches, currentCount: currentBranches }
+        );
+      }
+    }
+  }
+
   const rawCode = V.str(b.code, 'Branch Code', { required: true, max: 20 });
   const code = rawCode.trim().toUpperCase().replace(/[^A-Z0-9_\-]/g, '');
   if (!code) throw bad('Branch code must contain alphanumeric characters (e.g. BR-NORTH, T-NAGAR)', 'VALIDATION');
@@ -223,6 +273,14 @@ r.post('/api/branches', requirePerm('settings'), async (ctx) => {
   const countersList: string[] = Array.isArray(b.counters) && b.counters.length > 0
     ? Array.from(new Set(b.counters.map((c: any) => V.str(c, 'Counter', { required: true, max: 30 }).trim().toUpperCase())))
     : ['COUNTER-1'];
+
+  if (!isDeveloper && limits.maxCountersPerBranch !== null && countersList.length > limits.maxCountersPerBranch) {
+    throw forbidden(
+      `Upgrade Plan: Your ${subscription.planName}${limits.proStoreOption ? ` (${limits.proStoreOption} Stores)` : ''} plan allows up to ${limits.maxCountersPerBranch} counters per branch.`,
+      'PLAN_LIMIT_REACHED',
+      { upgradeRequired: true, recommendedPlan: 'PREMIUM', currentPlan: subscription.planCode, limitType: 'counters', maxAllowed: limits.maxCountersPerBranch }
+    );
+  }
 
   // Check duplicate branch code within tenant
   const existing = await ctx.db.one('SELECT id FROM branches WHERE tenant_id = ? AND code = ?', [tenantId, code]);
@@ -276,8 +334,9 @@ r.post('/api/branches', requirePerm('settings'), async (ctx) => {
     });
   });
 
-  // Automatically provision dedicated manager counter for this branch (and admin counter if MAIN)
-  await ensureDedicatedCounters(ctx.db, tenantId);
+  // Automatically provision dedicated manager counter only when Multi-Branch / Managers are enabled
+  const allowManagerCounter = isDeveloper || (limits.allowBranchCreation && limits.maxManagers !== 0);
+  await ensureDedicatedCounters(ctx.db, tenantId, { allowManagerCounter });
 
   const row = await ctx.db.one<any>(
       `SELECT b.*, u.name AS manager_name, u.email AS manager_email, u.username AS manager_username,
@@ -859,6 +918,9 @@ r.delete('/api/branches/:id', requirePerm('settings'), async (ctx) => {
           );
         }
         if (dropIds.length) await q.exec('DELETE FROM users WHERE tenant_id = ? AND id = ANY(?::text[])', [tenantId, dropIds]);
+        for (const removedId of [...keepIds, ...dropIds]) {
+          await removeUserFromDirectory(ctx.masterDb, tenantId, removedId);
+        }
         summary.usersDeactivated = keepIds.length;
         summary.usersDeleted = dropIds.length;
       }

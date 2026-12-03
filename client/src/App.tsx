@@ -89,6 +89,7 @@ import { StockTransferView } from './components/inventory/StockTransferView';
 import { ModuleManagementView } from './components/settings/ModuleManagementView';
 import { SubscriptionManagementView } from './components/settings/SubscriptionManagementView';
 import { DeveloperSubscriptionPortal, type DeveloperSection } from './components/settings/DeveloperSubscriptionPortal';
+import { PlanAccessControlView } from './components/settings/PlanAccessControlView';
 import { SubscriptionRestrictedView } from './components/common/SubscriptionRestrictedView';
 import { DeveloperModeModal } from './components/common/DeveloperModeModal';
 import { DeveloperModeIndicator } from './components/common/DeveloperModeIndicator';
@@ -100,6 +101,7 @@ import {
 } from '../../shared/modules.ts';
 import {
   checkSubscriptionFeature,
+  getSubscriptionLimits,
   isModuleAllowedBySubscription,
   isTabAllowedBySubscription,
   type FeatureKey,
@@ -199,6 +201,8 @@ import {
   History,
   CreditCard,
   CheckCircle2,
+  Database,
+  Sliders,
 } from 'lucide-react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { PrintBarcodeModal } from './components/PrintBarcodeModal';
@@ -1082,7 +1086,6 @@ export function App() {
   // Multi-business state
   const [demoBusinesses, setDemoBusinesses] = useState<DemoBusiness[]>([]);
   const [myBusinesses, setMyBusinesses] = useState<DemoBusiness[]>([]);
-  const [showBusinessDropdown, setShowBusinessDropdown] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   // Top header notifications popover state and ref
@@ -1438,8 +1441,10 @@ export function App() {
       'Trial Customers',
       'Active Customers',
       'Plan Management',
+      'Plan Access Control',
       'Payment Status',
       'Subscription History',
+      'Tenant Databases',
       'Module Management',
     ]);
     if (!isDeveloperUser && devOnlyTabs.has(activeSettingsTab)) {
@@ -1456,20 +1461,84 @@ export function App() {
     return 'cashier';
   }, [user?.role]);
 
-  const isModuleVisible = useCallback(
-    (moduleKey: string) => {
-      if (!isModuleEnabledForRole(moduleAccessConfig, currentUserRoleKey, moduleKey)) {
-        return false;
-      }
-      return isModuleAllowedBySubscription(subscription, moduleKey);
-    },
-    [moduleAccessConfig, currentUserRoleKey, subscription]
+  const isModuleRoleVisible = useCallback(
+    (moduleKey: string) => isModuleEnabledForRole(moduleAccessConfig, currentUserRoleKey, moduleKey),
+    [moduleAccessConfig, currentUserRoleKey]
   );
+
+  const isModuleLockedByPlan = useCallback(
+    (moduleKey: string) => !isDeveloperUser && !isModuleAllowedBySubscription(subscription, moduleKey),
+    [isDeveloperUser, subscription]
+  );
+
+  const isModuleVisible = useCallback(
+    (moduleKey: string) => isModuleRoleVisible(moduleKey) && !isModuleLockedByPlan(moduleKey),
+    [isModuleRoleVisible, isModuleLockedByPlan]
+  );
+
+  const renderPlanCrownSlot = (keyName: string) => (
+    <span className="nav-right-slot" key={`crown-${keyName}`}>
+      <span className="nav-plan-crown-badge" aria-hidden="true">
+        <Crown size={15} strokeWidth={2.2} />
+      </span>
+    </span>
+  );
+
+  const renderSidebarNavItem = ({
+    moduleKey,
+    active,
+    extraClassName = '',
+    onClick,
+    title,
+    icon,
+    label,
+    rightSlot,
+    ariaExpanded,
+  }: {
+    moduleKey: string;
+    active?: boolean;
+    extraClassName?: string;
+    onClick: () => void;
+    title?: string;
+    icon: React.ReactNode;
+    label: React.ReactNode;
+    rightSlot?: React.ReactNode;
+    ariaExpanded?: boolean;
+  }) => {
+    const locked = isModuleLockedByPlan(moduleKey);
+    const tooltipLabel = locked ? 'Upgrade Plan' : (title || (typeof label === 'string' ? label : ''));
+    const showTooltip = (locked || isSidebarCollapsed) && Boolean(tooltipLabel);
+    return (
+      <Tooltip label={tooltipLabel} position="right" disabled={!showTooltip}>
+        <button
+          type="button"
+          className={`sidebar-nav-item ${!locked && active ? 'active' : ''} ${!locked ? extraClassName : ''} ${locked ? 'plan-locked' : ''}`.trim()}
+          onClick={() => {
+            if (!locked) onClick();
+          }}
+          aria-label={tooltipLabel || undefined}
+          aria-disabled={locked || undefined}
+          aria-expanded={!locked ? ariaExpanded : undefined}
+        >
+          <span className="nav-icon">{icon}</span>
+          <span className="nav-text">{label}</span>
+          {locked ? renderPlanCrownSlot(moduleKey) : rightSlot}
+        </button>
+      </Tooltip>
+    );
+  };
 
   const hasPlanFeature = useCallback(
     (featureKey: FeatureKey) => checkSubscriptionFeature(subscription, featureKey).allowed,
     [subscription]
   );
+
+  const planLimits = useMemo(() => getSubscriptionLimits(subscription), [subscription]);
+  const canBarcodeMgmt = isDeveloperUser || hasPlanFeature('barcode_management');
+  const canPhotoToExcel = isDeveloperUser || hasPlanFeature('photo_to_excel');
+  const canPhoneScanner = isDeveloperUser || hasPlanFeature('phone_scanner');
+  const canPosCamera = isDeveloperUser || hasPlanFeature('pos_camera');
+  const isProductLimitReached = !isDeveloperUser && planLimits.maxProducts !== null && items.length >= planLimits.maxProducts;
 
   useEffect(() => {
     let active = true;
@@ -4032,6 +4101,9 @@ export function App() {
 
   const loadReports = async (overrideBranch?: string) => {
     if (!can(user?.role as any, 'reports')) return;
+    if (!isDeveloperUser && (!subscription || (!hasPlanFeature('advanced_reports') && !hasPlanFeature('advanced_analytics')))) {
+      return;
+    }
     try {
       const bScope = overrideBranch !== undefined ? overrideBranch : selectedBranchScope;
       const query = bScope && bScope.toLowerCase() !== 'all' ? `?branch=${encodeURIComponent(bScope)}` : '';
@@ -4041,6 +4113,13 @@ export function App() {
       console.error('Failed to load reports', err);
     }
   };
+
+  useEffect(() => {
+    if (!user || !subscription) return;
+    if (isDeveloperUser || hasPlanFeature('advanced_reports') || hasPlanFeature('advanced_analytics')) {
+      loadReports();
+    }
+  }, [user?.id, subscription?.effectiveStatus, subscription?.planCode, hasPlanFeature]);
 
   // Business Switcher (strictly within user's own businesses/branches or sandbox demo)
   const handleSwitchBusiness = async (tenantId: string) => {
@@ -4082,7 +4161,6 @@ export function App() {
       setQuickCustomerName('');
       setAppliedDiscountPercent(0);
       setSelectedCategory('ALL');
-      setShowBusinessDropdown(false);
       showToast(`Switched to ${res.shop.name} (${getBusinessLabel(res.shop.businessType)})`);
       loadMyBusinesses();
     } catch (err: any) {
@@ -7152,6 +7230,10 @@ export function App() {
   };
 
   const openAddItemModal = () => {
+    if (!isDeveloperUser && planLimits.maxProducts !== null && items.length >= planLimits.maxProducts) {
+      showToast(`Upgrade Plan: Maximum limit of ${planLimits.maxProducts.toLocaleString('en-IN')} products reached.`, 'warning');
+      return;
+    }
     setEditingItem(null);
     setItemFormName('');
     setItemFormSku('');
@@ -8963,169 +9045,6 @@ export function App() {
             {/* Rail Divider visible in collapsed mode */}
             <div className="sidebar-rail-divider" aria-hidden="true" />
 
-            {/* Interactive Multi-Business Switcher & Store Profile (Hidden for Developer Portal) */}
-            {!isDeveloperUser && (
-            <div className="sidebar-store-wrapper">
-              <button
-                type="button"
-                className="sidebar-store-btn"
-                onClick={() => {
-                  setShowBusinessDropdown(!showBusinessDropdown);
-                }}
-                title={shop?.name || 'Store Profile'}
-              >
-                <div className="sidebar-store-icon-tile">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
-                    <polyline points="9 22 9 12 15 12 15 22"></polyline>
-                  </svg>
-                </div>
-                <div className="sidebar-store-info">
-                  <span className="sidebar-store-name">
-                    {shop?.name || 'Shree Krishna Supermarket'}
-                  </span>
-                  <span className="sidebar-store-badge">
-                    {getBusinessLabel(shop?.businessType)}
-                  </span>
-                </div>
-                <span className="sidebar-store-chevron" aria-hidden="true">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                    <polyline points="6 9 12 15 18 9" />
-                  </svg>
-                </span>
-              </button>
-
-              {showBusinessDropdown && (
-                <>
-                  <div
-                    className="dropdown-backdrop"
-                    onClick={() => setShowBusinessDropdown(false)}
-                  />
-                  <div className="business-dropdown-menu sidebar-dropdown-flyout">
-                    <div className="dropdown-header">
-                      <span>Store Profile</span>
-                      <span className="store-isolation-badge">
-                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '4px', verticalAlign: '-1px' }}>
-                          <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-                          <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                        </svg>
-                        Isolated Partition
-                      </span>
-                    </div>
-
-                    <div style={{ padding: '0.65rem' }}>
-                      {/* Active Store Identity Card */}
-                      <div className="store-profile-card">
-                        <div className="store-profile-header">
-                          <span className="store-profile-name">{shop?.name || 'Your Store'}</span>
-                          <span className={`biz-badge biz-${shop?.businessType || 'retail'}`}>
-                            {getBusinessIcon(shop?.businessType)} {getBusinessLabel(shop?.businessType)}
-                          </span>
-                        </div>
-
-                        <div className="store-profile-meta-grid">
-                          <div className="store-meta-item">
-                            <span className="store-meta-label">GSTIN</span>
-                            <span className="store-meta-val">{shop?.gstin || 'Unregistered B2C'}</span>
-                          </div>
-                          <div className="store-meta-item">
-                            <span className="store-meta-label">Phone</span>
-                            <span className="store-meta-val">{shop?.phone || 'Not configured'}</span>
-                          </div>
-                          <div className="store-meta-item">
-                            <span className="store-meta-label">Address</span>
-                            <span className="store-meta-val">{shop?.address || 'Store location not specified'}</span>
-                          </div>
-                        </div>
-
-                        {/* Quick navigation actions */}
-                        <div className="store-quick-actions">
-                          {user?.role !== 'cashier' && (
-                            <button
-                              type="button"
-                              className="store-quick-action-btn"
-                              onClick={() => {
-                                setActiveTab('settings');
-                                setShowBusinessDropdown(false);
-                              }}
-                            >
-                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '5px', verticalAlign: '-2px' }}>
-                                <circle cx="12" cy="12" r="3" />
-                                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-                              </svg>
-                              Store Profile &amp; Settings
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="store-quick-action-btn"
-                            onClick={() => {
-                              setActiveTab('pos');
-                              setShowBusinessDropdown(false);
-                            }}
-                          >
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '5px', verticalAlign: '-2px' }}>
-                              <circle cx="9" cy="21" r="1" />
-                              <circle cx="20" cy="21" r="1" />
-                              <path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6" />
-                            </svg>
-                            Open POS Quick Billing
-                          </button>
-                          {user?.role !== 'cashier' && (
-                            <button
-                              type="button"
-                              className="store-quick-action-btn"
-                              onClick={() => {
-                                setActiveTab('reports');
-                                setShowBusinessDropdown(false);
-                              }}
-                            >
-                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '5px', verticalAlign: '-2px' }}>
-                                <line x1="18" y1="20" x2="18" y2="10" />
-                                <line x1="12" y1="20" x2="12" y2="4" />
-                                <line x1="6" y1="20" x2="6" y2="14" />
-                                <line x1="2" y1="20" x2="22" y2="20" />
-                              </svg>
-                              Sales Reports &amp; Analytics
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="store-single-tenant-note">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-                          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                        </svg>
-                        <span>
-                          <strong>Single-Business License Active:</strong> Your store data is strictly private to your account. No cross-store data leaks.
-                        </span>
-                      </div>
-                    </div>
-
-                    {user?.role !== 'cashier' && (
-                      <div className="dropdown-footer">
-                        <button
-                          className="btn btn-secondary"
-                          style={{ width: '100%', padding: '0.45rem', fontSize: '0.8rem', justifyContent: 'center' }}
-                          onClick={() => {
-                            setShowBusinessDropdown(false);
-                            setActiveTab('settings');
-                          }}
-                        >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '6px' }}>
-                            <circle cx="12" cy="12" r="3" />
-                            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-                          </svg>
-                          Store Profile &amp; Tax Settings
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </>
-              )}
-            </div>
-            )}
-
             {/* Navigation Links - Strictly Tailored per Role */}
             <nav className="sidebar-nav">
               {isDeveloperUser ? (
@@ -9140,120 +9059,108 @@ export function App() {
                       { tab: 'Trial Customers', label: 'Trial Customers', icon: Hourglass },
                       { tab: 'Active Customers', label: 'Active Customers', icon: CheckCircle2 },
                       { tab: 'Plan Management', label: 'Plan Management', icon: Crown },
+                      { tab: 'Plan Access Control', label: 'Plan Access Control', icon: Sliders },
                       { tab: 'Payment Status', label: 'Payment Status', icon: CreditCard },
                       { tab: 'Subscription History', label: 'Subscription History', icon: History },
+                      { tab: 'Tenant Databases', label: 'Tenant Databases', icon: Database },
                       { tab: 'Module Management', label: 'Module Management', icon: Layers },
                     ] as const
                   ).map((item) => {
                     const NavIcon = item.icon;
                     const isAct = activeTab === 'settings' && activeSettingsTab === item.tab;
                     return (
-                      <button
-                        key={item.tab}
-                        type="button"
-                        className={`sidebar-nav-item ${isAct ? 'active' : ''}`}
-                        onClick={() => {
-                          setActiveTab('settings');
-                          setActiveSettingsTab(item.tab);
-                        }}
-                        title={item.label}
-                      >
-                        <span className="nav-icon">
-                          <NavIcon size={18} strokeWidth={2.2} />
-                        </span>
-                        <span className="nav-text">{item.label}</span>
-                      </button>
+                      <Tooltip key={item.tab} label={item.label} position="right" disabled={!isSidebarCollapsed}>
+                        <button
+                          type="button"
+                          className={`sidebar-nav-item ${isAct ? 'active' : ''}`}
+                          onClick={() => {
+                            setActiveTab('settings');
+                            setActiveSettingsTab(item.tab);
+                          }}
+                          aria-label={item.label}
+                        >
+                          <span className="nav-icon">
+                            <NavIcon size={18} strokeWidth={2.2} />
+                          </span>
+                          <span className="nav-text">{item.label}</span>
+                        </button>
+                      </Tooltip>
                     );
                   })}
                 </>
               ) : (
                 <>
               {/* 1. Dashboard Tab - Strictly hidden for Cashier */}
-              {user.role !== 'cashier' && isModuleVisible('dashboard') && (
-                <button
-                  type="button"
-                  className={`sidebar-nav-item ${activeTab === 'dashboard' ? 'active' : ''}`}
-                  onClick={() => setActiveTab('dashboard')}
-                  title={user.role === 'owner' ? 'Dashboard' : 'Branch Dashboard'}
-                >
-                  <span className="nav-icon">
-                    <LayoutDashboard size={20} strokeWidth={2.2} />
-                  </span>
-                  <span className="nav-text">
-                    {user.role === 'owner' ? 'Dashboard' : 'Branch Dashboard'}
-                  </span>
-                </button>
-              )}
+              {user.role !== 'cashier' && isModuleRoleVisible('dashboard') && renderSidebarNavItem({
+                moduleKey: 'dashboard',
+                active: activeTab === 'dashboard',
+                onClick: () => setActiveTab('dashboard'),
+                title: user.role === 'owner' ? 'Dashboard' : 'Branch Dashboard',
+                icon: <LayoutDashboard size={20} strokeWidth={2.2} />,
+                label: user.role === 'owner' ? 'Dashboard' : 'Branch Dashboard',
+              })}
 
               {/* 2. POS Counter - Available to Cashier, Store Manager, and Super Admin */}
-              {(user.role === 'cashier' || isModuleVisible('pos')) && (
-                <button
-                  type="button"
-                  className={`sidebar-nav-item ${activeTab === 'pos' ? 'active' : ''}`}
-                  onClick={() => setActiveTab('pos')}
-                  title="POS Counter (F1)"
-                >
-                  <span className="nav-icon">
-                    <ShoppingCart size={20} strokeWidth={2.2} />
-                  </span>
-                  <span className="nav-text">POS Counter</span>
-                </button>
-              )}
+              {(user.role === 'cashier' || isModuleRoleVisible('pos')) && renderSidebarNavItem({
+                moduleKey: 'pos',
+                active: activeTab === 'pos',
+                onClick: () => setActiveTab('pos'),
+                title: 'POS Counter (F1)',
+                icon: <ShoppingCart size={20} strokeWidth={2.2} />,
+                label: 'POS Counter',
+              })}
 
               {/* 2b. Wholesale Billing (Traditional A4 Tax Invoices) - STRICTLY ADMIN ONLY */}
-              {user?.role !== 'cashier' && isModuleVisible('wholesale') && (
-                <button
-                  type="button"
-                  className={`sidebar-nav-item ${activeTab === 'wholesale' ? 'active' : ''}`}
-                  onClick={() => setActiveTab('wholesale')}
-                  title="Wholesale Billing (B2B Tax Invoices)"
-                >
-                  <span className="nav-icon">
-                    <Warehouse size={20} strokeWidth={2.2} />
-                  </span>
-                  <span className="nav-text">Wholesale Billing</span>
-                </button>
-              )}
+              {user?.role !== 'cashier' && isModuleRoleVisible('wholesale') && renderSidebarNavItem({
+                moduleKey: 'wholesale',
+                active: activeTab === 'wholesale',
+                onClick: () => setActiveTab('wholesale'),
+                title: 'Wholesale Billing (B2B Tax Invoices)',
+                icon: <Warehouse size={20} strokeWidth={2.2} />,
+                label: 'Wholesale Billing',
+              })}
 
               {/* 3. Cashier Shifts: ONLY for Cashier */}
               {user?.role === 'cashier' && (
-                <button
-                  type="button"
-                  className={`sidebar-nav-item ${activeTab === 'shifts' ? 'active' : ''}`}
-                  onClick={() => setActiveTab('shifts')}
-                  title="My Cashier"
-                >
-                  <span className="nav-icon">
-                    <Clock size={20} strokeWidth={2.2} />
-                  </span>
-                  <span className="nav-text">My Cashier</span>
-                  {activeShiftNumber ? (
-                    <span className="nav-shift-badge active" title={`Active Shift: ${activeShiftNumber}`}>
-                      ● #{String(activeShiftNumber).split('-').pop()}
+                <Tooltip label="My Cashier" position="right" disabled={!isSidebarCollapsed}>
+                  <button
+                    type="button"
+                    className={`sidebar-nav-item ${activeTab === 'shifts' ? 'active' : ''}`}
+                    onClick={() => setActiveTab('shifts')}
+                    aria-label="My Cashier"
+                  >
+                    <span className="nav-icon">
+                      <Clock size={20} strokeWidth={2.2} />
                     </span>
-                  ) : (
-                    <span className="nav-shift-badge closed">
-                      Closed
-                    </span>
-                  )}
-                </button>
+                    <span className="nav-text">My Cashier</span>
+                    {activeShiftNumber ? (
+                      <span className="nav-shift-badge active" aria-label={`Active Shift: ${activeShiftNumber}`}>
+                        ● #{String(activeShiftNumber).split('-').pop()}
+                      </span>
+                    ) : (
+                      <span className="nav-shift-badge closed">
+                        Closed
+                      </span>
+                    )}
+                  </button>
+                </Tooltip>
               )}
 
               {/* 3b. Notifications & Shift Alerts: Strictly Super Admin & Store Manager */}
-              {user.role !== 'cashier' && isModuleVisible('notifications') && (
-                <button
-                  type="button"
-                  className={`sidebar-nav-item ${activeTab === 'notifications' ? 'active' : ''} ${unreadShiftNotifCount > 0 ? 'has-badge' : ''}`}
-                  onClick={() => setActiveTab('notifications')}
-                  title={`Notifications & Shift Alerts (${unreadShiftNotifCount > 0 ? `${unreadShiftNotifCount} unread` : `${shiftNotifications.length} alerts`})`}
-                >
-                  <span className="nav-icon">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
-                      <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
-                    </svg>
-                  </span>
-                  <span className="nav-text">Notifications</span>
+              {user.role !== 'cashier' && isModuleRoleVisible('notifications') && renderSidebarNavItem({
+                moduleKey: 'notifications',
+                active: activeTab === 'notifications',
+                extraClassName: unreadShiftNotifCount > 0 ? 'has-badge' : '',
+                onClick: () => setActiveTab('notifications'),
+                title: `Notifications & Shift Alerts (${unreadShiftNotifCount > 0 ? `${unreadShiftNotifCount} unread` : `${shiftNotifications.length} alerts`})`,
+                icon: (
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+                    <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+                  </svg>
+                ),
+                label: 'Notifications',
+                rightSlot: (
                   <span className="nav-right-slot">
                     {unreadShiftNotifCount > 0 ? (
                       <span className="nav-count-badge notif-alert-badge" style={{ background: 'var(--primary, #0F766E)', color: '#ffffff', fontWeight: 800 }}>
@@ -9263,482 +9170,432 @@ export function App() {
                       <span className="nav-count-badge">{shiftNotifications.length}</span>
                     ) : null}
                   </span>
-                </button>
-              )}
-              {user.role !== 'cashier' && isModuleVisible('items') && (
-                <button
-                  type="button"
-                  className={`sidebar-nav-item ${activeTab === 'items' ? 'active' : ''} ${items.length > 0 ? 'has-badge' : ''}`}
-                  onClick={() => setActiveTab('items')}
-                  title={`Products (${items.length} items)`}
-                >
-                  <span className="nav-icon">
-                    <Package size={20} strokeWidth={2.2} />
-                  </span>
-                  <span className="nav-text">Products</span>
+                ),
+              })}
+
+              {user.role !== 'cashier' && isModuleRoleVisible('items') && renderSidebarNavItem({
+                moduleKey: 'items',
+                active: activeTab === 'items',
+                extraClassName: items.length > 0 ? 'has-badge' : '',
+                onClick: () => setActiveTab('items'),
+                title: `Products (${items.length} items)`,
+                icon: <Package size={20} strokeWidth={2.2} />,
+                label: 'Products',
+                rightSlot: (
                   <span className="nav-right-slot">
                     <span className="nav-count-badge">{items.length}</span>
                   </span>
-                </button>
-              )}
+                ),
+              })}
 
               {/* 4b. Categories: Dedicated Module */}
-              {user.role !== 'cashier' && isModuleVisible('categories') && (
-                <button
-                  type="button"
-                  className={`sidebar-nav-item ${activeTab === 'categories' ? 'active' : ''} ${categoriesList.length > 0 ? 'has-badge' : ''}`}
-                  onClick={() => setActiveTab('categories')}
-                  title={`Categories (${categoriesList.length} categories)`}
-                >
-                  <span className="nav-icon">
-                    <Tag size={20} strokeWidth={2.2} />
-                  </span>
-                  <span className="nav-text">Categories</span>
+              {user.role !== 'cashier' && isModuleRoleVisible('categories') && renderSidebarNavItem({
+                moduleKey: 'categories',
+                active: activeTab === 'categories',
+                extraClassName: categoriesList.length > 0 ? 'has-badge' : '',
+                onClick: () => setActiveTab('categories'),
+                title: `Categories (${categoriesList.length} categories)`,
+                icon: <Tag size={20} strokeWidth={2.2} />,
+                label: 'Categories',
+                rightSlot: (
                   <span className="nav-right-slot">
                     <span className="nav-count-badge">{categoriesList.length}</span>
                   </span>
-                </button>
-              )}
+                ),
+              })}
 
               {/* 5. Inventory Hub with Submenu: Only for Store Manager and Super Admin */}
-              {user.role !== 'cashier' && isModuleVisible('inventory') && (
+              {user.role !== 'cashier' && isModuleRoleVisible('inventory') && (
                 <>
-                  <button
-                    type="button"
-                    className={`sidebar-nav-item ${isInventoryTabActive ? 'has-active-child' : ''} ${isInventoryOpen && !isInventoryTabActive ? 'open-highlight' : ''}`}
-                    onClick={() => {
+                  {renderSidebarNavItem({
+                    moduleKey: 'inventory',
+                    active: false,
+                    extraClassName: `${isInventoryTabActive ? 'has-active-child' : ''} ${isInventoryOpen && !isInventoryTabActive ? 'open-highlight' : ''}`.trim(),
+                    onClick: () => {
                       if (isSidebarCollapsed) {
                         setIsSidebarCollapsed(false);
                       }
                       handleInventoryClick();
-                    }}
-                    aria-expanded={isInventoryOpen}
-                    title="Inventory Hub & Stock Operations"
-                  >
-                    <span className="nav-icon">
-                      <Layers size={20} strokeWidth={2.2} />
-                    </span>
-                    <span className="nav-text">Inventory Hub</span>
-                    <span className="nav-right-slot">
-                      {totalStockAlerts > 0 && (
-                        <span
-                          className={`nav-count-badge ${outOfStockItems.length > 0 ? 'blinking-badge-red' : 'blinking-badge-amber'}`}
-                          title={`${outOfStockItems.length} out of stock, ${lowStockItems.length} low stock`}
-                        >
-                          {totalStockAlerts}
+                    },
+                    ariaExpanded: isInventoryOpen,
+                    title: 'Inventory Hub & Stock Operations',
+                    icon: <Layers size={20} strokeWidth={2.2} />,
+                    label: 'Inventory Hub',
+                    rightSlot: (
+                      <span className="nav-right-slot">
+                        {totalStockAlerts > 0 && (
+                          <span
+                            className={`nav-count-badge ${outOfStockItems.length > 0 ? 'blinking-badge-red' : 'blinking-badge-amber'}`}
+                            title={`${outOfStockItems.length} out of stock, ${lowStockItems.length} low stock`}
+                          >
+                            {totalStockAlerts}
+                          </span>
+                        )}
+                        <span className={`sidebar-chevron ${isInventoryOpen ? 'open' : ''}`} aria-hidden="true">
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="6 9 12 15 18 9" />
+                          </svg>
                         </span>
-                      )}
-                      <span className={`sidebar-chevron ${isInventoryOpen ? 'open' : ''}`} aria-hidden="true">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                          <polyline points="6 9 12 15 18 9" />
-                        </svg>
                       </span>
-                    </span>
-                  </button>
+                    ),
+                  })}
 
-                  {!isSidebarCollapsed && isInventoryOpen && (
+                  {!isModuleLockedByPlan('inventory') && !isSidebarCollapsed && isInventoryOpen && (
                     <div className="sidebar-sub-items">
-                      {isModuleVisible('inventory.transfers') && (
-                        <button
-                          type="button"
-                          className={`sidebar-nav-item ${activeTab === 'stock-transfer' ? 'active' : ''}`}
-                          onClick={() => {
-                            setActiveTab('stock-transfer');
-                          }}
-                          title="Stock Transfer"
-                        >
-                          <span className="nav-icon">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                              <polyline points="17 1 21 5 17 9" />
-                              <path d="M3 11V9a4 4 0 0 1 4-4h14" />
-                              <polyline points="7 23 3 19 7 15" />
-                              <path d="M21 13v2a4 4 0 0 1-4 4H3" />
-                            </svg>
-                          </span>
-                          <span className="nav-text">Stock Transfer</span>
-                        </button>
-                      )}
-                      {isModuleVisible('inventory.adjustment') && (
-                        <button
-                          type="button"
-                          className={`sidebar-nav-item ${activeTab === 'inventory' ? 'active' : ''}`}
-                          onClick={() => {
-                            setActiveTab('inventory');
-                          }}
-                          title="Stock Adjustment"
-                        >
-                          <span className="nav-icon">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                              <line x1="4" y1="21" x2="4" y2="14" />
-                              <line x1="4" y1="10" x2="4" y2="3" />
-                              <line x1="12" y1="21" x2="12" y2="12" />
-                              <line x1="12" y1="8" x2="12" y2="3" />
-                              <line x1="20" y1="21" x2="20" y2="16" />
-                              <line x1="20" y1="12" x2="20" y2="3" />
-                              <line x1="1" y1="14" x2="7" y2="14" />
-                              <line x1="9" y1="8" x2="15" y2="8" />
-                              <line x1="17" y1="16" x2="23" y2="16" />
-                            </svg>
-                          </span>
-                          <span className="nav-text">Stock Adjustment</span>
-                        </button>
-                      )}
-                      {isModuleVisible('inventory.reports') && (
-                        <button
-                          type="button"
-                          className={`sidebar-nav-item ${activeTab === 'product-movement' ? 'active' : ''}`}
-                          onClick={() => {
-                            setActiveTab('product-movement');
-                          }}
-                          title="Stock Report"
-                        >
-                          <span className="nav-icon">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                              <polyline points="23 6 13.5 15.5 8.5 10.5 1 18" />
-                              <polyline points="17 6 23 6 23 12" />
-                            </svg>
-                          </span>
-                          <span className="nav-text">Stock Report</span>
-                        </button>
-                      )}
+                      {isModuleRoleVisible('inventory.transfers') && renderSidebarNavItem({
+                        moduleKey: 'inventory.transfers',
+                        active: activeTab === 'stock-transfer',
+                        onClick: () => setActiveTab('stock-transfer'),
+                        title: 'Stock Transfer',
+                        icon: (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="17 1 21 5 17 9" />
+                            <path d="M3 11V9a4 4 0 0 1 4-4h14" />
+                            <polyline points="7 23 3 19 7 15" />
+                            <path d="M21 13v2a4 4 0 0 1-4 4H3" />
+                          </svg>
+                        ),
+                        label: 'Stock Transfer',
+                      })}
+                      {isModuleRoleVisible('inventory.adjustment') && renderSidebarNavItem({
+                        moduleKey: 'inventory.adjustment',
+                        active: activeTab === 'inventory',
+                        onClick: () => setActiveTab('inventory'),
+                        title: 'Stock Adjustment',
+                        icon: (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <line x1="4" y1="21" x2="4" y2="14" />
+                            <line x1="4" y1="10" x2="4" y2="3" />
+                            <line x1="12" y1="21" x2="12" y2="12" />
+                            <line x1="12" y1="8" x2="12" y2="3" />
+                            <line x1="20" y1="21" x2="20" y2="16" />
+                            <line x1="20" y1="12" x2="20" y2="3" />
+                            <line x1="1" y1="14" x2="7" y2="14" />
+                            <line x1="9" y1="8" x2="15" y2="8" />
+                            <line x1="17" y1="16" x2="23" y2="16" />
+                          </svg>
+                        ),
+                        label: 'Stock Adjustment',
+                      })}
+                      {isModuleRoleVisible('inventory.reports') && renderSidebarNavItem({
+                        moduleKey: 'inventory.reports',
+                        active: activeTab === 'product-movement',
+                        onClick: () => setActiveTab('product-movement'),
+                        title: 'Stock Report',
+                        icon: (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="23 6 13.5 15.5 8.5 10.5 1 18" />
+                            <polyline points="17 6 23 6 23 12" />
+                          </svg>
+                        ),
+                        label: 'Stock Report',
+                      })}
                     </div>
                   )}
                 </>
               )}
 
               {/* Sales Analysis: For Store Manager and Super Admin */}
-              {user.role !== 'cashier' && isModuleVisible('sales-analysis') && (
-                <button
-                  type="button"
-                  className={`sidebar-nav-item ${activeTab === 'sales-analysis' ? 'active' : ''}`}
-                  onClick={() => setActiveTab('sales-analysis')}
-                  title="Sales Analysis"
-                >
-                  <span className="nav-icon">
-                    <BarChart2 size={20} strokeWidth={2.2} />
-                  </span>
-                  <span className="nav-text">Sales Analysis</span>
-                </button>
-              )}
+              {user.role !== 'cashier' && isModuleRoleVisible('sales-analysis') && renderSidebarNavItem({
+                moduleKey: 'sales-analysis',
+                active: activeTab === 'sales-analysis',
+                onClick: () => setActiveTab('sales-analysis'),
+                title: 'Sales Analysis',
+                icon: <BarChart2 size={20} strokeWidth={2.2} />,
+                label: 'Sales Analysis',
+              })}
 
               {/* Discounts & Promotions: For Store Manager and Super Admin */}
-              {user.role !== 'cashier' && isModuleVisible('promotions') && (
-                <button
-                  type="button"
-                  className={`sidebar-nav-item ${activeTab === 'promotions' ? 'active' : ''}`}
-                  onClick={() => setActiveTab('promotions')}
-                  title="Discounts & Promotions"
-                >
-                  <span className="nav-icon">
-                    <Percent size={20} strokeWidth={2.2} />
-                  </span>
-                  <span className="nav-text">Discounts &amp; Offers</span>
-                </button>
-              )}
+              {user.role !== 'cashier' && isModuleRoleVisible('promotions') && renderSidebarNavItem({
+                moduleKey: 'promotions',
+                active: activeTab === 'promotions',
+                onClick: () => setActiveTab('promotions'),
+                title: 'Discounts & Promotions',
+                icon: <Percent size={20} strokeWidth={2.2} />,
+                label: <>Discounts &amp; Offers</>,
+              })}
 
               {/* Cashier Recent Bills & Day Closing */}
               {user?.role === 'cashier' && (
                 <>
-                  <button
-                    type="button"
-                    className={`sidebar-nav-item ${activeTab === 'invoices' ? 'active' : ''}`}
-                    onClick={() => setActiveTab('invoices')}
-                    title="Recent Bills"
-                  >
-                    <span className="nav-icon">
-                      <Receipt size={20} strokeWidth={2.2} />
-                    </span>
-                    <span className="nav-text">Recent Bills</span>
-                  </button>
+                  <Tooltip label="Recent Bills" position="right" disabled={!isSidebarCollapsed}>
+                    <button
+                      type="button"
+                      className={`sidebar-nav-item ${activeTab === 'invoices' ? 'active' : ''}`}
+                      onClick={() => setActiveTab('invoices')}
+                      aria-label="Recent Bills"
+                    >
+                      <span className="nav-icon">
+                        <Receipt size={20} strokeWidth={2.2} />
+                      </span>
+                      <span className="nav-text">Recent Bills</span>
+                    </button>
+                  </Tooltip>
 
-                  <button
-                    type="button"
-                    className={`sidebar-nav-item ${activeTab === 'day-closing' ? 'active' : ''}`}
-                    onClick={() => setActiveTab('day-closing')}
-                    title="Day Closing & Register Reconciliation"
-                  >
-                    <span className="nav-icon">
-                      <Lock size={20} strokeWidth={2.2} />
-                    </span>
-                    <span className="nav-text">Day Closing</span>
-                  </button>
+                  <Tooltip label="Day Closing & Register Reconciliation" position="right" disabled={!isSidebarCollapsed}>
+                    <button
+                      type="button"
+                      className={`sidebar-nav-item ${activeTab === 'day-closing' ? 'active' : ''}`}
+                      onClick={() => setActiveTab('day-closing')}
+                      aria-label="Day Closing & Register Reconciliation"
+                    >
+                      <span className="nav-icon">
+                        <Lock size={20} strokeWidth={2.2} />
+                      </span>
+                      <span className="nav-text">Day Closing</span>
+                    </button>
+                  </Tooltip>
                 </>
               )}
 
               {/* 7. Customers: Only for Store Manager and Super Admin */}
-              {user.role !== 'cashier' && isModuleVisible('customers') && (
-                <button
-                  type="button"
-                  className={`sidebar-nav-item ${activeTab === 'customers' ? 'active' : ''} ${parties.filter((p) => (p.type === 'customer' || !p.type) && p.customerType !== 'wholesale').length > 0 ? 'has-badge' : ''}`}
-                  onClick={() => setActiveTab('customers')}
-                  title={`Customers (${parties.filter((p) => (p.type === 'customer' || !p.type) && p.customerType !== 'wholesale').length})`}
-                >
-                  <span className="nav-icon">
-                    <Users size={20} strokeWidth={2.2} />
-                  </span>
-                  <span className="nav-text">Customers</span>
+              {user.role !== 'cashier' && isModuleRoleVisible('customers') && renderSidebarNavItem({
+                moduleKey: 'customers',
+                active: activeTab === 'customers',
+                extraClassName: parties.filter((p) => (p.type === 'customer' || !p.type) && p.customerType !== 'wholesale').length > 0 ? 'has-badge' : '',
+                onClick: () => setActiveTab('customers'),
+                title: `Customers (${parties.filter((p) => (p.type === 'customer' || !p.type) && p.customerType !== 'wholesale').length})`,
+                icon: <Users size={20} strokeWidth={2.2} />,
+                label: 'Customers',
+                rightSlot: (
                   <span className="nav-right-slot">
                     <span className="nav-count-badge">{parties.filter((p) => (p.type === 'customer' || !p.type) && p.customerType !== 'wholesale').length}</span>
                   </span>
-                </button>
-              )}
+                ),
+              })}
 
               {/* 8. Suppliers: Only for Store Manager and Super Admin */}
-              {user.role !== 'cashier' && isModuleVisible('suppliers') && (
-                <button
-                  type="button"
-                  className={`sidebar-nav-item ${activeTab === 'suppliers' ? 'active' : ''} ${parties.filter((p) => p.type === 'supplier').length > 0 ? 'has-badge' : ''}`}
-                  onClick={() => setActiveTab('suppliers')}
-                  title={`Suppliers (${parties.filter((p) => p.type === 'supplier').length})`}
-                >
-                  <span className="nav-icon">
-                    <Truck size={20} strokeWidth={2.2} />
-                  </span>
-                  <span className="nav-text">Suppliers</span>
+              {user.role !== 'cashier' && isModuleRoleVisible('suppliers') && renderSidebarNavItem({
+                moduleKey: 'suppliers',
+                active: activeTab === 'suppliers',
+                extraClassName: parties.filter((p) => p.type === 'supplier').length > 0 ? 'has-badge' : '',
+                onClick: () => setActiveTab('suppliers'),
+                title: `Suppliers (${parties.filter((p) => p.type === 'supplier').length})`,
+                icon: <Truck size={20} strokeWidth={2.2} />,
+                label: 'Suppliers',
+                rightSlot: (
                   <span className="nav-right-slot">
                     <span className="nav-count-badge">{parties.filter((p) => p.type === 'supplier').length}</span>
                   </span>
-                </button>
-              )}
+                ),
+              })}
 
               {/* ACCOUNTS & FINANCE - Matching upper section nav items */}
-              {user.role !== 'cashier' && isModuleVisible('accounts') && (
+              {user.role !== 'cashier' && isModuleRoleVisible('accounts') && (
                 <>
-                  <button
-                    type="button"
-                    className={`sidebar-nav-item ${isAccountsTabActive ? 'has-active-child' : ''} ${isAccountsOpen && !isAccountsTabActive ? 'open-highlight' : ''}`}
-                    onClick={() => {
+                  {renderSidebarNavItem({
+                    moduleKey: 'accounts',
+                    active: false,
+                    extraClassName: `${isAccountsTabActive ? 'has-active-child' : ''} ${isAccountsOpen && !isAccountsTabActive ? 'open-highlight' : ''}`.trim(),
+                    onClick: () => {
                       if (isSidebarCollapsed) {
                         setIsSidebarCollapsed(false);
                       }
                       setIsAccountsOpen((prev) => !prev);
-                    }}
-                    aria-expanded={isAccountsOpen}
-                  >
-                    <span className="nav-icon">
-                      <Briefcase size={20} strokeWidth={2.2} />
-                    </span>
-                    <span className="nav-text">Accounts &amp; Finance</span>
-                    <span className="nav-right-slot">
-                      <span className={`sidebar-chevron ${isAccountsOpen ? 'open' : ''}`} aria-hidden="true">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                          <polyline points="6 9 12 15 18 9" />
-                        </svg>
+                    },
+                    ariaExpanded: isAccountsOpen,
+                    title: 'Accounts & Finance',
+                    icon: <Briefcase size={20} strokeWidth={2.2} />,
+                    label: <>Accounts &amp; Finance</>,
+                    rightSlot: (
+                      <span className="nav-right-slot">
+                        <span className={`sidebar-chevron ${isAccountsOpen ? 'open' : ''}`} aria-hidden="true">
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="6 9 12 15 18 9" />
+                          </svg>
+                        </span>
                       </span>
-                    </span>
-                  </button>
+                    ),
+                  })}
 
-                  {!isSidebarCollapsed && isAccountsOpen && (
+                  {!isModuleLockedByPlan('accounts') && !isSidebarCollapsed && isAccountsOpen && (
                     <div className="sidebar-sub-items">
-                      {isModuleVisible('accounts.invoices') && (
-                        <button
-                          type="button"
-                          className={`sidebar-nav-item ${activeTab === 'invoices' ? 'active' : ''}`}
-                          onClick={() => setActiveTab('invoices')}
-                        >
-                          <span className="nav-icon">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z" />
-                              <line x1="8" y1="8" x2="16" y2="8" />
-                              <line x1="8" y1="12" x2="16" y2="12" />
-                              <line x1="8" y1="16" x2="12" y2="16" />
-                            </svg>
-                          </span>
-                          <span className="nav-text">Sales &amp; Invoices</span>
-                        </button>
-                      )}
+                      {isModuleRoleVisible('accounts.invoices') && renderSidebarNavItem({
+                        moduleKey: 'accounts.invoices',
+                        active: activeTab === 'invoices',
+                        onClick: () => setActiveTab('invoices'),
+                        icon: (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z" />
+                            <line x1="8" y1="8" x2="16" y2="8" />
+                            <line x1="8" y1="12" x2="16" y2="12" />
+                            <line x1="8" y1="16" x2="12" y2="16" />
+                          </svg>
+                        ),
+                        label: <>Sales &amp; Invoices</>,
+                      })}
 
-                      {can(user?.role as any, 'purchases') && isModuleVisible('accounts.purchases') && (
-                        <button
-                          type="button"
-                          className={`sidebar-nav-item ${activeTab === 'purchases' ? 'active' : ''}`}
-                          onClick={() => {
-                            setActiveTab('purchases');
-                            loadPurchases();
-                          }}
-                        >
-                          <span className="nav-icon">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                              <polyline points="7 10 12 15 17 10" />
-                              <line x1="12" y1="15" x2="12" y2="3" />
-                            </svg>
+                      {can(user?.role as any, 'purchases') && isModuleRoleVisible('accounts.purchases') && renderSidebarNavItem({
+                        moduleKey: 'accounts.purchases',
+                        active: activeTab === 'purchases',
+                        onClick: () => {
+                          setActiveTab('purchases');
+                          loadPurchases();
+                        },
+                        icon: (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                            <polyline points="7 10 12 15 17 10" />
+                            <line x1="12" y1="15" x2="12" y2="3" />
+                          </svg>
+                        ),
+                        label: <>Purchases &amp; Payables</>,
+                        rightSlot: (
+                          <span className="nav-right-slot">
+                            <span className="nav-count-badge">{purchases.length}</span>
                           </span>
-                          <span className="nav-text">Purchases &amp; Payables</span>
-                          <span className="nav-count-badge">{purchases.length}</span>
-                        </button>
-                      )}
+                        ),
+                      })}
 
-                      {isModuleVisible('accounts.payments') && (
-                        <button
-                          type="button"
-                          className={`sidebar-nav-item ${activeTab === 'payments' || activeTab === 'payables' ? 'active' : ''}`}
-                          onClick={() => setActiveTab('payments')}
-                        >
-                          <span className="nav-icon">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                              <rect x="1" y="4" width="22" height="16" rx="2" ry="2" />
-                              <line x1="1" y1="10" x2="23" y2="10" />
-                            </svg>
-                          </span>
-                          <span className="nav-text">Payments &amp; Payables</span>
-                        </button>
-                      )}
+                      {isModuleRoleVisible('accounts.payments') && renderSidebarNavItem({
+                        moduleKey: 'accounts.payments',
+                        active: activeTab === 'payments' || activeTab === 'payables',
+                        onClick: () => setActiveTab('payments'),
+                        icon: (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <rect x="1" y="4" width="22" height="16" rx="2" ry="2" />
+                            <line x1="1" y1="10" x2="23" y2="10" />
+                          </svg>
+                        ),
+                        label: <>Payments &amp; Payables</>,
+                      })}
 
-                      {isModuleVisible('accounts.expenses') && (
-                        <button
-                          type="button"
-                          className={`sidebar-nav-item ${activeTab === 'expenses' ? 'active' : ''}`}
-                          onClick={() => setActiveTab('expenses')}
-                        >
-                          <span className="nav-icon">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M21 12V7H5a2 2 0 0 1 0-4h14v4" />
-                              <path d="M3 5v14a2 2 0 0 0 2 2h16v-5" />
-                              <path d="M18 12a2 2 0 0 0 0 4h4v-4Z" />
-                            </svg>
-                          </span>
-                          <span className="nav-text">Expenses</span>
-                        </button>
-                      )}
+                      {isModuleRoleVisible('accounts.expenses') && renderSidebarNavItem({
+                        moduleKey: 'accounts.expenses',
+                        active: activeTab === 'expenses',
+                        onClick: () => setActiveTab('expenses'),
+                        icon: (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M21 12V7H5a2 2 0 0 1 0-4h14v4" />
+                            <path d="M3 5v14a2 2 0 0 0 2 2h16v-5" />
+                            <path d="M18 12a2 2 0 0 0 0 4h4v-4Z" />
+                          </svg>
+                        ),
+                        label: 'Expenses',
+                      })}
 
-                      {isModuleVisible('accounts.day_closing') && (
-                        <button
-                          type="button"
-                          className={`sidebar-nav-item ${activeTab === 'day-closing' ? 'active' : ''}`}
-                          onClick={() => setActiveTab('day-closing')}
-                        >
-                          <span className="nav-icon">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                              <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-                              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                            </svg>
-                          </span>
-                          <span className="nav-text">Day Closing</span>
-                        </button>
-                      )}
+                      {isModuleRoleVisible('accounts.day_closing') && renderSidebarNavItem({
+                        moduleKey: 'accounts.day_closing',
+                        active: activeTab === 'day-closing',
+                        onClick: () => setActiveTab('day-closing'),
+                        icon: (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                          </svg>
+                        ),
+                        label: 'Day Closing',
+                      })}
 
-                      {isModuleVisible('accounts.return_reports') && (
-                        <button
-                          type="button"
-                          className={`sidebar-nav-item ${activeTab === 'return-reports' ? 'active' : ''}`}
-                          onClick={() => setActiveTab('return-reports')}
-                        >
-                          <span className="nav-icon">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                              <polyline points="23 6 13.5 15.5 8.5 10.5 1 18" />
-                              <polyline points="17 6 23 6 23 12" />
-                            </svg>
-                          </span>
-                          <span className="nav-text">Returns &amp; Profit Report</span>
-                        </button>
-                      )}
+                      {isModuleRoleVisible('accounts.return_reports') && renderSidebarNavItem({
+                        moduleKey: 'accounts.return_reports',
+                        active: activeTab === 'return-reports',
+                        onClick: () => setActiveTab('return-reports'),
+                        icon: (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="23 6 13.5 15.5 8.5 10.5 1 18" />
+                            <polyline points="17 6 23 6 23 12" />
+                          </svg>
+                        ),
+                        label: <>Returns &amp; Profit Report</>,
+                      })}
                     </div>
                   )}
                 </>
               )}
 
               {/* GST FILING - Matching upper section nav items */}
-              {user.role !== 'cashier' && isModuleVisible('gst') && (
+              {user.role !== 'cashier' && isModuleRoleVisible('gst') && (
                 <>
-                  <button
-                    type="button"
-                    className={`sidebar-nav-item ${isGstTabActive ? 'has-active-child' : ''} ${isGstOpen && !isGstTabActive ? 'open-highlight' : ''}`}
-                    onClick={() => {
+                  {renderSidebarNavItem({
+                    moduleKey: 'gst',
+                    active: false,
+                    extraClassName: `${isGstTabActive ? 'has-active-child' : ''} ${isGstOpen && !isGstTabActive ? 'open-highlight' : ''}`.trim(),
+                    onClick: () => {
                       if (isSidebarCollapsed) {
                         setIsSidebarCollapsed(false);
                       }
                       setIsGstOpen((prev) => !prev);
-                    }}
-                    aria-expanded={isGstOpen}
-                  >
-                    <span className="nav-icon">
+                    },
+                    ariaExpanded: isGstOpen,
+                    title: 'GST Filing',
+                    icon: (
                       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                         <path d="M3 21h18M3 10h18M5 10v11M9 10v11M15 10v11M19 10v11M12 2L2 7h20L12 2z" />
                       </svg>
-                    </span>
-                    <span className="nav-text">GST Filing</span>
-                    <span className="nav-right-slot">
-                      <span className={`sidebar-chevron ${isGstOpen ? 'open' : ''}`} aria-hidden="true">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                          <polyline points="6 9 12 15 18 9" />
-                        </svg>
+                    ),
+                    label: 'GST Filing',
+                    rightSlot: (
+                      <span className="nav-right-slot">
+                        <span className={`sidebar-chevron ${isGstOpen ? 'open' : ''}`} aria-hidden="true">
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="6 9 12 15 18 9" />
+                          </svg>
+                        </span>
                       </span>
-                    </span>
-                  </button>
+                    ),
+                  })}
 
-                  {!isSidebarCollapsed && isGstOpen && (
+                  {!isModuleLockedByPlan('gst') && !isSidebarCollapsed && isGstOpen && (
                     <div className="sidebar-sub-items">
-                      {isModuleVisible('gst.overview') && (
-                        <button
-                          type="button"
-                          className={`sidebar-nav-item ${activeTab === 'gst-overview' ? 'active' : ''}`}
-                          onClick={() => setActiveTab('gst-overview')}
-                        >
-                          <span className="nav-icon">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                              <circle cx="12" cy="12" r="10" />
-                              <path d="m14 10-4 4" />
-                              <path d="M12 2v2M12 20v2M20 12h2M2 12h2" />
-                            </svg>
-                          </span>
-                          <span className="nav-text">GST Overview</span>
-                        </button>
-                      )}
+                      {isModuleRoleVisible('gst.overview') && renderSidebarNavItem({
+                        moduleKey: 'gst.overview',
+                        active: activeTab === 'gst-overview',
+                        onClick: () => setActiveTab('gst-overview'),
+                        icon: (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <circle cx="12" cy="12" r="10" />
+                            <path d="m14 10-4 4" />
+                            <path d="M12 2v2M12 20v2M20 12h2M2 12h2" />
+                          </svg>
+                        ),
+                        label: 'GST Overview',
+                      })}
 
-                      {isModuleVisible('gst.gstr1') && (
-                        <button
-                          type="button"
-                          className={`sidebar-nav-item ${activeTab === 'gst-gstr1' || activeTab === 'gst-sales-register' ? 'active' : ''}`}
-                          onClick={() => setActiveTab('gst-gstr1')}
-                        >
-                          <span className="nav-icon">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                              <polyline points="14 2 14 8 20 8" />
-                              <line x1="16" y1="13" x2="8" y2="13" />
-                              <line x1="16" y1="17" x2="8" y2="17" />
-                            </svg>
-                          </span>
-                          <span className="nav-text">GSTR-1 (Sales Register)</span>
-                        </button>
-                      )}
+                      {isModuleRoleVisible('gst.gstr1') && renderSidebarNavItem({
+                        moduleKey: 'gst.gstr1',
+                        active: activeTab === 'gst-gstr1' || activeTab === 'gst-sales-register',
+                        onClick: () => setActiveTab('gst-gstr1'),
+                        icon: (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                            <polyline points="14 2 14 8 20 8" />
+                            <line x1="16" y1="13" x2="8" y2="13" />
+                            <line x1="16" y1="17" x2="8" y2="17" />
+                          </svg>
+                        ),
+                        label: 'GSTR-1 (Sales Register)',
+                      })}
 
-                      {isModuleVisible('gst.itc') && (
-                        <button
-                          type="button"
-                          className={`sidebar-nav-item ${activeTab === 'gst-itc-reconciliation' || activeTab === 'gst-purchase-register' ? 'active' : ''}`}
-                          onClick={() => setActiveTab('gst-itc-reconciliation')}
-                        >
-                          <span className="nav-icon">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z" />
-                              <path d="m2 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z" />
-                              <path d="M7 21h10" />
-                              <path d="M12 3v18" />
-                              <path d="M3 7h18" />
-                            </svg>
-                          </span>
-                          <span className="nav-text">ITC Register &amp; 2B Reconciliation</span>
-                        </button>
-                      )}
+                      {isModuleRoleVisible('gst.itc') && renderSidebarNavItem({
+                        moduleKey: 'gst.itc',
+                        active: activeTab === 'gst-itc-reconciliation' || activeTab === 'gst-purchase-register',
+                        onClick: () => setActiveTab('gst-itc-reconciliation'),
+                        icon: (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z" />
+                            <path d="m2 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z" />
+                            <path d="M7 21h10" />
+                            <path d="M12 3v18" />
+                            <path d="M3 7h18" />
+                          </svg>
+                        ),
+                        label: <>ITC Register &amp; 2B Reconciliation</>,
+                      })}
 
-                      {isModuleVisible('gst.gstr3b') && (
-                        <button
-                          type="button"
-                          className={`sidebar-nav-item ${activeTab === 'gst-gstr3b' ? 'active' : ''}`}
-                          onClick={() => setActiveTab('gst-gstr3b')}
-                        >
-                          <span className="nav-icon">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                              <polyline points="14 2 14 8 20 8" />
-                              <path d="m9 15 2 2 4-4" />
-                            </svg>
-                          </span>
-                          <span className="nav-text">GSTR-3B Preparation</span>
-                        </button>
-                      )}
+                      {isModuleRoleVisible('gst.gstr3b') && renderSidebarNavItem({
+                        moduleKey: 'gst.gstr3b',
+                        active: activeTab === 'gst-gstr3b',
+                        onClick: () => setActiveTab('gst-gstr3b'),
+                        icon: (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                            <polyline points="14 2 14 8 20 8" />
+                            <path d="m9 15 2 2 4-4" />
+                          </svg>
+                        ),
+                        label: 'GSTR-3B Preparation',
+                      })}
                     </div>
                   )}
                 </>
@@ -9768,89 +9625,105 @@ export function App() {
               {(() => {
                 const rUpper = String(user?.role || '').toUpperCase();
                 const canAccessUm = !isDeveloperUser && (rUpper === 'OWNER' || rUpper === 'SUPER_ADMIN' || rUpper === 'MANAGER' || rUpper === 'STORE_MANAGER');
-                if (!canAccessUm || !isModuleVisible('user-management')) return null;
+                if (!canAccessUm || !isModuleRoleVisible('user-management')) return null;
+                const locked = isModuleLockedByPlan('user-management');
+                const umLabel = locked ? 'Upgrade Plan' : 'User Management';
                 return (
-                  <button
-                    type="button"
-                    className={`sidebar-action-row-btn ${activeTab === 'user-management' ? 'active' : ''}`}
-                    onClick={() => {
-                      setActiveTab('user-management');
-                      try {
-                        const url = new URL(window.location.href);
-                        url.pathname = '/user-management';
-                        window.history.pushState({}, '', url.toString());
-                      } catch { }
-                    }}
-                    title="User Management"
-                    aria-label="User Management"
-                  >
-                    <span className="action-row-icon">
-                      <UserCog size={18} strokeWidth={2.2} />
-                    </span>
-                    <span>User Management</span>
-                  </button>
+                  <Tooltip label={umLabel} position="right" disabled={!locked && !isSidebarCollapsed}>
+                    <button
+                      type="button"
+                      className={`sidebar-action-row-btn ${!locked && activeTab === 'user-management' ? 'active' : ''} ${locked ? 'plan-locked' : ''}`}
+                      onClick={() => {
+                        if (locked) return;
+                        setActiveTab('user-management');
+                        try {
+                          const url = new URL(window.location.href);
+                          url.pathname = '/user-management';
+                          window.history.pushState({}, '', url.toString());
+                        } catch { }
+                      }}
+                      aria-label={umLabel}
+                      aria-disabled={locked || undefined}
+                    >
+                      <span className="action-row-icon">
+                        <UserCog size={18} strokeWidth={2.2} />
+                      </span>
+                      <span>User Management</span>
+                      {locked && (
+                        <span className="nav-plan-crown-badge" style={{ marginLeft: 'auto' }} aria-hidden="true">
+                          <Crown size={15} strokeWidth={2.2} />
+                        </span>
+                      )}
+                    </button>
+                  </Tooltip>
                 );
               })()}
               {isSuperAdminUser && !isDeveloperUser && (
-                <button
-                  type="button"
-                  className={`sidebar-action-row-btn ${activeTab === 'subscription' ? 'active' : ''}`}
-                  onClick={() => setActiveTab('subscription')}
-                  title="Subscription & Plan Management"
-                >
-                  <span className="action-row-icon">
-                    <Crown size={16} strokeWidth={2.2} />
-                  </span>
-                  <span>Subscriptions &amp; Plans</span>
-                  {subscription && (
-                    <span
-                      style={{
-                        marginLeft: 'auto',
-                        fontSize: '0.66rem',
-                        fontWeight: 800,
-                        padding: '1px 6px',
-                        borderRadius: '999px',
-                        background: subscription.isExpired || subscription.isSuspended ? '#fee2e2' : '#ede9fe',
-                        color: subscription.isExpired || subscription.isSuspended ? '#b91c1c' : '#5b21b6',
-                      }}
-                    >
-                      {subscription.isExpired ? 'Expired' : subscription.planName}
+                <Tooltip label="Subscriptions & Plans" position="right" disabled={!isSidebarCollapsed}>
+                  <button
+                    type="button"
+                    className={`sidebar-action-row-btn ${activeTab === 'subscription' ? 'active' : ''}`}
+                    onClick={() => setActiveTab('subscription')}
+                    aria-label="Subscription & Plan Management"
+                  >
+                    <span className="action-row-icon">
+                      <Crown size={16} strokeWidth={2.2} />
                     </span>
-                  )}
-                </button>
+                    <span>Subscriptions &amp; Plans</span>
+                    {subscription && (
+                      <span
+                        style={{
+                          marginLeft: 'auto',
+                          fontSize: '0.66rem',
+                          fontWeight: 800,
+                          padding: '1px 6px',
+                          borderRadius: '999px',
+                          background: subscription.isExpired || subscription.isSuspended ? '#fee2e2' : '#ede9fe',
+                          color: subscription.isExpired || subscription.isSuspended ? '#b91c1c' : '#5b21b6',
+                        }}
+                      >
+                        {subscription.isExpired ? 'Expired' : subscription.planName}
+                      </span>
+                    )}
+                  </button>
+                </Tooltip>
               )}
               {!isDeveloperUser && user.role !== 'cashier' && isModuleVisible('settings') && (
+                <Tooltip label="Store Configuration & Settings" position="right" disabled={!isSidebarCollapsed}>
+                  <button
+                    type="button"
+                    className={`sidebar-action-row-btn ${activeTab === 'settings' ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveTab('settings');
+                      setActiveSettingsTab('General');
+                      try {
+                        if (window.location.pathname === '/user-management') {
+                          window.history.pushState({}, '', '/');
+                        }
+                      } catch { }
+                    }}
+                    aria-label="Store Configuration & Settings"
+                  >
+                    <span className="action-row-icon">
+                      <SettingsIcon size={16} strokeWidth={2.2} />
+                    </span>
+                    <span>Settings</span>
+                  </button>
+                </Tooltip>
+              )}
+              <Tooltip label="Logout" position="right" disabled={!isSidebarCollapsed}>
                 <button
                   type="button"
-                  className={`sidebar-action-row-btn ${activeTab === 'settings' ? 'active' : ''}`}
-                  onClick={() => {
-                    setActiveTab('settings');
-                    setActiveSettingsTab('General');
-                    try {
-                      if (window.location.pathname === '/user-management') {
-                        window.history.pushState({}, '', '/');
-                      }
-                    } catch { }
-                  }}
-                  title="Store Configuration & Settings"
+                  className="sidebar-action-row-btn signout"
+                  onClick={handleSidebarLogoutClick}
+                  aria-label="Logout of current business"
                 >
                   <span className="action-row-icon">
-                    <SettingsIcon size={16} strokeWidth={2.2} />
+                    <LogOut size={16} strokeWidth={2.2} />
                   </span>
-                  <span>Settings</span>
+                  <span>Logout</span>
                 </button>
-              )}
-              <button
-                type="button"
-                className="sidebar-action-row-btn signout"
-                onClick={handleSidebarLogoutClick}
-                title="Logout of current business"
-              >
-                <span className="action-row-icon">
-                  <LogOut size={16} strokeWidth={2.2} />
-                </span>
-                <span>Logout</span>
-              </button>
+              </Tooltip>
             </div>
           </div>
         </aside>
@@ -9861,7 +9734,8 @@ export function App() {
           activeTab={activeTab}
           setActiveTab={setActiveTab}
           shop={shop}
-          isModuleVisible={isModuleVisible}
+          isModuleVisible={isModuleRoleVisible}
+          isModuleLocked={isModuleLockedByPlan}
           activeShiftNumber={activeShiftNumber}
           unreadShiftNotifCount={unreadShiftNotifCount}
           itemsCount={items.length}
@@ -9923,23 +9797,25 @@ export function App() {
 
                 {renderPosCounterBadge()}
 
-                {/* Customer Screen Button in Top Bar right after Counter */}
-                <Tooltip label="Customer Screen (Customer-Facing Display)" position="bottom">
-                  <button
-                    type="button"
-                    className={`top-pos-cfd-btn ${isCfdConnected ? 'active' : ''}`}
-                    onClick={() => setShowCfdModal(true)}
-                    aria-label="Customer Screen"
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                      <rect x="2" y="3" width="20" height="14" rx="2" ry="2" />
-                      <line x1="8" y1="21" x2="16" y2="21" />
-                      <line x1="12" y1="17" x2="12" y2="21" />
-                    </svg>
-                    <span className="top-pos-cfd-label">Customer Screen</span>
-                    {isCfdConnected && <span className="bento-cfd-dot" />}
-                  </button>
-                </Tooltip>
+                {/* Customer Screen Button in Top Bar right after Counter (hidden unless enabled in Developer Module / Plan Access) */}
+                {Boolean(subscription && hasPlanFeature('customer_screen')) && (
+                  <Tooltip label="Customer Screen (Customer-Facing Display)" position="bottom">
+                    <button
+                      type="button"
+                      className={`top-pos-cfd-btn ${isCfdConnected ? 'active' : ''}`}
+                      onClick={() => setShowCfdModal(true)}
+                      aria-label="Customer Screen"
+                    >
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                        <rect x="2" y="3" width="20" height="14" rx="2" ry="2" />
+                        <line x1="8" y1="21" x2="16" y2="21" />
+                        <line x1="12" y1="17" x2="12" y2="21" />
+                      </svg>
+                      <span className="top-pos-cfd-label">Customer Screen</span>
+                      {isCfdConnected && <span className="bento-cfd-dot" />}
+                    </button>
+                  </Tooltip>
+                )}
               </div>
             ) : (displayTab === 'invoices' || activeTab === 'invoices') && user?.role === 'cashier' ? (
               <div className="top-invoices-header-left">
@@ -10090,7 +9966,9 @@ export function App() {
                 </button>
               )}
 
-              {(user.role === 'owner' || user.role === 'admin' || String(user.role).toUpperCase() === 'SUPER_ADMIN') && branches.length > 0 && (
+              {(user.role === 'owner' || user.role === 'admin' || String(user.role).toUpperCase() === 'SUPER_ADMIN') &&
+                branches.length > 0 &&
+                (isDeveloperUser || planLimits.allowBranchCreation) && (
                 <BranchSelector
                   branches={branches}
                   selectedBranch={selectedBranchScope}
@@ -10104,7 +9982,7 @@ export function App() {
                 isDeveloperMode={isDeveloperMode}
                 onLock={() => {
                   setIsDeveloperMode(false);
-                  if (activeSettingsTab === 'Module Management') {
+                  if (activeSettingsTab === 'Module Management' || activeSettingsTab === 'Plan Access Control') {
                     setActiveSettingsTab('General');
                   }
                 }}
@@ -10810,7 +10688,7 @@ export function App() {
           </div>
 
           {/* Subscription Expiry / Renewal Alert Banner */}
-          {!isDeveloperUser && subscription && (subscription.effectiveStatus === 'new' || subscription.isExpired || subscription.isSuspended || (!subscription.isExpired && subscription.daysRemaining <= 5)) && displayTab !== 'subscription' && (
+          {!isDeveloperUser && subscription && (['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(subscription.effectiveStatus) || subscription.isExpired || subscription.isSuspended || (!subscription.isExpired && subscription.daysRemaining <= 5)) && displayTab !== 'subscription' && (
             <div
               style={{
                 margin: '0 1.25rem 0.75rem',
@@ -10967,6 +10845,7 @@ export function App() {
                   overdueClosing={topOverdueClosing}
                   onNavigateToInventory={() => setActiveTab('inventory')}
                   onNavigateToSalesAnalysis={() => setActiveTab('sales-analysis')}
+                  salesAnalysisLocked={isModuleLockedByPlan('sales-analysis')}
                   onNavigateToPurchases={() => {
                     setActiveTab('purchases');
                     loadPurchases();
@@ -12033,10 +11912,26 @@ export function App() {
                           <button
                             type="button"
                             className={`bento-trigger-scan-btn ${isPosCameraActive ? 'camera-active' : ''}`}
-                            onClick={isPosCameraActive ? stopPosCamera : () => startPosCamera()}
-                            title={isPosCameraActive ? 'Turn off camera stream' : 'Open live camera scanner in this card'}
+                            style={!canPosCamera ? { opacity: 0.92, borderStyle: 'dashed', borderColor: '#f59e0b' } : undefined}
+                            aria-disabled={!canPosCamera || undefined}
+                            onClick={() => {
+                              if (!canPosCamera) {
+                                showToast('Open Camera requires Premium plan. Upgrade Plan to unlock.', 'warning');
+                                return;
+                              }
+                              if (isPosCameraActive) stopPosCamera();
+                              else startPosCamera();
+                            }}
                           >
-                            {isPosCameraActive ? (
+                            {!canPosCamera ? (
+                              <>
+                                <Crown size={14} strokeWidth={2.2} style={{ color: '#fbbf24', flexShrink: 0 }} />
+                                <span style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', lineHeight: 1.15 }}>
+                                  <span>Open Camera</span>
+                                  <span style={{ fontSize: '0.64rem', color: '#fde68a', fontWeight: 700 }}>Upgrade Plan</span>
+                                </span>
+                              </>
+                            ) : isPosCameraActive ? (
                               <>
                                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                                   <line x1="1" y1="1" x2="23" y2="23"></line>
@@ -12059,14 +11954,33 @@ export function App() {
                           <button
                             type="button"
                             className={`bento-mobile-scanner-btn ${isPhoneScannerConnected ? 'connected' : ''}`}
-                            onClick={() => setShowMobileScannerModal(true)}
-                            title="Use your phone camera as a wireless barcode scanner"
+                            style={!canPhoneScanner ? { opacity: 0.92, borderStyle: 'dashed', borderColor: '#d97706' } : undefined}
+                            aria-disabled={!canPhoneScanner || undefined}
+                            onClick={() => {
+                              if (!canPhoneScanner) {
+                                showToast('Phone as Scanner requires Pro or Premium plan. Upgrade Plan to unlock.', 'warning');
+                                return;
+                              }
+                              setShowMobileScannerModal(true);
+                            }}
                           >
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
-                              <rect x="5" y="2" width="14" height="20" rx="2" ry="2"></rect>
-                              <line x1="12" y1="18" x2="12.01" y2="18"></line>
-                            </svg>
-                            <span>{isPhoneScannerConnected ? 'Phone Active ✓' : 'Phone as Scanner'}</span>
+                            {!canPhoneScanner ? (
+                              <>
+                                <Crown size={14} strokeWidth={2.2} style={{ color: '#d97706', flexShrink: 0 }} />
+                                <span style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', lineHeight: 1.15 }}>
+                                  <span>Phone Scanner</span>
+                                  <span style={{ fontSize: '0.64rem', color: '#b45309', fontWeight: 700 }}>Upgrade Plan</span>
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
+                                  <rect x="5" y="2" width="14" height="20" rx="2" ry="2"></rect>
+                                  <line x1="12" y1="18" x2="12.01" y2="18"></line>
+                                </svg>
+                                <span>{isPhoneScannerConnected ? 'Phone Active ✓' : 'Phone as Scanner'}</span>
+                              </>
+                            )}
                           </button>
                         </div>
 
@@ -14481,13 +14395,18 @@ export function App() {
                         </select>
                         <button
                           className="btn btn-primary product-catalog-add-btn"
+                          style={isProductLimitReached ? { opacity: 0.8 } : undefined}
                           onClick={openAddItemModal}
                         >
-                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-                            <line x1="12" y1="5" x2="12" y2="19" />
-                            <line x1="5" y1="12" x2="19" y2="12" />
-                          </svg>
-                          <span>Add New Item</span>
+                          {isProductLimitReached ? (
+                            <Crown size={15} strokeWidth={2.2} style={{ color: '#fbbf24', flexShrink: 0 }} />
+                          ) : (
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+                              <line x1="12" y1="5" x2="12" y2="19" />
+                              <line x1="5" y1="12" x2="19" y2="12" />
+                            </svg>
+                          )}
+                          <span>{isProductLimitReached ? 'Add New Item (Upgrade Plan)' : 'Add New Item'}</span>
                         </button>
                       </div>
 
@@ -14519,57 +14438,76 @@ export function App() {
                         <button
                           id="scan-manufacturer-barcodes-catalog-btn"
                           className="btn btn-secondary product-catalog-action-btn scan-barcodes-btn"
-                          disabled={!hasPlanFeature('barcode_management')}
+                          style={!canBarcodeMgmt ? { opacity: 0.75, borderStyle: 'dashed' } : undefined}
+                          aria-disabled={!canBarcodeMgmt || undefined}
                           onClick={() => {
-                            if (!hasPlanFeature('barcode_management')) {
-                              showToast('Barcode Management is available on Pro & Premium plans.', 'warning');
+                            if (!canBarcodeMgmt) {
+                              showToast('Barcode scanning requires Pro or Premium plan. Upgrade Plan to unlock.', 'warning');
                               return;
                             }
                             setScanMfrInitialItemId(null);
                             setShowScanMfrModal(true);
                           }}
-                          title={hasPlanFeature('barcode_management') ? 'Scan and assign manufacturer barcodes using Camera, USB Scanner, or Phone' : 'Barcode Management requires Pro or Premium plan'}
                         >
-                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-                            <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
-                            <circle cx="12" cy="13" r="4" />
-                          </svg>
-                          <span>{hasPlanFeature('barcode_management') ? 'Scan Barcodes' : 'Scan Barcodes (Pro+)'}</span>
+                          {!canBarcodeMgmt ? (
+                            <Crown size={15} strokeWidth={2.2} style={{ color: '#f59e0b', flexShrink: 0 }} />
+                          ) : (
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+                              <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+                              <circle cx="12" cy="13" r="4" />
+                            </svg>
+                          )}
+                          <span>{canBarcodeMgmt ? 'Scan Barcodes' : 'Scan Barcodes (Upgrade Plan)'}</span>
                         </button>
                         <button
                           id="bulk-print-custom-labels-btn"
                           className="btn btn-secondary product-catalog-action-btn"
-                          disabled={!hasPlanFeature('barcode_management')}
+                          style={!canBarcodeMgmt ? { opacity: 0.75, borderStyle: 'dashed' } : undefined}
+                          aria-disabled={!canBarcodeMgmt || undefined}
                           onClick={() => {
-                            if (!hasPlanFeature('barcode_management')) {
-                              showToast('Bulk Barcode Printing requires Pro or Premium plan.', 'warning');
+                            if (!canBarcodeMgmt) {
+                              showToast('Bulk Barcode Printing requires Pro or Premium plan. Upgrade Plan to unlock.', 'warning');
                               return;
                             }
                             setShowBulkBarcodeModal(true);
                           }}
-                          title={hasPlanFeature('barcode_management') ? 'Select multiple products and set custom label quantities for each' : 'Barcode Management requires Pro or Premium plan'}
                         >
-                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-                            <polyline points="6 9 6 2 18 2 18 9" />
-                            <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
-                            <rect x="6" y="14" width="12" height="8" />
-                          </svg>
-                          <span>{hasPlanFeature('barcode_management') ? 'Bulk Print Labels' : 'Bulk Print Labels (Pro+)'}</span>
+                          {!canBarcodeMgmt ? (
+                            <Crown size={15} strokeWidth={2.2} style={{ color: '#f59e0b', flexShrink: 0 }} />
+                          ) : (
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+                              <polyline points="6 9 6 2 18 2 18 9" />
+                              <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
+                              <rect x="6" y="14" width="12" height="8" />
+                            </svg>
+                          )}
+                          <span>{canBarcodeMgmt ? 'Bulk Print Labels' : 'Bulk Print Labels (Upgrade Plan)'}</span>
                         </button>
                         <button
                           id="convert-supplier-invoice-btn"
                           className="btn btn-secondary product-catalog-action-btn convert-invoice-btn"
-                          onClick={() => setShowSupplierInvoiceConverter(true)}
-                          title="Convert Supplier Invoice (PDF, JPG, PNG) to Excel import template"
+                          style={!canPhotoToExcel ? { opacity: 0.75, borderStyle: 'dashed' } : undefined}
+                          aria-disabled={!canPhotoToExcel || undefined}
+                          onClick={() => {
+                            if (!canPhotoToExcel) {
+                              showToast('Photo to Excel (Supplier Invoice Converter) requires Premium plan. Upgrade Plan to unlock.', 'warning');
+                              return;
+                            }
+                            setShowSupplierInvoiceConverter(true);
+                          }}
                         >
-                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-                            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                            <polyline points="14 2 14 8 20 8" />
-                            <line x1="8" y1="13" x2="16" y2="13" />
-                            <line x1="8" y1="17" x2="16" y2="17" />
-                            <polyline points="10 9 9 9 8 9" />
-                          </svg>
-                          <span>Convert Supplier Invoice to Excel</span>
+                          {!canPhotoToExcel ? (
+                            <Crown size={15} strokeWidth={2.2} style={{ color: '#f59e0b', flexShrink: 0 }} />
+                          ) : (
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+                              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                              <polyline points="14 2 14 8 20 8" />
+                              <line x1="8" y1="13" x2="16" y2="13" />
+                              <line x1="8" y1="17" x2="16" y2="17" />
+                              <polyline points="10 9 9 9 8 9" />
+                            </svg>
+                          )}
+                          <span>{canPhotoToExcel ? 'Convert Supplier Invoice to Excel' : 'Photo to Excel (Upgrade Plan)'}</span>
                         </button>
                       </div>
                     </div>
@@ -14579,6 +14517,17 @@ export function App() {
                   <div className="product-catalog-meta-bar">
                     <div className="product-catalog-count">
                       Showing {filteredMasterItems.length} of {items.length} products
+                      {!isDeveloperUser && planLimits.maxProducts !== null && (
+                        <span
+                          style={{
+                            marginLeft: '0.6rem',
+                            fontWeight: 700,
+                            color: isProductLimitReached ? '#dc2626' : '#64748b',
+                          }}
+                        >
+                          · DB Limit: {items.length.toLocaleString('en-IN')} / {planLimits.maxProducts.toLocaleString('en-IN')}
+                        </span>
+                      )}
                     </div>
 
                     <div className="product-catalog-view-toggle">
@@ -16134,10 +16083,10 @@ export function App() {
               (() => {
                 const roleUpper = String(user?.role || '').toUpperCase();
                 if (roleUpper === 'OWNER' || roleUpper === 'SUPER_ADMIN') {
-                  return <UserManagementView key={`users-${selectedBranchScope}`} />;
+                  return <UserManagementView key={`users-${selectedBranchScope}`} subscription={subscription} />;
                 }
                 if (roleUpper === 'MANAGER' || roleUpper === 'STORE_MANAGER') {
-                  return <BranchUserManagementView key={`users-${selectedBranchScope}`} user={user} />;
+                  return <BranchUserManagementView key={`users-${selectedBranchScope}`} user={user} subscription={subscription} />;
                 }
                 return (
                   <div style={{ padding: '60px 24px', textAlign: 'center', color: '#5F5B76' }}>
@@ -17076,6 +17025,7 @@ export function App() {
                   'Plan Management',
                   'Payment Status',
                   'Subscription History',
+                  'Tenant Databases',
                 ].includes(activeSettingsTab) ? (
                   <DeveloperSubscriptionPortal
                     section={
@@ -17091,6 +17041,8 @@ export function App() {
                         ? 'payments'
                         : activeSettingsTab === 'Subscription History'
                         ? 'history'
+                        : activeSettingsTab === 'Tenant Databases'
+                        ? 'databases'
                         : 'dashboard'
                     }
                     onChangeSection={(sec: DeveloperSection) => {
@@ -17102,6 +17054,7 @@ export function App() {
                         plans: 'Plan Management',
                         payments: 'Payment Status',
                         history: 'Subscription History',
+                        databases: 'Tenant Databases',
                       };
                       setActiveSettingsTab(map[sec]);
                     }}
@@ -17115,6 +17068,8 @@ export function App() {
                     onSubscriptionChanged={persistSubscription}
                     showToast={showToast}
                   />
+                ) : isDeveloperUser && activeSettingsTab === 'Plan Access Control' ? (
+                  <PlanAccessControlView showToast={showToast} />
                 ) : isDeveloperUser && activeSettingsTab === 'Module Management' ? (
                   <ModuleManagementView
                     onModuleAccessUpdated={(newCfg) => setModuleAccessConfig(newCfg)}
@@ -19852,8 +19807,14 @@ export function App() {
             branchId={activeBranch?.id || (selectedBranchScope !== 'all' ? selectedBranchScope : undefined)}
             shopName={shop?.name}
             suppliers={parties.filter((p) => p.type === 'supplier')}
+            photoToExcelAllowed={canPhotoToExcel}
+            maxProductsLimit={isDeveloperUser ? null : planLimits.maxProducts}
             onClose={() => setShowBulkImportModal(false)}
             onOpenSupplierInvoiceConverter={() => {
+              if (!canPhotoToExcel) {
+                showToast('Photo to Excel (Supplier Invoice Converter) requires Premium plan. Upgrade Plan to unlock.', 'warning');
+                return;
+              }
               setShowBulkImportModal(false);
               setShowSupplierInvoiceConverter(true);
             }}
@@ -27072,7 +27033,13 @@ export function App() {
           isPhoneScannerConnected={isPhoneScannerConnected}
           scannerPairingUrl={scannerPairingUrl}
           externalBarcodeScan={externalBarcodeScan}
-          onOpenMobileScannerModal={() => setShowMobileScannerModal(true)}
+          onOpenMobileScannerModal={() => {
+            if (!canPhoneScanner) {
+              showToast('Phone as Scanner requires Pro or Premium plan. Upgrade Plan to unlock.', 'warning');
+              return;
+            }
+            setShowMobileScannerModal(true);
+          }}
           onSelectForExchange={(lines, origInv) => {
             setActiveExchangeLines(lines);
             setActiveExchangeOrigBill(origInv);

@@ -6184,8 +6184,8 @@ div.app-container.theme-cashier .top-pos-cfd-btn:hover,
   }
 
   .scanner-action-row {
-    display: flex !important;
-    flex-direction: row !important;
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
     gap: 0.5rem !important;
     width: 100% !important;
     box-sizing: border-box !important;
@@ -6194,19 +6194,21 @@ div.app-container.theme-cashier .top-pos-cfd-btn:hover,
 
   .bento-trigger-scan-btn,
   .bento-mobile-scanner-btn {
-    flex: 1 1 0 !important;
+    width: 100% !important;
     min-width: 0 !important;
-    min-height: 46px !important;
-    height: 46px !important;
-    font-size: 0.82rem !important;
+    min-height: 44px !important;
+    height: auto !important;
+    font-size: 0.78rem !important;
     font-weight: 750 !important;
     border-radius: 9px !important;
-    padding: 0 0.5rem !important;
+    padding: 0.42rem 0.55rem !important;
     display: inline-flex !important;
     align-items: center !important;
     justify-content: center !important;
     gap: 5px !important;
-    white-space: nowrap !important;
+    white-space: normal !important;
+    text-align: center !important;
+    line-height: 1.2 !important;
     box-sizing: border-box !important;
   }
 

@@ -50,7 +50,16 @@ export function registerShop(r: Router) {
         ],
       );
       await audit(q, ctx, { action: 'shop.update', entity: 'tenant', entityId: tenantId, detail: { changed } });
-      return shopView(await q.one('SELECT * FROM tenants WHERE id = ?', [tenantId]));
+      const updatedShop = await q.one('SELECT * FROM tenants WHERE id = ?', [tenantId]);
+      if (ctx.masterDb !== ctx.db) {
+        await ctx.masterDb.exec(
+          `UPDATE tenants
+           SET name = ?, shop_name = ?, owner_email = ?, email = ?, phone = ?, mobile_number = ?, updated_at = now()
+           WHERE id = ?`,
+          [next.name, next.name, next.ownerEmail, next.ownerEmail, next.phone, next.phone, tenantId]
+        ).catch(() => {});
+      }
+      return shopView(updatedShop);
     });
   });
 }

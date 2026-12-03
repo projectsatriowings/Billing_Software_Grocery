@@ -35,6 +35,7 @@ import {
 } from '../../api.ts';
 import { PLAN_FEATURES } from '../../../../shared/plans.ts';
 import { APP_MODULES, DEFAULT_ROLE_MODULE_ACCESS, type RoleModuleAccessConfig } from '../../../../shared/modules.ts';
+import { Tooltip } from '../common/Tooltip';
 import './ModuleManagementView.css';
 
 interface ModuleManagementViewProps {
@@ -597,7 +598,7 @@ export const ModuleManagementView: React.FC<ModuleManagementViewProps> = ({
                             {fmtDate(c.expiryDate)}
                           </div>
                           <div style={{ fontSize: '0.71rem', color: '#64748b' }}>
-                            {c.effectiveStatus === 'new'
+                            {['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(c.effectiveStatus)
                               ? 'Pending activation'
                               : c.isExpired
                               ? 'Expired'
@@ -660,61 +661,73 @@ export const ModuleManagementView: React.FC<ModuleManagementViewProps> = ({
                           )}
                         </td>
                         <td style={{ padding: '0.75rem 0.6rem', textAlign: 'right' }}>
-                          <div style={{ display: 'inline-flex', gap: '0.35rem', flexWrap: 'nowrap', justifyContent: 'flex-end', alignItems: 'center' }}>
-                            <button
-                              type="button"
-                              onClick={() => openManageDialog(c)}
-                              style={{
-                                padding: '0.36rem 0.72rem',
-                                borderRadius: '7px',
-                                border: 'none',
-                                background: '#3B1E36',
-                                color: '#FFFFFF',
-                                fontSize: '0.75rem',
-                                fontWeight: 700,
-                                cursor: 'pointer',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '4px',
-                                whiteSpace: 'nowrap',
-                              }}
-                            >
-                              <Edit3 size={13} />
-                              Manage
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-secondary"
-                              onClick={() => openRoleAccessDialog(c)}
-                              title="Configure Admin & Store Manager role visibility separately from subscription plan"
-                              style={{
-                                padding: '0.35rem 0.68rem',
-                                fontSize: '0.75rem',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '4px',
-                                whiteSpace: 'nowrap',
-                              }}
-                            >
-                              <UserCog size={13} />
-                              Role Access
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-secondary"
-                              onClick={() => setViewingModulesCustomer(c)}
-                              style={{
-                                padding: '0.35rem 0.68rem',
-                                fontSize: '0.75rem',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '4px',
-                                whiteSpace: 'nowrap',
-                              }}
-                            >
-                              <Eye size={13} />
-                              View Modules
-                            </button>
+                          <div style={{ display: 'inline-flex', gap: '0.4rem', flexWrap: 'nowrap', justifyContent: 'flex-end', alignItems: 'center' }}>
+                            <Tooltip label="Manage Customer Modules" position="top">
+                              <button
+                                type="button"
+                                onClick={() => openManageDialog(c)}
+                                aria-label="Manage Customer Modules"
+                                style={{
+                                  width: '32px',
+                                  height: '32px',
+                                  padding: 0,
+                                  borderRadius: '8px',
+                                  border: 'none',
+                                  background: '#3B1E36',
+                                  color: '#FFFFFF',
+                                  cursor: 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                }}
+                              >
+                                <Edit3 size={15} strokeWidth={2.1} />
+                              </button>
+                            </Tooltip>
+                            <Tooltip label="Role Access (Admin & Manager)" position="top">
+                              <button
+                                type="button"
+                                onClick={() => openRoleAccessDialog(c)}
+                                aria-label="Role Access (Admin & Manager)"
+                                style={{
+                                  width: '32px',
+                                  height: '32px',
+                                  padding: 0,
+                                  borderRadius: '8px',
+                                  border: '1px solid #cbd5e1',
+                                  background: '#ffffff',
+                                  color: '#334155',
+                                  cursor: 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                }}
+                              >
+                                <UserCog size={15} strokeWidth={2.1} />
+                              </button>
+                            </Tooltip>
+                            <Tooltip label="View Modules" position="top">
+                              <button
+                                type="button"
+                                onClick={() => setViewingModulesCustomer(c)}
+                                aria-label="View Modules"
+                                style={{
+                                  width: '32px',
+                                  height: '32px',
+                                  padding: 0,
+                                  borderRadius: '8px',
+                                  border: '1px solid #cbd5e1',
+                                  background: '#ffffff',
+                                  color: '#334155',
+                                  cursor: 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                }}
+                              >
+                                <Eye size={15} strokeWidth={2.1} />
+                              </button>
+                            </Tooltip>
                           </div>
                         </td>
                       </tr>

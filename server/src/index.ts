@@ -3,7 +3,7 @@ import http from 'node:http';
 import https from 'node:https';
 import selfsigned from 'selfsigned';
 import { env } from './env.ts'; // must be first: it loads .env before anything reads process.env
-import { connectDb, migrate } from './db/index.ts';
+import { closeAllDatabasePools, initDatabaseManager } from './db/tenantManager.ts';
 import { createApp } from './app.ts';
 import { verifyMailer } from './services/mailer.ts';
 import { ensureDeveloperPlatformAccount } from './services/subscriptionService.ts';
@@ -22,17 +22,16 @@ process.on('unhandledRejection', (reason: any) => {
 });
 
 async function main() {
-  const db = await connectDb();
-  const applied = await migrate(db);
-  if (applied.length) console.log(JSON.stringify({ level: 'info', msg: 'migrations applied', versions: applied }));
-  await ensureDeveloperPlatformAccount(db).catch((err) => console.warn('[DeveloperSeed] Error:', err?.message));
+  const { masterDb, applied } = await initDatabaseManager();
+  if (applied.length) console.log(JSON.stringify({ level: 'info', msg: 'master migrations applied', versions: applied }));
+  await ensureDeveloperPlatformAccount(masterDb).catch((err) => console.warn('[DeveloperSeed] Error:', err?.message));
 
   const staticDir = fs.existsSync(env.staticDir) ? env.staticDir : undefined;
-  const app = createApp(db, { secret: env.jwtSecret, ttlSeconds: env.jwtTtlSeconds, staticDir });
+  const app = createApp(masterDb, { secret: env.jwtSecret, ttlSeconds: env.jwtTtlSeconds, staticDir, masterDb });
   const server = http.createServer(app);
   server.keepAliveTimeout = 65_000;
   server.listen(env.port, () => {
-    console.log(JSON.stringify({ level: 'info', msg: 'billing server started', port: env.port, driver: db.driver, serving: staticDir ? 'api + web app' : 'api only' }));
+    console.log(JSON.stringify({ level: 'info', msg: 'billing server started', port: env.port, driver: masterDb.driver, serving: staticDir ? 'api + web app' : 'api only' }));
     verifyMailer().catch((err) => console.error('[Mailer] Startup check error:', err));
     // Signal PM2 that the server is ready to accept incoming requests (zero-downtime)
     if (typeof process.send === 'function') {
@@ -55,7 +54,7 @@ async function main() {
 
   const stop = () => {
     if (httpsServer) httpsServer.close();
-    server.close(() => { db.close().finally(() => process.exit(0)); });
+    server.close(() => { closeAllDatabasePools().finally(() => process.exit(0)); });
   };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
