@@ -2169,4 +2169,383 @@ export const MIGRATIONS: Migration[] = [
       `UPDATE items SET tax_inclusive = FALSE WHERE tax_inclusive = TRUE`,
     ],
   },
+  {
+    version: 80,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS subscription_plans (
+        id TEXT PRIMARY KEY,
+        code TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        monthly_price_minor BIGINT NOT NULL DEFAULT 0,
+        yearly_price_minor BIGINT NOT NULL DEFAULT 0,
+        duration_days INTEGER NOT NULL DEFAULT 30,
+        features JSONB NOT NULL DEFAULT '{}'::jsonb,
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `CREATE TABLE IF NOT EXISTS customer_subscriptions (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL UNIQUE REFERENCES tenants(id) ON DELETE CASCADE,
+        customer_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+        plan_id TEXT NOT NULL REFERENCES subscription_plans(id),
+        billing_cycle TEXT NOT NULL DEFAULT 'monthly' CHECK (billing_cycle IN ('monthly','yearly','custom')),
+        start_date TIMESTAMPTZ NOT NULL DEFAULT now(),
+        expiry_date TIMESTAMPTZ NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','expired','suspended','trial','cancelled')),
+        payment_status TEXT NOT NULL DEFAULT 'paid' CHECK (payment_status IN ('paid','pending','failed','trial','waived')),
+        activated_by TEXT,
+        activated_by_name TEXT,
+        activated_at TIMESTAMPTZ,
+        notes TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `CREATE TABLE IF NOT EXISTS subscription_history (
+        id TEXT PRIMARY KEY,
+        subscription_id TEXT NOT NULL REFERENCES customer_subscriptions(id) ON DELETE CASCADE,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        customer_user_id TEXT,
+        action TEXT NOT NULL,
+        previous_plan_id TEXT,
+        new_plan_id TEXT,
+        previous_status TEXT,
+        new_status TEXT,
+        billing_cycle TEXT,
+        amount_minor BIGINT NOT NULL DEFAULT 0,
+        payment_status TEXT NOT NULL DEFAULT 'paid',
+        payment_ref TEXT,
+        start_date TIMESTAMPTZ,
+        expiry_date TIMESTAMPTZ,
+        performed_by TEXT,
+        performed_by_name TEXT,
+        notes TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_customer_subscriptions_tenant ON customer_subscriptions (tenant_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_customer_subscriptions_status_exp ON customer_subscriptions (status, expiry_date)`,
+      `CREATE INDEX IF NOT EXISTS idx_subscription_history_tenant ON subscription_history (tenant_id, created_at DESC)`,
+      `INSERT INTO subscription_plans (id, code, name, description, monthly_price_minor, yearly_price_minor, duration_days, features, active, sort_order)
+       VALUES
+         ('plan_standard', 'STANDARD', 'Standard', 'Essential retail POS billing, product catalog, and core accounts for single-store shops.', 99900, 999000, 30,
+          '{"dashboard":true,"pos":true,"items":true,"barcode_management":false,"wholesale":false,"inventory":false,"stock_transfer":false,"accounts":true,"expenses":false,"gst":false,"promotions":false,"loyalty":false,"advanced_reports":false,"advanced_analytics":false,"user_management":true}'::jsonb,
+          TRUE, 1),
+         ('plan_pro', 'PRO', 'Pro', 'Growing store suite with barcode printing, inventory control, stock transfers, GST filing, expenses, loyalty & offers.', 249900, 2499000, 30,
+          '{"dashboard":true,"pos":true,"items":true,"barcode_management":true,"wholesale":false,"inventory":true,"stock_transfer":true,"accounts":true,"expenses":true,"gst":true,"promotions":true,"loyalty":true,"advanced_reports":false,"advanced_analytics":false,"user_management":true}'::jsonb,
+          TRUE, 2),
+         ('plan_premium', 'PREMIUM', 'Premium', 'Complete enterprise suite unlocking wholesale B2B billing, advanced analytics, profit reports & all modules.', 499900, 4999000, 30,
+          '{"dashboard":true,"pos":true,"items":true,"barcode_management":true,"wholesale":true,"inventory":true,"stock_transfer":true,"accounts":true,"expenses":true,"gst":true,"promotions":true,"loyalty":true,"advanced_reports":true,"advanced_analytics":true,"user_management":true}'::jsonb,
+          TRUE, 3)
+       ON CONFLICT (code) DO NOTHING`,
+      `INSERT INTO customer_subscriptions (id, tenant_id, customer_user_id, plan_id, billing_cycle, start_date, expiry_date, status, payment_status, activated_by_name, activated_at, notes)
+       SELECT
+         'sub_' || t.id,
+         t.id,
+         (SELECT u.id FROM users u WHERE u.tenant_id = t.id AND u.role = 'owner' ORDER BY u.created_at ASC LIMIT 1),
+         'plan_premium',
+         'yearly',
+         now(),
+         now() + interval '365 days',
+         'active',
+         'paid',
+         'System Migration',
+         now(),
+         'Initial subscription assigned during platform upgrade'
+       FROM tenants t
+       ON CONFLICT (tenant_id) DO NOTHING`,
+      `INSERT INTO subscription_history (id, subscription_id, tenant_id, customer_user_id, action, new_plan_id, new_status, billing_cycle, amount_minor, payment_status, start_date, expiry_date, performed_by_name, notes)
+       SELECT
+         'subh_' || cs.tenant_id,
+         cs.id,
+         cs.tenant_id,
+         cs.customer_user_id,
+         'activated',
+         cs.plan_id,
+         cs.status,
+         cs.billing_cycle,
+         4999000,
+         cs.payment_status,
+         cs.start_date,
+         cs.expiry_date,
+         'System Migration',
+         'Initial subscription seeded'
+       FROM customer_subscriptions cs
+       WHERE NOT EXISTS (SELECT 1 FROM subscription_history sh WHERE sh.subscription_id = cs.id)`,
+      `UPDATE tenants SET plan = 'premium' WHERE plan IS NULL OR plan = 'free'`,
+    ],
+  },
+  {
+    version: 81,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS temporary_product_sales (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        branch_id TEXT REFERENCES branches(id) ON DELETE SET NULL,
+        invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+        invoice_line_id TEXT NOT NULL REFERENCES invoice_lines(id) ON DELETE CASCADE,
+        supplier_invoice_number TEXT NOT NULL,
+        product_name TEXT NOT NULL,
+        normalized_name TEXT NOT NULL,
+        unit TEXT DEFAULT 'pcs',
+        selling_price_minor BIGINT NOT NULL DEFAULT 0,
+        sold_quantity NUMERIC(14,3) NOT NULL DEFAULT 0,
+        sold_qty_milli BIGINT NOT NULL DEFAULT 0,
+        reconciled_quantity NUMERIC(14,3) NOT NULL DEFAULT 0,
+        reconciled_qty_milli BIGINT NOT NULL DEFAULT 0,
+        remaining_quantity NUMERIC(14,3) NOT NULL DEFAULT 0,
+        remaining_qty_milli BIGINT NOT NULL DEFAULT 0,
+        reconciliation_status TEXT NOT NULL DEFAULT 'pending' CHECK (reconciliation_status IN ('pending','partially_reconciled','reconciled')),
+        matched_item_id TEXT REFERENCES items(id) ON DELETE SET NULL,
+        reconciled_purchase_id TEXT REFERENCES purchases(id) ON DELETE SET NULL,
+        reconciled_at TIMESTAMPTZ,
+        created_by TEXT REFERENCES users(id),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_temp_sales_lookup ON temporary_product_sales (tenant_id, upper(trim(supplier_invoice_number)), reconciliation_status)`,
+      `CREATE INDEX IF NOT EXISTS idx_temp_sales_invoice ON temporary_product_sales (invoice_id)`,
+      `ALTER TABLE invoices ADD COLUMN IF NOT EXISTS is_late_sale BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE invoices ADD COLUMN IF NOT EXISTS late_sale_reason TEXT`,
+      `ALTER TABLE invoices ADD COLUMN IF NOT EXISTS late_sale_entry_at TIMESTAMPTZ`,
+      `ALTER TABLE stock_moves ADD COLUMN IF NOT EXISTS bdate TEXT`,
+    ],
+  },
+  {
+    version: 82,
+    statements: [
+      `ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check`,
+      `ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('owner','manager','cashier','accountant','counter','developer'))`,
+      `ALTER TABLE customer_subscriptions DROP CONSTRAINT IF EXISTS customer_subscriptions_status_check`,
+      `ALTER TABLE customer_subscriptions ADD CONSTRAINT customer_subscriptions_status_check CHECK (status IN ('new','trial','active','expired','suspended','cancelled'))`,
+      `ALTER TABLE customer_subscriptions DROP CONSTRAINT IF EXISTS customer_subscriptions_payment_status_check`,
+      `ALTER TABLE customer_subscriptions ADD CONSTRAINT customer_subscriptions_payment_status_check CHECK (payment_status IN ('pending','paid','failed','refunded','trial','waived'))`,
+      `INSERT INTO tenants (id, name, business_type, owner_email) VALUES ('t_developer_platform', 'Atriowings Developer Platform', 'retail', 'developer@billing.local') ON CONFLICT (id) DO NOTHING`,
+      `UPDATE subscription_plans
+       SET monthly_price_minor = 49900,
+           yearly_price_minor = 499000,
+           description = 'POS Billing, Product Management, Inventory Management, Purchase Management & Basic Reports.',
+           features = '{"dashboard":true,"pos":true,"items":true,"barcode_management":false,"wholesale":false,"inventory":true,"stock_transfer":false,"accounts":true,"expenses":false,"gst":false,"promotions":false,"loyalty":false,"advanced_reports":false,"advanced_analytics":false,"user_management":true}'::jsonb
+       WHERE code = 'STANDARD'`,
+      `UPDATE subscription_plans
+       SET monthly_price_minor = 79900,
+           yearly_price_minor = 799000,
+           description = 'All Standard features plus Barcode Management, Wholesale Billing, Stock Transfer & Advanced Reports.',
+           features = '{"dashboard":true,"pos":true,"items":true,"barcode_management":true,"wholesale":true,"inventory":true,"stock_transfer":true,"accounts":true,"expenses":false,"gst":true,"promotions":true,"loyalty":false,"advanced_reports":true,"advanced_analytics":false,"user_management":true}'::jsonb
+       WHERE code = 'PRO'`,
+      `UPDATE subscription_plans
+       SET monthly_price_minor = 99900,
+           yearly_price_minor = 999000,
+           description = 'All Pro features plus Customer Loyalty, Expense Management & Advanced Analytics.',
+           features = '{"dashboard":true,"pos":true,"items":true,"barcode_management":true,"wholesale":true,"inventory":true,"stock_transfer":true,"accounts":true,"expenses":true,"gst":true,"promotions":true,"loyalty":true,"advanced_reports":true,"advanced_analytics":true,"user_management":true}'::jsonb
+       WHERE code = 'PREMIUM'`,
+    ],
+  },
+  {
+    version: 83,
+    statements: [
+      `ALTER TABLE customer_subscriptions ADD COLUMN IF NOT EXISTS module_overrides JSONB NOT NULL DEFAULT '{}'::jsonb`,
+    ],
+  },
+  {
+    version: 84,
+    statements: [
+      // Multi-Tenant Master Control Plane extensions on tenants (preserves all existing columns & rows)
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS shop_name TEXT`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS owner_name TEXT`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS email TEXT`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS mobile_number TEXT`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS database_name TEXT`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS database_host TEXT`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS encrypted_database_url TEXT`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS subscription_plan TEXT NOT NULL DEFAULT 'STANDARD'`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS subscription_status TEXT NOT NULL DEFAULT 'active'`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'pending'`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS provisioning_status TEXT NOT NULL DEFAULT 'legacy_shared'`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS provisioning_error TEXT`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS provisioned_at TIMESTAMPTZ`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS neon_project_id TEXT`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS neon_branch_id TEXT`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS neon_role_name TEXT`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS pending_admin_password_hash TEXT`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now()`,
+      `UPDATE tenants
+       SET shop_name = COALESCE(shop_name, name),
+           email = COALESCE(email, owner_email),
+           mobile_number = COALESCE(mobile_number, phone),
+           subscription_plan = COALESCE(NULLIF(upper(plan), ''), 'STANDARD')
+       WHERE shop_name IS NULL OR email IS NULL OR mobile_number IS NULL`,
+      `UPDATE tenants t
+       SET owner_name = COALESCE(t.owner_name, (
+             SELECT u.name FROM users u WHERE u.tenant_id = t.id AND u.role = 'owner' ORDER BY u.created_at ASC LIMIT 1
+           )),
+           subscription_status = COALESCE((
+             SELECT cs.status FROM customer_subscriptions cs WHERE cs.tenant_id = t.id LIMIT 1
+           ), t.subscription_status),
+           payment_status = COALESCE((
+             SELECT cs.payment_status FROM customer_subscriptions cs WHERE cs.tenant_id = t.id LIMIT 1
+           ), t.payment_status)`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_database_name_uq ON tenants (database_name) WHERE database_name IS NOT NULL AND database_name <> ''`,
+      `CREATE INDEX IF NOT EXISTS idx_tenants_email_lookup ON tenants (lower(email))`,
+      `CREATE INDEX IF NOT EXISTS idx_tenants_provisioning_status ON tenants (provisioning_status, subscription_status)`,
+      // Relax customer_subscriptions status check to support full multi-tenant provisioning lifecycle
+      `ALTER TABLE customer_subscriptions DROP CONSTRAINT IF EXISTS customer_subscriptions_status_check`,
+      `ALTER TABLE customer_subscriptions ADD CONSTRAINT customer_subscriptions_status_check CHECK (status IN ('new','pending_payment','payment_verified','provisioning','active','trial','expired','suspended','cancelled','provisioning_failed'))`,
+      // Central user-to-tenant directory in Master DB for authenticating users stored in separate customer DBs
+      `CREATE TABLE IF NOT EXISTS master_user_directory (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL,
+        email TEXT,
+        username TEXT,
+        employee_code TEXT,
+        role TEXT NOT NULL,
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_mud_tenant_user_uq ON master_user_directory (tenant_id, user_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_mud_email ON master_user_directory (lower(email)) WHERE email IS NOT NULL`,
+      `CREATE INDEX IF NOT EXISTS idx_mud_username ON master_user_directory (lower(username)) WHERE username IS NOT NULL`,
+      `CREATE INDEX IF NOT EXISTS idx_mud_emp_code ON master_user_directory (upper(employee_code)) WHERE employee_code IS NOT NULL`,
+      `INSERT INTO master_user_directory (id, tenant_id, user_id, email, username, employee_code, role, active)
+       SELECT 'mud_' || md5(u.tenant_id || ':' || u.id), u.tenant_id, u.id, lower(u.email), lower(NULLIF(u.username, '')), upper(u.id), u.role, COALESCE(u.active, TRUE)
+       FROM users u
+       WHERE u.deleted_at IS NULL
+       ON CONFLICT (tenant_id, user_id) DO NOTHING`,
+      // Platform SaaS payment orders & idempotent payment gateway webhooks
+      `CREATE TABLE IF NOT EXISTS platform_payment_orders (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        plan_code TEXT NOT NULL,
+        billing_cycle TEXT NOT NULL DEFAULT 'monthly',
+        amount_minor BIGINT NOT NULL DEFAULT 0,
+        currency TEXT NOT NULL DEFAULT 'INR',
+        gateway TEXT NOT NULL DEFAULT 'razorpay',
+        gateway_order_id TEXT,
+        gateway_payment_id TEXT,
+        status TEXT NOT NULL DEFAULT 'created' CHECK (status IN ('created','paid','failed')),
+        metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+        verified_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_platform_orders_tenant ON platform_payment_orders (tenant_id, created_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_platform_orders_gw_order ON platform_payment_orders (gateway_order_id)`,
+      `CREATE TABLE IF NOT EXISTS platform_payment_webhook_events (
+        id TEXT PRIMARY KEY,
+        event_id TEXT NOT NULL UNIQUE,
+        gateway TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        tenant_id TEXT,
+        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+        processed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      // Provisioning audit trail (never stores credentials/URLs)
+      `CREATE TABLE IF NOT EXISTS tenant_provisioning_logs (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        status TEXT NOT NULL,
+        database_name TEXT,
+        database_host TEXT,
+        step TEXT,
+        error_message TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_tpl_tenant ON tenant_provisioning_logs (tenant_id, created_at DESC)`,
+      // Public bill share-token index so /b/:token resolves across isolated customer DBs
+      `CREATE TABLE IF NOT EXISTS master_bill_shares (
+        share_token TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        invoice_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      // Independent per-tenant database backup records
+      `CREATE TABLE IF NOT EXISTS tenant_backup_records (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        database_name TEXT,
+        status TEXT NOT NULL,
+        table_count INTEGER NOT NULL DEFAULT 0,
+        total_rows INTEGER NOT NULL DEFAULT 0,
+        file_path TEXT,
+        error_message TEXT,
+        created_by TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_tbr_tenant ON tenant_backup_records (tenant_id, created_at DESC)`,
+    ],
+  },
+  {
+    version: 85,
+    statements: [
+      `ALTER TABLE customer_subscriptions ADD COLUMN IF NOT EXISTS pro_store_option INTEGER`,
+      `ALTER TABLE tenants ADD COLUMN IF NOT EXISTS pro_store_option INTEGER`,
+      `UPDATE subscription_plans
+       SET features = COALESCE(features, '{}'::jsonb) || '{"photo_to_excel": false, "phone_scanner": false, "pos_camera": false}'::jsonb
+       WHERE upper(code) = 'STANDARD'`,
+      `UPDATE subscription_plans
+       SET features = COALESCE(features, '{}'::jsonb) || '{"photo_to_excel": false, "phone_scanner": true, "pos_camera": false}'::jsonb
+       WHERE upper(code) = 'PRO'`,
+      `UPDATE subscription_plans
+       SET features = COALESCE(features, '{}'::jsonb) || '{"photo_to_excel": true, "phone_scanner": true, "pos_camera": true}'::jsonb
+       WHERE upper(code) = 'PREMIUM'`,
+    ],
+  },
+  {
+    version: 86,
+    statements: [
+      `ALTER TABLE customer_subscriptions ADD COLUMN IF NOT EXISTS requested_plan_id TEXT`,
+      `ALTER TABLE customer_subscriptions ADD COLUMN IF NOT EXISTS requested_pro_store_option INTEGER`,
+      `ALTER TABLE customer_subscriptions ADD COLUMN IF NOT EXISTS requested_billing_cycle TEXT`,
+      `ALTER TABLE customer_subscriptions ADD COLUMN IF NOT EXISTS requested_payment_ref TEXT`,
+      `ALTER TABLE customer_subscriptions ADD COLUMN IF NOT EXISTS requested_at TIMESTAMPTZ`,
+      `ALTER TABLE customer_subscriptions ADD COLUMN IF NOT EXISTS request_notes TEXT`,
+    ],
+  },
+  {
+    version: 87,
+    statements: [
+      `UPDATE subscription_plans
+       SET features = COALESCE(features, '{}'::jsonb) || '{"stock_report": false, "advanced_analytics": false}'::jsonb
+       WHERE upper(code) = 'STANDARD'`,
+      `UPDATE subscription_plans
+       SET features = COALESCE(features, '{}'::jsonb) || '{"stock_report": false, "advanced_analytics": true}'::jsonb
+       WHERE upper(code) = 'PRO'`,
+      `UPDATE subscription_plans
+       SET features = COALESCE(features, '{}'::jsonb) || '{"stock_report": true, "advanced_analytics": true}'::jsonb
+       WHERE upper(code) = 'PREMIUM'`,
+    ],
+  },
+  {
+    version: 88,
+    statements: [
+      `ALTER TABLE customer_subscriptions ADD COLUMN IF NOT EXISTS limit_overrides JSONB DEFAULT '{}'::jsonb`,
+    ],
+  },
+  {
+    version: 89,
+    statements: [
+      `UPDATE subscription_plans
+       SET features = COALESCE(features, '{}'::jsonb) || '{"customer_screen": false}'::jsonb
+       WHERE upper(code) IN ('STANDARD', 'PRO', 'PREMIUM')`,
+    ],
+  },
 ];
+
+/**
+ * Per-tenant custom migrations that run ONLY on the matching tenant's isolated Neon database.
+ * Use version numbers >= 10000 so they never collide with shared MIGRATIONS.
+ *
+ * Example:
+ * export const TENANT_CUSTOM_MIGRATIONS: Record<string, Migration[]> = {
+ *   't_customer_1': [
+ *     {
+ *       version: 10001,
+ *       statements: ['ALTER TABLE items ADD COLUMN IF NOT EXISTS roll_number TEXT'],
+ *     },
+ *   ],
+ * };
+ */
+export const TENANT_CUSTOM_MIGRATIONS: Record<string, Migration[]> = {};

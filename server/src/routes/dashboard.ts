@@ -1,4 +1,4 @@
-import { requireUser } from '../auth.ts';
+import { requireFeature, requireUser } from '../auth.ts';
 import { bad, type Router } from '../http.ts';
 import { computeShiftFinancials } from './shifts.ts';
 
@@ -117,7 +117,7 @@ export function invalidateTodayDashboardCache(tenantId?: string) {
 }
 
 export function registerDashboard(r: Router) {
-  r.get('/api/dashboard/today', requireUser, async (ctx) => {
+  r.get('/api/dashboard/today', requireFeature('dashboard'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const userRole = ctx.user!.role;
     const isOwnerOrManager = ['owner', 'manager'].includes(userRole);

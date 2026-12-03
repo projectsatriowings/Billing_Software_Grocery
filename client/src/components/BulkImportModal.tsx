@@ -21,12 +21,14 @@ import {
   api,
   bulkImportItems,
   fetchItemByBarcode,
+  fetchPendingTemporarySales,
   getActiveBranchScope,
   type BulkImportRow,
   type BulkImportResult,
   type Category,
   type Item,
   type Party,
+  type PendingTemporarySale,
 } from '../api';
 import {
   generateShortSku,
@@ -412,12 +414,21 @@ export interface GridRow {
   errors: RowErrorItem[];
 }
 
+const CrownIcon = ({ size = 14, color = '#f59e0b' }: { size?: number; color?: string }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ display: 'inline-block', verticalAlign: 'middle', flexShrink: 0 }}>
+    <path d="M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z" />
+    <path d="M5 21h14" />
+  </svg>
+);
+
 interface Props {
   categories: Category[];
   existingItems?: Item[];
   shopName?: string;
   branchId?: string | null;
   suppliers?: Party[];
+  photoToExcelAllowed?: boolean;
+  maxProductsLimit?: number | null;
   onClose: () => void;
   onImportDone: () => void;
   onOpenSupplierInvoiceConverter?: () => void;
@@ -478,7 +489,7 @@ export function downloadExcelTemplate(): void {
 
 // ── Main Component ────────────────────────────────────────────────────────────
 
-export function BulkImportModal({ categories, existingItems = [], shopName, branchId, suppliers, onClose, onImportDone, onOpenSupplierInvoiceConverter }: Props) {
+export function BulkImportModal({ categories, existingItems = [], shopName, branchId, suppliers, photoToExcelAllowed = true, maxProductsLimit = null, onClose, onImportDone, onOpenSupplierInvoiceConverter }: Props) {
   const [step, setStep] = useState<WizardStep>('choose');
   const [importSource, setImportSource] = useState<string>('Uploaded File');
   const [activeTab, setActiveTab] = useState<'upload' | 'paste' | 'manual'>('upload');
@@ -517,16 +528,13 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
       if (res && Array.isArray(res.parties)) {
         const activeSuppliers = res.parties.filter((p) => p.type === 'supplier' && p.active !== false);
         setSuppliersList(activeSuppliers);
-        if (activeSuppliers.length === 1 && !selectedSupplierId) {
-          setSelectedSupplierId(activeSuppliers[0].id);
-        }
       }
     } catch (err) {
       console.error('Failed to load suppliers:', err);
     } finally {
       setLoadingSuppliers(false);
     }
-  }, [selectedSupplierId]);
+  }, []);
 
   useEffect(() => {
     loadSuppliers();
@@ -588,8 +596,33 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
   // Global preference: reorder level (default 20)
   const [globalReorderLevel, setGlobalReorderLevel] = useState<string>('20');
 
+  // Optional Supplier Invoice #, GST Amount & Purchase Date controls
+  const [supplierInvoiceNumber, setSupplierInvoiceNumber] = useState<string>('');
+  const [gstAmountInput, setGstAmountInput] = useState<string>('0.00');
+  const [globalPurchaseDate, setGlobalPurchaseDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [appliedPurchaseDate, setAppliedPurchaseDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [pendingTempSales, setPendingTempSales] = useState<PendingTemporarySale[]>([]);
+
   // Selected rows for reorder level application
   const [selectedRowIds, setSelectedRowIds] = useState<Set<number>>(new Set());
+
+  useEffect(() => {
+    const cleanInv = supplierInvoiceNumber.trim().toUpperCase();
+    if (!cleanInv) {
+      setPendingTempSales([]);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      fetchPendingTemporarySales(cleanInv)
+        .then((res) => {
+          setPendingTempSales(res?.pendingSales || []);
+        })
+        .catch(() => {
+          setPendingTempSales([]);
+        });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [supplierInvoiceNumber]);
 
   // Toast notification state
   const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -1958,12 +1991,6 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
 
   const handleExecuteImport = async () => {
     if (eligibleRows.length === 0) return;
-    if (!selectedSupplierId) {
-      setApiError('Please select a Supplier before proceeding to import.');
-      setStep('review');
-      setIsSupplierDropdownOpen(true);
-      return;
-    }
     const pendingBarcodes = eligibleRows.filter((r) => r.status !== 'RESTOCK' && (!r.barcode || !r.barcode.trim()));
     if (pendingBarcodes.length > 0) {
       setBarcodeValidationActive(true);
@@ -2039,7 +2066,19 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
         };
       });
 
-      const res = await bulkImportItems(payloadRows, importBatchId.current, activeBranchId, selectedSupplierId);
+      const parsedGst = parseFloat(gstAmountInput);
+      const gstAmountMinor = Number.isFinite(parsedGst) && parsedGst > 0 ? Math.round(parsedGst * 100) : 0;
+      const res = await bulkImportItems(
+        payloadRows,
+        importBatchId.current,
+        activeBranchId,
+        selectedSupplierId || null,
+        {
+          supplierInvoiceNumber: supplierInvoiceNumber.trim().toUpperCase() || null,
+          gstAmountMinor,
+          purchaseDate: appliedPurchaseDate || globalPurchaseDate || null,
+        },
+      );
       setImportResult(res);
       setStep('results');
     } catch (err: any) {
@@ -2434,18 +2473,28 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                     <button
                       type="button"
                       id="bulk-tab-convert-invoice"
-                      onClick={onOpenSupplierInvoiceConverter}
+                      onClick={() => {
+                        if (!photoToExcelAllowed) {
+                          setParseError('Upgrade Plan: Convert Supplier Invoice to Excel (Photo to Excel) requires Premium plan.');
+                          return;
+                        }
+                        onOpenSupplierInvoiceConverter();
+                      }}
                       className="bulk-method-pill"
-                      title="Upload PDF, JPG, or PNG supplier invoices to extract products"
                       style={{
                         background: 'var(--primary-soft, #f5f3ff)',
-                        border: '1px solid var(--border, #ddd6fe)',
+                        border: !photoToExcelAllowed ? '1px dashed var(--border, #ddd6fe)' : '1px solid var(--border, #ddd6fe)',
                         color: 'var(--primary)',
                         fontWeight: 600,
+                        opacity: photoToExcelAllowed ? 1 : 0.78,
                       }}
                     >
-                      <FileSpreadsheetIcon size={16} color="var(--primary)" />
-                      <span>Convert Supplier Invoice to Excel</span>
+                      {!photoToExcelAllowed ? (
+                        <CrownIcon size={15} />
+                      ) : (
+                        <FileSpreadsheetIcon size={16} color="var(--primary)" />
+                      )}
+                      <span>{photoToExcelAllowed ? 'Convert Supplier Invoice to Excel' : 'Photo to Excel (Upgrade Plan)'}</span>
                     </button>
                   )}
                 </div>
@@ -2573,23 +2622,33 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                             <div
                               className="bulk-template-tile"
                               id="bulk-open-invoice-converter-btn"
-                              onClick={onOpenSupplierInvoiceConverter}
-                              title="Upload a supplier invoice in PDF, JPG, or PNG to convert to Excel import template"
+                              onClick={() => {
+                                if (!photoToExcelAllowed) {
+                                  setParseError('Upgrade Plan: Convert Supplier Invoice to Excel (Photo to Excel) requires Premium plan.');
+                                  return;
+                                }
+                                onOpenSupplierInvoiceConverter();
+                              }}
                               style={{
                                 gridColumn: '1 / -1',
                                 background: 'var(--primary-soft, #f5f3ff)',
                                 border: '1.5px dashed var(--border, #a5b4fc)',
+                                opacity: photoToExcelAllowed ? 1 : 0.78,
                               }}
                             >
                               <div className="bulk-template-icon-squircle purple">
-                                <FileSpreadsheetIcon size={16} color="var(--primary)" />
+                                {!photoToExcelAllowed ? (
+                                  <CrownIcon size={16} />
+                                ) : (
+                                  <FileSpreadsheetIcon size={16} color="var(--primary)" />
+                                )}
                               </div>
                               <div className="bulk-template-info">
                                 <span className="bulk-template-name" style={{ color: 'var(--primary)', fontWeight: 700 }}>
-                                  Convert Supplier Invoice to Excel
+                                  {photoToExcelAllowed ? 'Convert Supplier Invoice to Excel' : 'Photo to Excel (Upgrade Plan)'}
                                 </span>
                                 <span className="bulk-template-sub">
-                                  Scan PDF, JPG, or PNG invoice
+                                  {photoToExcelAllowed ? 'Scan PDF, JPG, or PNG invoice' : 'Upgrade Plan to Premium to unlock Photo to Excel'}
                                 </span>
                               </div>
                               <div
@@ -3020,188 +3079,309 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                     )}
                   </div>
 
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', fontSize: '0.82rem', color: 'var(--text-muted)', flexWrap: 'wrap' }}>
-                    {/* ── Global Supplier Selector ── */}
-                    <div ref={supplierDropdownRef} style={{ position: 'relative', display: 'inline-block', zIndex: isSupplierDropdownOpen ? 9999 : 'auto' }}>
-                      <button
-                        id="bulk-global-supplier-btn"
-                        type="button"
-                        onClick={() => setIsSupplierDropdownOpen(!isSupplierDropdownOpen)}
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '0.45rem', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                    {/* ── Toolbar Row 1: Supplier (Optional), Supplier Inv #, GST Amount, Global Reorder Level ── */}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                      {/* ── Global Supplier Selector (Optional) ── */}
+                      <div ref={supplierDropdownRef} style={{ position: 'relative', display: 'inline-block', zIndex: isSupplierDropdownOpen ? 9999 : 'auto' }}>
+                        <button
+                          id="bulk-global-supplier-btn"
+                          type="button"
+                          onClick={() => setIsSupplierDropdownOpen(!isSupplierDropdownOpen)}
+                          style={{
+                            fontSize: '0.78rem',
+                            padding: '0.35rem 0.75rem',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.45rem',
+                            borderRadius: '8px',
+                            border: selectedSupplier
+                              ? '1.5px solid #10b981'
+                              : '1.5px solid #cbd5e1',
+                            background: selectedSupplier ? '#f0fdf4' : '#f8fafc',
+                            color: selectedSupplier ? '#065f46' : '#334155',
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                            transition: 'all 0.15s ease',
+                            boxShadow: selectedSupplier ? '0 1px 2px rgba(16, 185, 129, 0.1)' : 'none',
+                          }}
+                          title={selectedSupplier ? `Selected Supplier: ${selectedSupplier.name}` : 'Optional: Link a supplier & auto-create Purchase Order'}
+                        >
+                          <TruckIcon size={14} color={selectedSupplier ? '#059669' : '#64748b'} />
+                          <span style={{ maxWidth: '175px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {selectedSupplier ? (
+                              <span>Supplier: <strong>{selectedSupplier.name}</strong></span>
+                            ) : (
+                              <span>Supplier: <strong>None (Optional)</strong></span>
+                            )}
+                          </span>
+                          <ChevronDownIcon size={12} color={selectedSupplier ? '#059669' : '#64748b'} />
+                        </button>
+
+                        {isSupplierDropdownOpen && (
+                          <div
+                            style={{
+                              position: 'absolute',
+                              left: 0,
+                              top: supplierDropDirection === 'up' ? 'auto' : 'calc(100% + 4px)',
+                              bottom: supplierDropDirection === 'up' ? 'calc(100% + 4px)' : 'auto',
+                              zIndex: 9999,
+                              width: '320px',
+                              maxWidth: 'calc(100vw - 32px)',
+                              background: '#ffffff',
+                              border: '1px solid #cbd5e1',
+                              borderRadius: '10px',
+                              boxShadow: '0 12px 28px -4px rgba(0, 0, 0, 0.2), 0 8px 12px -6px rgba(0, 0, 0, 0.12)',
+                              padding: '0.55rem',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '0.45rem',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0.2rem 0.35rem 0.35rem', borderBottom: '1px solid #f1f5f9' }}>
+                              <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#475569', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                                Import Supplier (Optional)
+                              </span>
+                              {selectedSupplier && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setSelectedSupplierId('');
+                                  }}
+                                  style={{
+                                    background: 'none',
+                                    border: 'none',
+                                    color: '#dc2626',
+                                    fontSize: '0.72rem',
+                                    fontWeight: 600,
+                                    cursor: 'pointer',
+                                    padding: 0,
+                                  }}
+                                >
+                                  Clear
+                                </button>
+                              )}
+                            </div>
+
+                            <div style={{ position: 'relative' }}>
+                              <input
+                                id="bulk-supplier-search-input"
+                                type="text"
+                                value={supplierSearchText}
+                                onChange={(e) => setSupplierSearchText(e.target.value)}
+                                placeholder="Search suppliers..."
+                                autoFocus
+                                style={{
+                                  width: '100%',
+                                  padding: '0.35rem 0.55rem',
+                                  fontSize: '0.8rem',
+                                  borderRadius: '6px',
+                                  border: '1px solid #cbd5e1',
+                                  outline: 'none',
+                                  background: '#f8fafc',
+                                  boxSizing: 'border-box',
+                                }}
+                                onClick={(e) => e.stopPropagation()}
+                              />
+                            </div>
+
+                            <div style={{ maxHeight: '200px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedSupplierId('');
+                                  setIsSupplierDropdownOpen(false);
+                                  setSupplierSearchText('');
+                                }}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  padding: '0.4rem 0.55rem',
+                                  borderRadius: '6px',
+                                  border: 'none',
+                                  background: !selectedSupplierId ? '#eff6ff' : 'transparent',
+                                  cursor: 'pointer',
+                                  textAlign: 'left',
+                                  width: '100%',
+                                }}
+                              >
+                                <span style={{ fontSize: '0.8rem', fontWeight: 600, color: !selectedSupplierId ? '#1d4ed8' : '#475569' }}>
+                                  None (Optional — Direct Stock Import)
+                                </span>
+                                {!selectedSupplierId && <CheckIcon size={14} color="#1d4ed8" />}
+                              </button>
+                              {loadingSuppliers ? (
+                                <div style={{ padding: '0.75rem', textAlign: 'center', fontSize: '0.78rem', color: '#64748b', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.4rem' }}>
+                                  <RefreshCwIcon size={13} color="var(--primary)" spinning />
+                                  <span>Loading suppliers...</span>
+                                </div>
+                              ) : filteredSuppliers.length === 0 ? (
+                                <div style={{ padding: '0.75rem', textAlign: 'center', fontSize: '0.78rem', color: '#94a3b8' }}>
+                                  {supplierSearchText.trim() ? 'No matching suppliers' : 'No active suppliers found in directory'}
+                                </div>
+                              ) : (
+                                filteredSuppliers.map((s) => {
+                                  const isSelected = s.id === selectedSupplierId;
+                                  return (
+                                    <button
+                                      key={s.id}
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedSupplierId(s.id);
+                                        setIsSupplierDropdownOpen(false);
+                                        setSupplierSearchText('');
+                                      }}
+                                      style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'space-between',
+                                        padding: '0.4rem 0.55rem',
+                                        borderRadius: '6px',
+                                        border: 'none',
+                                        background: isSelected ? '#ecfdf5' : 'transparent',
+                                        cursor: 'pointer',
+                                        textAlign: 'left',
+                                        transition: 'background 0.1s ease',
+                                        width: '100%',
+                                      }}
+                                      onMouseEnter={(e) => {
+                                        if (!isSelected) e.currentTarget.style.background = '#f1f5f9';
+                                      }}
+                                      onMouseLeave={(e) => {
+                                        if (!isSelected) e.currentTarget.style.background = 'transparent';
+                                      }}
+                                    >
+                                      <div style={{ minWidth: 0, flex: 1 }}>
+                                        <div style={{ fontSize: '0.82rem', fontWeight: 600, color: isSelected ? '#065f46' : '#1e293b', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                          {s.name}
+                                        </div>
+                                        {(s.phone || s.gstin) && (
+                                          <div style={{ fontSize: '0.7rem', color: '#64748b', marginTop: '1px' }}>
+                                            {s.phone && <span>{s.phone}</span>}
+                                            {s.phone && s.gstin && <span> • </span>}
+                                            {s.gstin && <span>GST: {s.gstin}</span>}
+                                          </div>
+                                        )}
+                                      </div>
+                                      {isSelected && <CheckIcon size={14} color="#059669" />}
+                                    </button>
+                                  );
+                                })
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* ── Supplier Inv # Control ── */}
+                      <div
                         style={{
-                          fontSize: '0.78rem',
-                          padding: '0.35rem 0.75rem',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.4rem',
+                          background: pendingTempSales.length > 0 ? '#fffbeb' : '#f8fafc',
+                          padding: '0.22rem 0.55rem',
+                          borderRadius: '8px',
+                          border: pendingTempSales.length > 0 ? '1.5px solid #f59e0b' : '1.5px solid #cbd5e1',
+                        }}
+                        title="Optional Supplier Invoice #. Matches & auto-reconciles pending Non-Inventory POS sales."
+                      >
+                        <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-main)', whiteSpace: 'nowrap' }}>
+                          Supplier Inv #:
+                        </span>
+                        <input
+                          id="bulk-supplier-inv-input"
+                          type="text"
+                          value={supplierInvoiceNumber}
+                          onChange={(e) => setSupplierInvoiceNumber(e.target.value.toUpperCase())}
+                          placeholder="e.g. INV-2026-10"
+                          style={{
+                            width: '122px',
+                            padding: '0.2rem 0.4rem',
+                            fontSize: '0.78rem',
+                            fontWeight: 700,
+                            borderRadius: '6px',
+                            border: '1px solid #cbd5e1',
+                            background: '#ffffff',
+                            color: '#1e293b',
+                            outline: 'none',
+                          }}
+                        />
+                      </div>
+
+                      {/* ── GST Amount (₹) Control ── */}
+                      <div
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.35rem',
+                          background: '#f8fafc',
+                          padding: '0.22rem 0.55rem',
+                          borderRadius: '8px',
+                          border: '1.5px solid #cbd5e1',
+                        }}
+                        title="Optional Supplier Invoice GST Amount (₹) apportioned across purchase lines for ITC"
+                      >
+                        <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-main)', whiteSpace: 'nowrap' }}>
+                          GST Amount (₹):
+                        </span>
+                        <input
+                          id="bulk-gst-amount-input"
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={gstAmountInput}
+                          onChange={(e) => setGstAmountInput(e.target.value)}
+                          placeholder="0.00"
+                          style={{
+                            width: '74px',
+                            padding: '0.2rem 0.35rem',
+                            fontSize: '0.78rem',
+                            fontWeight: 700,
+                            borderRadius: '6px',
+                            border: '1px solid #cbd5e1',
+                            background: '#ffffff',
+                            color: '#1e293b',
+                            outline: 'none',
+                            textAlign: 'right',
+                          }}
+                        />
+                        {parseFloat(gstAmountInput) > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setGstAmountInput('0.00')}
+                            style={{
+                              border: 'none',
+                              background: 'transparent',
+                              color: '#64748b',
+                              fontWeight: 800,
+                              fontSize: '0.78rem',
+                              cursor: 'pointer',
+                              padding: '0 2px',
+                              lineHeight: 1,
+                            }}
+                            title="Reset GST Amount to 0.00"
+                          >
+                            ✕
+                          </button>
+                        )}
+                      </div>
+
+                      {/* ── Global Reorder Level Control ── */}
+                      <div
+                        id="bulk-global-reorder-container"
+                        style={{
                           display: 'inline-flex',
                           alignItems: 'center',
                           gap: '0.45rem',
+                          background: '#f8fafc',
+                          padding: '0.22rem 0.55rem',
                           borderRadius: '8px',
-                          border: selectedSupplier
-                            ? '1.5px solid #10b981'
-                            : '1.5px solid #f59e0b',
-                          background: selectedSupplier ? '#f0fdf4' : '#fffbeb',
-                          color: selectedSupplier ? '#065f46' : '#92400e',
-                          fontWeight: 600,
-                          cursor: 'pointer',
-                          transition: 'all 0.15s ease',
-                          boxShadow: selectedSupplier ? '0 1px 2px rgba(16, 185, 129, 0.1)' : '0 1px 3px rgba(245, 158, 11, 0.2)',
+                          border: '1.5px solid #cbd5e1',
                         }}
-                        title={selectedSupplier ? `Selected Supplier: ${selectedSupplier.name}` : 'Supplier is mandatory for bulk product import'}
                       >
-                        <TruckIcon size={14} color={selectedSupplier ? '#059669' : '#d97706'} />
-                        <span style={{ maxWidth: '170px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {selectedSupplier ? (
-                            <span>Supplier: <strong>{selectedSupplier.name}</strong></span>
-                          ) : (
-                            <span>Select Supplier <strong style={{ color: '#dc2626' }}>*</strong></span>
-                          )}
-                        </span>
-                        <ChevronDownIcon size={12} color={selectedSupplier ? '#059669' : '#d97706'} />
-                      </button>
-
-                      {isSupplierDropdownOpen && (
-                        <div
-                          style={{
-                            position: 'absolute',
-                            left: 0,
-                            top: supplierDropDirection === 'up' ? 'auto' : 'calc(100% + 4px)',
-                            bottom: supplierDropDirection === 'up' ? 'calc(100% + 4px)' : 'auto',
-                            zIndex: 9999,
-                            width: '320px',
-                            maxWidth: 'calc(100vw - 32px)',
-                            background: '#ffffff',
-                            border: '1px solid #cbd5e1',
-                            borderRadius: '10px',
-                            boxShadow: '0 12px 28px -4px rgba(0, 0, 0, 0.2), 0 8px 12px -6px rgba(0, 0, 0, 0.12)',
-                            padding: '0.55rem',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: '0.45rem',
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0.2rem 0.35rem 0.35rem', borderBottom: '1px solid #f1f5f9' }}>
-                            <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#475569', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                              Import Supplier <span style={{ color: '#dc2626' }}>*</span>
-                            </span>
-                            {selectedSupplier && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setSelectedSupplierId('');
-                                }}
-                                style={{
-                                  background: 'none',
-                                  border: 'none',
-                                  color: '#dc2626',
-                                  fontSize: '0.72rem',
-                                  fontWeight: 600,
-                                  cursor: 'pointer',
-                                  padding: 0,
-                                }}
-                              >
-                                Clear
-                              </button>
-                            )}
-                          </div>
-
-                          <div style={{ position: 'relative' }}>
-                            <input
-                              id="bulk-supplier-search-input"
-                              type="text"
-                              value={supplierSearchText}
-                              onChange={(e) => setSupplierSearchText(e.target.value)}
-                              placeholder="Search suppliers..."
-                              autoFocus
-                              style={{
-                                width: '100%',
-                                padding: '0.35rem 0.55rem',
-                                fontSize: '0.8rem',
-                                borderRadius: '6px',
-                                border: '1px solid #cbd5e1',
-                                outline: 'none',
-                                background: '#f8fafc',
-                                boxSizing: 'border-box',
-                              }}
-                              onClick={(e) => e.stopPropagation()}
-                            />
-                          </div>
-
-                          <div style={{ maxHeight: '200px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                            {loadingSuppliers ? (
-                              <div style={{ padding: '0.75rem', textAlign: 'center', fontSize: '0.78rem', color: '#64748b', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.4rem' }}>
-                                <RefreshCwIcon size={13} color="var(--primary)" spinning />
-                                <span>Loading suppliers...</span>
-                              </div>
-                            ) : filteredSuppliers.length === 0 ? (
-                              <div style={{ padding: '0.75rem', textAlign: 'center', fontSize: '0.78rem', color: '#94a3b8' }}>
-                                {supplierSearchText.trim() ? 'No matching suppliers' : 'No active suppliers found in directory'}
-                              </div>
-                            ) : (
-                              filteredSuppliers.map((s) => {
-                                const isSelected = s.id === selectedSupplierId;
-                                return (
-                                  <button
-                                    key={s.id}
-                                    type="button"
-                                    onClick={() => {
-                                      setSelectedSupplierId(s.id);
-                                      setIsSupplierDropdownOpen(false);
-                                      setSupplierSearchText('');
-                                    }}
-                                    style={{
-                                      display: 'flex',
-                                      alignItems: 'center',
-                                      justifyContent: 'space-between',
-                                      padding: '0.4rem 0.55rem',
-                                      borderRadius: '6px',
-                                      border: 'none',
-                                      background: isSelected ? '#ecfdf5' : 'transparent',
-                                      cursor: 'pointer',
-                                      textAlign: 'left',
-                                      transition: 'background 0.1s ease',
-                                      width: '100%',
-                                    }}
-                                    onMouseEnter={(e) => {
-                                      if (!isSelected) e.currentTarget.style.background = '#f1f5f9';
-                                    }}
-                                    onMouseLeave={(e) => {
-                                      if (!isSelected) e.currentTarget.style.background = 'transparent';
-                                    }}
-                                  >
-                                    <div style={{ minWidth: 0, flex: 1 }}>
-                                      <div style={{ fontSize: '0.82rem', fontWeight: 600, color: isSelected ? '#065f46' : '#1e293b', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                        {s.name}
-                                      </div>
-                                      {(s.phone || s.gstin) && (
-                                        <div style={{ fontSize: '0.7rem', color: '#64748b', marginTop: '1px' }}>
-                                          {s.phone && <span>{s.phone}</span>}
-                                          {s.phone && s.gstin && <span> • </span>}
-                                          {s.gstin && <span>GST: {s.gstin}</span>}
-                                        </div>
-                                      )}
-                                    </div>
-                                    {isSelected && <CheckIcon size={14} color="#059669" />}
-                                  </button>
-                                );
-                              })
-                            )}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* ── Global Reorder Level Control ── */}
-                    <div
-                      id="bulk-global-reorder-container"
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '0.45rem',
-                        background: '#f8fafc',
-                        padding: '0.22rem 0.55rem',
-                        borderRadius: '8px',
-                        border: '1.5px solid #cbd5e1',
-                      }}
-                    >
                       <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-main)', whiteSpace: 'nowrap' }}>
                         Global Reorder Level:
                       </span>
@@ -3268,44 +3448,124 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                         {selectedRowIds.size} selected
                       </span>
                     </div>
+                    </div>
 
-                    <button
-                      id="bulk-refresh-cats-btn"
-                      type="button"
-                      onClick={() => loadCategoriesFromDb(true)}
-                      disabled={isRefreshingCats}
-                      className="btn btn-secondary"
-                      style={{
-                        fontSize: '0.78rem',
-                        padding: '0.35rem 0.75rem',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '0.4rem',
-                        borderRadius: '8px',
-                      }}
-                      title="Reload latest categories from the database and re-apply suggestions"
-                    >
-                      <RefreshCwIcon size={13} color="#475569" spinning={isRefreshingCats} />
-                      <span>{isRefreshingCats ? 'Loading...' : 'Refresh Categories'}</span>
-                    </button>
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', cursor: 'pointer', fontWeight: 600, color: 'var(--text-main)' }}>
-                      <input
-                        type="checkbox"
-                        checked={globalUpdatePrices}
-                        onChange={(e) => {
-                          setGlobalUpdatePrices(e.target.checked);
-                          setRawRows((prev) => prev.map((r) => ({ ...r, updatePrices: e.target.checked })));
+                    {/* ── Toolbar Row 2: Purchase Date + Apply to All, Refresh Categories, Update prices on restock, Source ── */}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                      <div
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.4rem',
+                          background: '#f8fafc',
+                          padding: '0.22rem 0.55rem',
+                          borderRadius: '8px',
+                          border: '1.5px solid #cbd5e1',
                         }}
-                        style={{ accentColor: 'var(--primary)', cursor: 'pointer' }}
-                      />
-                      Update prices on restock
-                    </label>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                      <FileSpreadsheetIcon size={13} color="#64748b" />
-                      <span>Source: <strong>{importSource}</strong></span>
-                    </span>
+                      >
+                        <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-main)', whiteSpace: 'nowrap' }}>
+                          Purchase Date:
+                        </span>
+                        <input
+                          id="bulk-purchase-date-input"
+                          type="date"
+                          value={globalPurchaseDate}
+                          onChange={(e) => {
+                            setGlobalPurchaseDate(e.target.value);
+                            if (e.target.value) setAppliedPurchaseDate(e.target.value);
+                          }}
+                          style={{
+                            padding: '0.18rem 0.35rem',
+                            fontSize: '0.78rem',
+                            fontWeight: 700,
+                            borderRadius: '6px',
+                            border: '1px solid #cbd5e1',
+                            background: '#ffffff',
+                            color: '#1e293b',
+                            outline: 'none',
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!globalPurchaseDate) return;
+                            setAppliedPurchaseDate(globalPurchaseDate);
+                            showToast({
+                              type: 'success',
+                              message: `Purchase date (${globalPurchaseDate}) applied to all rows.`,
+                            });
+                          }}
+                          style={{
+                            fontSize: '0.75rem',
+                            padding: '0.24rem 0.6rem',
+                            fontWeight: 600,
+                            borderRadius: '6px',
+                            cursor: 'pointer',
+                            whiteSpace: 'nowrap',
+                            background: 'var(--primary)',
+                            color: '#ffffff',
+                            border: '1px solid var(--primary)',
+                          }}
+                        >
+                          Apply to All
+                        </button>
+                      </div>
+
+                      <button
+                        id="bulk-refresh-cats-btn"
+                        type="button"
+                        onClick={() => loadCategoriesFromDb(true)}
+                        disabled={isRefreshingCats}
+                        className="btn btn-secondary"
+                        style={{
+                          fontSize: '0.78rem',
+                          padding: '0.35rem 0.75rem',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.4rem',
+                          borderRadius: '8px',
+                        }}
+                        title="Reload latest categories from the database and re-apply suggestions"
+                      >
+                        <RefreshCwIcon size={13} color="#475569" spinning={isRefreshingCats} />
+                        <span>{isRefreshingCats ? 'Loading...' : 'Refresh Categories'}</span>
+                      </button>
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', cursor: 'pointer', fontWeight: 600, color: 'var(--text-main)' }}>
+                        <input
+                          type="checkbox"
+                          checked={globalUpdatePrices}
+                          onChange={(e) => {
+                            setGlobalUpdatePrices(e.target.checked);
+                            setRawRows((prev) => prev.map((r) => ({ ...r, updatePrices: e.target.checked })));
+                          }}
+                          style={{ accentColor: 'var(--primary)', cursor: 'pointer' }}
+                        />
+                        Update prices on restock
+                      </label>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                        <FileSpreadsheetIcon size={13} color="#64748b" />
+                        <span>Source: <strong>{importSource}</strong></span>
+                      </span>
+                    </div>
                   </div>
                 </div>
+
+                {/* PENDING NON-INVENTORY SALES AUTO-RECONCILIATION BANNER */}
+                {pendingTempSales.length > 0 && (
+                  <div style={{ background: '#fffbeb', border: '1.5px solid #f59e0b', borderRadius: '8px', padding: '0.55rem 0.9rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexShrink: 0, gap: '0.75rem', flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                      <AlertTriangleIcon size={18} color="#d97706" />
+                      <div>
+                        <span style={{ fontWeight: 700, color: '#92400e', fontSize: '0.84rem' }}>
+                          {pendingTempSales.length} Pending Non-Inventory POS Sale{pendingTempSales.length !== 1 ? 's' : ''} Found for Inv #{supplierInvoiceNumber.trim().toUpperCase()}
+                        </span>
+                        <div style={{ fontSize: '0.76rem', color: '#b45309', marginTop: '1px' }}>
+                          Matching products imported below ({pendingTempSales.map((s) => `${s.productName} × ${s.remainingQtyMilli / 1000}`).join(', ')}) will automatically reconcile and deduct already-sold quantities from opening stock.
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* AMBIGUOUS MATCH NOTIFICATION BANNER */}
                 {ambiguousRows.length > 0 && (
@@ -4524,10 +4784,10 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                       <TruckIcon size={16} color="#d97706" />
                     </div>
                     <div style={{ fontSize: '1.05rem', fontWeight: 800, color: '#b45309', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {selectedSupplier?.name || 'Selected Supplier'}
+                      {selectedSupplier?.name || 'None (Optional)'}
                     </div>
                     <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                      {selectedSupplier?.gstin ? `GST: ${selectedSupplier.gstin}` : 'Linked Supplier'}
+                      {selectedSupplier?.gstin ? `GST: ${selectedSupplier.gstin}` : (selectedSupplier ? 'Linked Supplier' : 'Direct Stock Import')}
                     </div>
                   </div>
                 </div>
@@ -4540,7 +4800,12 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                   </div>
                   <ul style={{ margin: 0, paddingLeft: '1.25rem', fontSize: '0.85rem', color: 'var(--text-muted)', lineHeight: 1.8 }}>
                     <li>
-                      All <strong style={{ color: 'var(--primary)' }}>{eligibleRows.length} imported product rows</strong> and inward stock movements will be linked to supplier <strong style={{ color: '#b45309' }}>{selectedSupplier?.name}</strong>.
+                      All <strong style={{ color: 'var(--primary)' }}>{eligibleRows.length} imported product rows</strong> and inward stock movements ({appliedPurchaseDate || globalPurchaseDate})
+                      {selectedSupplier ? (
+                        <> will be linked to supplier <strong style={{ color: '#b45309' }}>{selectedSupplier.name}</strong>{supplierInvoiceNumber.trim() ? ` (Inv #${supplierInvoiceNumber.trim().toUpperCase()})` : ''}.</>
+                      ) : (
+                        <> will be imported directly into inventory{supplierInvoiceNumber.trim() ? ` (Inv #${supplierInvoiceNumber.trim().toUpperCase()})` : ''}.</>
+                      )}
                     </li>
                     <li>
                       <strong style={{ color: '#16a34a' }}>{restockRows.length} existing products</strong> will have incoming quantities added to current available inventory without duplicating products or modifying their existing barcodes.
@@ -4689,9 +4954,17 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                         Successfully imported {importResult.created} new product{importResult.created !== 1 ? 's' : ''}, restocked {importResult.restocked} existing product{importResult.restocked !== 1 ? 's' : ''}, and saved {importResult.barcodesSaved ?? 0} barcode mapping{importResult.barcodesSaved !== 1 ? 's' : ''}!
                       </div>
                       <div style={{ fontSize: '0.8rem', color: '#059669', marginTop: '0.3rem', display: 'flex', alignItems: 'center', gap: '0.85rem', flexWrap: 'wrap' }}>
-                        <span>Linked Supplier: <strong>{importResult.supplierName || selectedSupplier?.name || 'Selected Supplier'}</strong></span>
+                        <span>Supplier: <strong>{importResult.supplierName || selectedSupplier?.name || 'None (Direct Stock Import)'}</strong></span>
                         {importResult.purchaseNumber && (
                           <span>• Purchase Order: <strong>{importResult.purchaseNumber}</strong></span>
+                        )}
+                        {importResult.supplierInvoiceNumber && (
+                          <span>• Supplier Inv #: <strong>{importResult.supplierInvoiceNumber}</strong></span>
+                        )}
+                        {(importResult.reconciledCount ?? 0) > 0 && (
+                          <span style={{ background: '#fef3c7', color: '#92400e', border: '1px solid #fcd34d', padding: '1px 7px', borderRadius: '6px', fontWeight: 700 }}>
+                            Auto-Reconciled {importResult.reconciledCount} Non-Inventory Sale(s) ({importResult.reconciledQty ?? 0} units deducted)
+                          </span>
                         )}
                       </div>
                     </div>
@@ -4853,24 +5126,6 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                           <strong>{errorRows.length + duplicateRows.length + ambiguousRows.length} row(s)</strong> will be skipped unless resolved
                         </span>
                       </span>
-                    ) : !selectedSupplierId ? (
-                      <span
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '0.4rem',
-                          padding: '0.35rem 0.8rem',
-                          borderRadius: '20px',
-                          background: '#fffbeb',
-                          border: '1px solid #fde68a',
-                          color: '#b45309',
-                          fontSize: '0.82rem',
-                          fontWeight: 600,
-                        }}
-                      >
-                        <AlertTriangleIcon size={14} color="#d97706" />
-                        <span>Select a Supplier above to proceed</span>
-                      </span>
                     ) : (
                       <span
                         style={{
@@ -4887,7 +5142,7 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                         }}
                       >
                         <CheckCircleIcon size={14} color="#10b981" />
-                        <span>Supplier: <strong>{selectedSupplier?.name}</strong> • All <strong>{eligibleRows.length}</strong> rows ready</span>
+                        <span>Supplier: <strong>{selectedSupplier?.name || 'None (Optional)'}</strong> • All <strong>{eligibleRows.length}</strong> rows ready</span>
                       </span>
                     )}
                   </span>
@@ -4895,11 +5150,6 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                   <button
                     id="bulk-review-import-btn"
                     onClick={() => {
-                      if (!selectedSupplierId) {
-                        setApiError('Please select a Supplier before proceeding to import.');
-                        setIsSupplierDropdownOpen(true);
-                        return;
-                      }
                       const hasPendingBarcodes = validatedRows.some(
                         (r) => !r.matchedItem && r.status !== 'RESTOCK' && (!r.barcode || !r.barcode.trim())
                       );
@@ -4909,17 +5159,17 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                       }
                       setStep('confirm');
                     }}
-                    disabled={eligibleRows.length === 0 || !selectedSupplierId}
+                    disabled={eligibleRows.length === 0}
                     style={{
-                      background: eligibleRows.length > 0 && selectedSupplierId ? 'var(--primary)' : '#cbd5e1',
+                      background: eligibleRows.length > 0 ? 'var(--primary)' : '#cbd5e1',
                       color: '#ffffff',
                       border: 'none',
                       borderRadius: '10px',
                       padding: '0.65rem 1.4rem',
                       fontWeight: 700,
                       fontSize: '0.9rem',
-                      cursor: eligibleRows.length > 0 && selectedSupplierId ? 'pointer' : 'not-allowed',
-                      boxShadow: eligibleRows.length > 0 && selectedSupplierId ? '0 4px 14px var(--primary-glow, rgba(59, 30, 54, 0.25))' : 'none',
+                      cursor: eligibleRows.length > 0 ? 'pointer' : 'not-allowed',
+                      boxShadow: eligibleRows.length > 0 ? '0 4px 14px var(--primary-glow, rgba(59, 30, 54, 0.25))' : 'none',
                       display: 'inline-flex',
                       alignItems: 'center',
                       gap: '0.5rem',

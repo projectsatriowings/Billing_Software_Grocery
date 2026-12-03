@@ -1,4 +1,4 @@
-import { requirePerm } from '../auth.ts';
+import { requireFeature, requirePerm } from '../auth.ts';
 import { bad, notFound, forbidden, V, type Router, type Ctx } from '../http.ts';
 import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
@@ -1391,7 +1391,7 @@ export function registerInventory(r: Router) {
   });
 
   // 7. Real-Data Inventory Insights & Risk Intelligence (Phase 3)
-  r.get('/api/inventory/insights', requirePerm('stock.view'), async (ctx) => {
+  r.get('/api/inventory/insights', requireFeature('stock_report'), requirePerm('stock.view'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const scope = await resolveBranchScope(ctx);
     const isAuthorizedForCost = ['owner', 'manager', 'accountant'].includes(ctx.user!.role);
@@ -1757,7 +1757,7 @@ export function registerInventory(r: Router) {
   });
 
   // 8. Product Movement Analysis (Fast, Slow, and Non-Moving Products)
-  r.get('/api/inventory/movement-analysis', requirePerm('stock.view'), async (ctx) => {
+  r.get('/api/inventory/movement-analysis', requireFeature('stock_report'), requirePerm('stock.view'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const scope = await resolveBranchScope(ctx);
     const isAuthorizedForCost = ['owner', 'manager', 'accountant'].includes(ctx.user!.role);

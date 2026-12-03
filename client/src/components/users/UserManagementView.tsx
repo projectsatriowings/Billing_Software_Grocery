@@ -25,7 +25,7 @@ import {
 import type { Branch } from '../../api.ts';
 import { DeleteConfirmModal, type DeleteEntityType } from './DeleteConfirmModal.tsx';
 import { MailStatusBadge } from './MailStatusBadge.tsx';
-import { resendUserCredentials, testMailConnection } from '../../api.ts';
+import { resendUserCredentials, testMailConnection, getSubscriptionLimits, type TenantSubscriptionInfo } from '../../api.ts';
 
 // ============================================================================
 // SVG ICONS (Thin stroke, Lucide style, accessible)
@@ -224,7 +224,15 @@ interface ToastMessage {
   retryFn?: () => void;
 }
 
-export const UserManagementView: React.FC = () => {
+const CrownIcon: React.FC<{ size?: number; color?: string }> = ({ size = 15, color = '#f59e0b' }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0 }}>
+    <path d="M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z" />
+    <path d="M5 21h14" />
+  </svg>
+);
+
+export const UserManagementView: React.FC<{ subscription?: TenantSubscriptionInfo | null }> = ({ subscription }) => {
+  const limits = useMemo(() => getSubscriptionLimits(subscription), [subscription]);
   // Navigation Tabs: 'managers' | 'branches' | 'counters'
   const [activeTab, setActiveTab] = useState<'managers' | 'branches' | 'counters'>('managers');
 
@@ -495,6 +503,17 @@ export const UserManagementView: React.FC = () => {
 
   // Open Drawer in Create Mode
   const openAddManagerDrawer = (preselectedBranchId?: string) => {
+    if (limits.maxManagers === 0) {
+      showToast('Upgrade Plan: Store Manager creation is not included in the Standard plan.', true);
+      return;
+    }
+    if (limits.maxManagers !== null && managers.length >= limits.maxManagers) {
+      showToast(
+        `Upgrade Plan: Your plan allows up to ${limits.maxManagers} store manager${limits.maxManagers === 1 ? '' : 's'}. Upgrade Plan to add more.`,
+        true
+      );
+      return;
+    }
     setEditingManager(null);
     setDrawerPreselectedBranchId(preselectedBranchId || null);
     setFormName('');
@@ -940,6 +959,17 @@ export const UserManagementView: React.FC = () => {
   });
 
   const openCreateBranchModal = () => {
+    if (!limits.allowBranchCreation) {
+      showToast('Upgrade Plan: Branch creation requires Pro or Premium plan.', true);
+      return;
+    }
+    if (limits.maxBranches !== null && branches.length >= limits.maxBranches) {
+      showToast(
+        `Upgrade Plan: Your plan allows up to ${limits.maxBranches} branch${limits.maxBranches === 1 ? '' : 'es'}. Upgrade Plan to add more.`,
+        true
+      );
+      return;
+    }
     setBranchModal({
       open: true,
       mode: 'create',
@@ -1130,24 +1160,38 @@ export const UserManagementView: React.FC = () => {
             <p>Manage branches, store managers and their sign-in access.</p>
           </div>
           <div className="um-header-actions">
-            <button
-              type="button"
-              className="um-btn-base um-btn-secondary"
-              onClick={openCreateBranchModal}
-              aria-label="Create branch"
-            >
-              <Icons.Building />
-              <span>Create branch</span>
-            </button>
-            <button
-              type="button"
-              className="um-btn-base um-btn-primary"
-              onClick={() => openAddManagerDrawer()}
-              aria-label="Add store manager"
-            >
-              <Icons.UserPlus />
-              <span>Add store manager</span>
-            </button>
+            {(() => {
+              const branchLocked = !limits.allowBranchCreation;
+              const branchAtCap = limits.maxBranches !== null && branches.length >= limits.maxBranches;
+              const branchRestricted = branchLocked || branchAtCap;
+              const mgrDisabled = limits.maxManagers === 0;
+              const mgrAtCap = limits.maxManagers !== null && managers.length >= limits.maxManagers;
+              const mgrRestricted = mgrDisabled || mgrAtCap;
+              return (
+                <>
+                  <button
+                    type="button"
+                    className="um-btn-base um-btn-secondary"
+                    style={branchRestricted ? { opacity: 0.78, borderStyle: 'dashed' } : undefined}
+                    onClick={openCreateBranchModal}
+                    aria-label={branchRestricted ? 'Upgrade Plan' : 'Create branch'}
+                  >
+                    {branchRestricted ? <CrownIcon /> : <Icons.Building />}
+                    <span>{branchRestricted ? 'Create branch (Upgrade Plan)' : 'Create branch'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="um-btn-base um-btn-primary"
+                    style={mgrRestricted ? { opacity: 0.85 } : undefined}
+                    onClick={() => openAddManagerDrawer()}
+                    aria-label={mgrRestricted ? 'Upgrade Plan' : 'Add store manager'}
+                  >
+                    {mgrRestricted ? <CrownIcon color="#fde68a" /> : <Icons.UserPlus />}
+                    <span>{mgrRestricted ? 'Add store manager (Upgrade Plan)' : 'Add store manager'}</span>
+                  </button>
+                </>
+              );
+            })()}
           </div>
         </header>
 
@@ -1574,11 +1618,11 @@ export const UserManagementView: React.FC = () => {
                                 type="button"
                                 className="um-action-btn manager"
                                 onClick={() => openAddManagerDrawer(br.id)}
-                                aria-label={br.managerName ? `Change manager (${br.managerName})` : 'Assign manager'}
-                                title={br.managerName ? `Change manager (${br.managerName})` : 'Assign manager'}
+                                aria-label={limits.maxManagers === 0 ? 'Upgrade Plan' : (br.managerName ? `Change manager (${br.managerName})` : 'Assign manager')}
+                                title={limits.maxManagers === 0 ? 'Upgrade Plan' : (br.managerName ? `Change manager (${br.managerName})` : 'Assign manager')}
                               >
-                                <Icons.UserPlus />
-                                <span className="um-tooltip">{br.managerName ? 'Change manager' : 'Assign manager'}</span>
+                                {limits.maxManagers === 0 ? <CrownIcon size={15} /> : <Icons.UserPlus />}
+                                <span className="um-tooltip">{limits.maxManagers === 0 ? 'Upgrade Plan' : (br.managerName ? 'Change manager' : 'Assign manager')}</span>
                               </button>
                               <button
                                 type="button"

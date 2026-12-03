@@ -1,4 +1,4 @@
-import { requireUser } from '../auth.ts';
+import { requireFeature, requireUser } from '../auth.ts';
 import { resolveBranchScope } from '../branchScope.ts';
 import { type Router, bad, HttpError } from '../http.ts';
 import { newId } from '../security.ts';
@@ -71,7 +71,7 @@ function fmtRupeesText(minor: number): string {
 }
 
 export function registerSalesAnalysis(r: Router) {
-  r.get('/api/sales-analysis', requireUser, async (ctx) => {
+  r.get('/api/sales-analysis', requireFeature('advanced_analytics'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const userRole = ctx.user!.role;
     const scope = await resolveBranchScope(ctx);
@@ -1039,7 +1039,7 @@ export function registerSalesAnalysis(r: Router) {
   });
 
   // GET: Fetch currently configured schedule email
-  r.get('/api/sales-analysis/schedule-email', requireUser, async (ctx) => {
+  r.get('/api/sales-analysis/schedule-email', requireFeature('advanced_analytics'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const scope = await resolveBranchScope(ctx);
     const branchId = scope.isSuperAdminAll ? null : (scope.branchId || null);
@@ -1081,7 +1081,7 @@ export function registerSalesAnalysis(r: Router) {
   });
 
   // POST: Schedule daily sales report and dispatch real email report
-  r.post('/api/sales-analysis/schedule-email', requireUser, async (ctx) => {
+  r.post('/api/sales-analysis/schedule-email', requireFeature('advanced_analytics'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const rawEmail = typeof ctx.body?.email === 'string' ? ctx.body.email.trim().toLowerCase() : '';
 

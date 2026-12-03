@@ -9,6 +9,7 @@ export interface CustomerDirectoryProps {
   invoices?: Invoice[];
   duesSummary?: any; // kept optional for backwards compat
   shop: Shop | null;
+  loyaltyAllowedByPlan?: boolean;
   onAddCustomer: () => void;
   onEditCustomer: (customer: Party) => void;
   onCollectPayment?: (customer: Party) => void;
@@ -59,6 +60,7 @@ export const CustomerDirectory: React.FC<CustomerDirectoryProps> = ({
   parties,
   invoices = [],
   shop,
+  loyaltyAllowedByPlan = true,
   onAddCustomer,
   onEditCustomer,
   onToggleActive,
@@ -69,7 +71,7 @@ export const CustomerDirectory: React.FC<CustomerDirectoryProps> = ({
   const activePointsPer100 = shop?.loyaltyPointsPer100 ?? 10;
   const activePointValMinor = shop?.loyaltyPointValueMinor ?? 10;
   const activePointValRupees = activePointValMinor / 100;
-  const activeLoyaltyEnabled = shop?.loyaltyEnabled ?? true;
+  const activeLoyaltyEnabled = loyaltyAllowedByPlan && (shop?.loyaltyEnabled ?? true);
   const activeMinRedeem = shop?.loyaltyMinPointsRedeem ?? 10;
 
   // Modal State for Custom Loyalty Points Scheme
@@ -321,7 +323,7 @@ export const CustomerDirectory: React.FC<CustomerDirectoryProps> = ({
             </button>
 
             <div className="customer-sub-actions-row">
-              {onUpdateLoyaltySettings && (
+              {onUpdateLoyaltySettings && loyaltyAllowedByPlan && (
                 <button
                   type="button"
                   className="btn-loyalty-rules"

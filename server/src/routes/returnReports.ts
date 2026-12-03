@@ -1,4 +1,4 @@
-import { requirePerm, requireUser } from '../auth.ts';
+import { requireFeature, requirePerm, requireUser } from '../auth.ts';
 import { bad, type Router } from '../http.ts';
 import { resolveBranchScope } from '../branchScope.ts';
 
@@ -229,7 +229,7 @@ function normalizeReportRows(rows: any[], reportType: string): any[] {
 }
 
 export function registerReturnReports(r: Router) {
-  r.get('/api/reports/returns-module', requirePerm('reports'), async (ctx) => {
+  r.get('/api/reports/returns-module', requireFeature('advanced_reports'), requirePerm('reports'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const reportType = String(ctx.query.reportType || 'daily_sales').toLowerCase();
     const filter = String(ctx.query.filter || 'today').toLowerCase();

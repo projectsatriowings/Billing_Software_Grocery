@@ -92,55 +92,22 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   onBackToHome,
   onRequirePasswordChange,
 }) => {
-  const detectInitialRole = (): 'super_admin' | 'store_manager' | 'cashier' | 'cashier2' => {
-    if (initialRole) return initialRole as any;
-    try {
-      const hash = (typeof window !== 'undefined' ? window.location.hash : '').toLowerCase();
-      const search = (typeof window !== 'undefined' ? window.location.search : '').toLowerCase();
-      if (hash.includes('cashier2') || search.includes('cashier2')) return 'cashier2';
-      if (hash.includes('cashier') || search.includes('cashier')) return 'cashier';
-      if (hash.includes('manager') || search.includes('manager')) return 'store_manager';
-    } catch { }
-    return 'super_admin';
-  };
-
-  const [selectedRole, setSelectedRole] = useState<'super_admin' | 'store_manager' | 'cashier' | 'cashier2'>(detectInitialRole);
-  const [email, setEmail] = useState(() => {
-    const role = detectInitialRole();
-    if (role === 'cashier') return 'cashier@billing.local';
-    if (role === 'cashier2') return 'lakshmi@billing.local';
-    if (role === 'store_manager') return 'manager@billing.local';
-    return 'demo@billing.local';
-  });
-  const [password, setPassword] = useState('Password123!');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(true);
   const [error, setError] = useState<string>('');
   const [isLoading, setIsLoading] = useState(false);
-
-  const handleRoleTabChange = (role: 'super_admin' | 'store_manager' | 'cashier' | 'cashier2') => {
-    setSelectedRole(role);
-    setError('');
-    if (role === 'super_admin') {
-      setEmail('demo@billing.local');
-      setPassword('Password123!');
-    } else if (role === 'store_manager') {
-      setEmail('manager@billing.local');
-      setPassword('Password123!');
-    } else if (role === 'cashier2') {
-      setEmail('lakshmi@billing.local');
-      setPassword('Password123!');
-    } else {
-      setEmail('cashier@billing.local');
-      setPassword('Password123!');
-    }
-  };
 
   // Forgot password modal state
   const [showForgotModal, setShowForgotModal] = useState(false);
   const [forgotIdentifier, setForgotIdentifier] = useState('');
   const [forgotStatus, setForgotStatus] = useState<{ message: string; isError?: boolean } | null>(null);
   const [isSendingReset, setIsSendingReset] = useState(false);
+
+  const isExeOrApkApp =
+    (typeof window !== 'undefined' &&
+      (Boolean((window as any).electronAPI) || /Electron/i.test(window.navigator?.userAgent || ''))) ||
+    Capacitor.isNativePlatform();
 
   // Desktop App Installer & PWA
   const [showDownloadModal, setShowDownloadModal] = useState(false);
@@ -150,7 +117,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     return (
       window.matchMedia('(display-mode: standalone)').matches ||
       (window.navigator as any).standalone === true ||
-      Boolean((window as any).electronAPI)
+      Boolean((window as any).electronAPI) ||
+      /Electron/i.test(window.navigator?.userAgent || '')
     );
   });
 
@@ -275,197 +243,41 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     }
   };
 
-  const isCashier = selectedRole === 'cashier' || selectedRole === 'cashier2';
-  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
-
-  const roleMeta: Record<string, {
-    key: string;
-    image: string | null;
-    title: string;
-    subtitle: string;
-    heroTitle: string;
-    heroSubtitle: string;
-    inputLabel: string;
-    placeholder: string;
-    btnText: string;
-    badge: string;
-    securityTag: string;
-    loginQuote: string;
-  }> = {
-    super_admin: {
-      key: 'super-admin',
-      image: '/images/admin.png?v=20261120_v4',
-      title: 'Super Admin Portal',
-      subtitle: 'Enterprise headquarters: consolidated sales, multi-branch network & governance.',
-      heroTitle: 'Consolidated Enterprise Control.',
-      heroSubtitle: 'Manage headquarters sales, branch inventory and company governance all in one real-time workspace.',
-      inputLabel: 'Super Admin Email',
-      placeholder: 'demo@billing.local',
-      btnText: 'Log In as Super Admin',
-      badge: 'HQ Super Admin',
-      securityTag: 'HQ Executive Clearance',
-      loginQuote: 'Track enterprise growth, oversee branches, and analyze performance!',
-    },
-    store_manager: {
-      key: 'store-manager',
-      image: '/images/manager.png?v=20261120_v4',
-      title: 'Store Manager Portal',
-      subtitle: 'Branch operations: register closing approvals, cash float audits & staff supervision.',
-      heroTitle: 'Keep In Touch With Your Store.',
-      heroSubtitle: 'Monitor live cashier counters, balance register floats, and approve daily shift audits seamlessly.',
-      inputLabel: 'Store Manager Username or Email',
-      placeholder: 'manager@billing.local',
-      btnText: 'Log In as Store Manager',
-      badge: 'Store Manager',
-      securityTag: 'Branch Operations Clearance',
-      loginQuote: 'Manage daily store operations, track sales, and supervise shifts!',
-    },
-    cashier: {
-      key: 'cashier',
-      image: '/images/cashier.png?v=20261120_v4',
-      title: 'Cashier Billing Counter',
-      subtitle: 'High-speed retail checkout, cash drawer shift balancing & rapid barcode billing.',
-      heroTitle: 'High-Speed Cashier POS.',
-      heroSubtitle: 'Instant barcode scanning, customer-facing display sync & offline transaction buffering.',
-      inputLabel: 'Cashier Employee ID or Email',
-      placeholder: 'cashier@billing.local',
-      btnText: selectedRole === 'cashier2' ? 'Log In as Cashier 2 (Lakshmi)' : 'Log In as Cashier',
-      badge: 'Cashier Station',
-      securityTag: 'POS Register Terminal',
-      loginQuote: 'Start your shift and serve customers with fast, seamless billing!',
-    },
-  };
-
-  const currentMeta = isCashier
-    ? roleMeta.cashier
-    : selectedRole === 'store_manager'
-      ? roleMeta.store_manager
-      : roleMeta.super_admin;
-
   return (
-    <div className="modern-login-page">
-      <div className={`modern-login-card role-${currentMeta.key}`}>
-        {/* ------------------------------------------------------------------
-            LEFT HALF: USER'S GENERATED IMAGE DISPLAY / BRANDING
-            ------------------------------------------------------------------ */}
-        {(() => {
-          const isSuperAdmin = currentMeta.key === 'super-admin';
-          const isCashierRole = currentMeta.key === 'cashier';
-          const isStoreManager = currentMeta.key === 'store-manager';
-          const isHeroLayout = isSuperAdmin || isCashierRole || isStoreManager;
-          const hasImage = Boolean(currentMeta.image && !failedImages[currentMeta.image]);
+    <div className="a2z-login-page">
+      {!isExeOrApkApp && (
+        <button
+          type="button"
+          className="a2z-top-register-link"
+          onClick={onNavigateRegister}
+        >
+          Register
+        </button>
+      )}
 
-          if (isHeroLayout) {
-            const roleLayoutClass = isSuperAdmin
-              ? 'super-admin-layout'
-              : isCashierRole
-                ? 'cashier-layout'
-                : 'store-manager-layout';
+      {/* LEFT HALF: A2Z Billing Brand + Sign In Card + App Download */}
+      <div className="a2z-login-left">
+        <button
+          type="button"
+          className="a2z-brand-row"
+          onClick={onBackToHome}
+          style={{ cursor: onBackToHome ? 'pointer' : 'default' }}
+        >
+          <span className="a2z-brand-badge" aria-hidden="true">
+            <StoreIcon size={16} />
+          </span>
+          <span className="a2z-brand-name">A2Z Billing</span>
+        </button>
 
-            return (
-              <div className={`modern-login-left ${roleLayoutClass}`}>
-                <div className="modern-login-top-wordings">
-                  <div className="modern-left-badge">
-                    <RoleIcon role={currentMeta.key} size={15} />
-                    <span>{currentMeta.badge}</span>
-                  </div>
-                  <h1 className="modern-left-heading">{currentMeta.heroTitle}</h1>
-                </div>
-
-                {hasImage && currentMeta.image && (
-                  <div className="modern-admin-illustration-area">
-                    <img
-                      key={currentMeta.image}
-                      src={currentMeta.image}
-                      alt={`${currentMeta.title} Illustration`}
-                      className="modern-admin-hero-img"
-                      onError={() => {
-                        setFailedImages((prev) => ({ ...prev, [currentMeta.image!]: true }));
-                      }}
-                    />
-                  </div>
-                )}
-              </div>
-            );
-          }
-
-          return (
-            <div className={`modern-login-left ${hasImage ? 'has-image' : 'text-only-layout'}`}>
-              {hasImage && currentMeta.image ? (
-                <img
-                  key={currentMeta.image}
-                  src={currentMeta.image}
-                  alt={`${currentMeta.title} Illustration`}
-                  className="user-login-image"
-                  onError={() => {
-                    setFailedImages((prev) => ({ ...prev, [currentMeta.image!]: true }));
-                  }}
-                />
-              ) : (
-                <div className="modern-login-top-wordings">
-                  <div className="modern-left-badge">
-                    <RoleIcon role={currentMeta.key} size={15} />
-                    <span>{currentMeta.badge}</span>
-                  </div>
-                  <h1 className="modern-left-heading">{currentMeta.heroTitle}</h1>
-                  <p className="modern-left-subtitle">{currentMeta.heroSubtitle}</p>
-                </div>
-              )}
-            </div>
-          );
-        })()}
-
-        {/* ------------------------------------------------------------------
-            RIGHT HALF: CLEAN MINIMALIST LOGIN FORM (Matching Reference Design)
-            ------------------------------------------------------------------ */}
-        <div className="modern-login-right">
-          <div className="felix-login-container">
-            {/* Top Row: Brand Mark & Role Switcher */}
-            <div className="felix-top-nav">
-              <div className="felix-brand-mark" onClick={onBackToHome} title="Adaptive Billing">
-                <LightningBoltIcon size={38} className="felix-bolt-icon" />
-              </div>
-
-              {/* Minimal Pill Role Tabs */}
-              <div className="felix-role-tabs-strip">
-                <button
-                  type="button"
-                  className={`felix-role-pill ${selectedRole === 'super_admin' ? 'active' : ''}`}
-                  onClick={() => handleRoleTabChange('super_admin')}
-                >
-                  <CrownIcon size={13} />
-                  <span className="role-pill-full">Super Admin</span>
-                  <span className="role-pill-short">Admin</span>
-                </button>
-                <button
-                  type="button"
-                  className={`felix-role-pill ${selectedRole === 'store_manager' ? 'active' : ''}`}
-                  onClick={() => handleRoleTabChange('store_manager')}
-                >
-                  <StoreIcon size={13} />
-                  <span className="role-pill-full">Store Manager</span>
-                  <span className="role-pill-short">Manager</span>
-                </button>
-                <button
-                  type="button"
-                  className={`felix-role-pill ${isCashier ? 'active' : ''}`}
-                  onClick={() => handleRoleTabChange('cashier')}
-                >
-                  <CashierIcon size={13} />
-                  <span className="role-pill-full">Cashier Counter</span>
-                  <span className="role-pill-short">Cashier</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Title & Subtitle Matching Screenshot */}
-            <div className="felix-heading-block">
-              <h1 className="felix-title">Login</h1>
-              <p className="felix-subtitle">{currentMeta.loginQuote}</p>
-            </div>
+        <div className="a2z-left-center">
+          <div className="a2z-signin-card">
+            <h1 className="a2z-signin-title">Sign In</h1>
+            <p className="a2z-signin-subtitle">
+              Welcome back! Please enter your details to continue
+            </p>
 
             {error && (
-              <div className="modern-error-banner" role="alert">
+              <div className="modern-error-banner" role="alert" style={{ marginBottom: '1rem' }}>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
                   <circle cx="12" cy="12" r="10"></circle>
                   <line x1="12" y1="8" x2="12" y2="12"></line>
@@ -475,45 +287,60 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               </div>
             )}
 
-            {/* Main Form Matching Screenshot */}
-            <form onSubmit={handleSubmit} className="felix-auth-form">
-              <div className="felix-input-group">
-                <label className="felix-label" htmlFor="felix-email">
-                  Email*
+            <form onSubmit={handleSubmit} className="a2z-auth-form">
+              <div className="a2z-field-group">
+                <label className="a2z-label" htmlFor="a2z-login-email">
+                  Email or Username *
                 </label>
                 <input
-                  id="felix-email"
-                  type={selectedRole === 'super_admin' ? 'email' : 'text'}
-                  className="felix-input"
+                  id="a2z-login-email"
+                  type="text"
+                  className="a2z-pill-input"
                   required
                   autoFocus
-                  placeholder="mail@website.com"
+                  placeholder="Enter email or username"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  autoComplete={isCashier ? 'username' : 'email'}
+                  autoComplete="username"
                 />
               </div>
 
-              <div className="felix-input-group">
-                <label className="felix-label" htmlFor="felix-password">
-                  Password*
-                </label>
-                <div className="felix-input-relative">
+              <div className="a2z-field-group">
+                <div className="a2z-label-row">
+                  <label className="a2z-label" htmlFor="a2z-login-password">
+                    Password *
+                  </label>
+                  <button
+                    type="button"
+                    className="a2z-forgot-inline"
+                    onClick={() => {
+                      setForgotIdentifier(email);
+                      setForgotStatus(null);
+                      setShowForgotModal(true);
+                    }}
+                  >
+                    Forgot password?
+                  </button>
+                </div>
+                <div className="a2z-input-wrap">
+                  <span className="a2z-input-leading-icon" aria-hidden="true">
+                    <LockIcon size={16} />
+                  </span>
                   <input
-                    id="felix-password"
+                    id="a2z-login-password"
                     type={showPassword ? 'text' : 'password'}
-                    className="felix-input"
+                    className="a2z-pill-input has-leading"
                     required
-                    placeholder="Min. 8 character"
+                    placeholder="Enter password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     autoComplete="current-password"
                   />
                   <button
                     type="button"
-                    className="felix-pwd-toggle"
+                    className="a2z-eye-btn"
                     onClick={() => setShowPassword(!showPassword)}
-                    title={showPassword ? 'Hide password' : 'Show password'}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
                   >
                     {showPassword ? (
                       <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="2">
@@ -530,32 +357,9 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 </div>
               </div>
 
-              <div className="felix-options-row">
-                <label className="felix-checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={rememberMe}
-                    onChange={(e) => setRememberMe(e.target.checked)}
-                  />
-                  <span>Remember me</span>
-                </label>
-
-                <button
-                  type="button"
-                  className="felix-forgot-link"
-                  onClick={() => {
-                    setForgotIdentifier(email);
-                    setForgotStatus(null);
-                    setShowForgotModal(true);
-                  }}
-                >
-                  Forget password?
-                </button>
-              </div>
-
               <button
                 type="submit"
-                className="felix-btn-submit"
+                className="a2z-signin-btn"
                 disabled={isLoading}
               >
                 {isLoading ? (
@@ -564,67 +368,101 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                       <circle cx="12" cy="12" r="10" strokeOpacity="0.25" />
                       <path d="M12 2a10 10 0 0 1 10 10" />
                     </svg>
-                    <span>Logging in...</span>
+                    <span>Signing in...</span>
                   </span>
                 ) : (
-                  'Login'
+                  'Sign in'
                 )}
               </button>
             </form>
+          </div>
 
+          <div className="a2z-left-footer">
             {!isInstalled && !Capacitor.isNativePlatform() && (
               <button
                 type="button"
+                className="a2z-download-link"
                 onClick={() => setShowDownloadModal(true)}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '0.65rem',
-                  width: '100%',
-                  padding: '0.75rem 1rem',
-                  borderRadius: '12px',
-                  background: 'linear-gradient(135deg, #FAF5FF 0%, #F3E8FF 100%)',
-                  border: '1.5px solid #D8B4FE',
-                  color: '#6B21A8',
-                  fontWeight: 700,
-                  fontSize: '0.84rem',
-                  cursor: 'pointer',
-                  marginTop: '0.85rem',
-                  boxShadow: '0 2px 8px rgba(107, 33, 168, 0.08)',
-                  transition: 'all 0.2s cubic-bezier(0.16, 1, 0.3, 1)',
-                  fontFamily: 'inherit',
-                }}
-                onMouseEnter={(e) => {
-                  e.currentTarget.style.background = 'linear-gradient(135deg, #F3E8FF 0%, #E9D5FF 100%)';
-                  e.currentTarget.style.borderColor = '#C084FC';
-                  e.currentTarget.style.transform = 'translateY(-1px)';
-                  e.currentTarget.style.boxShadow = '0 4px 12px rgba(107, 33, 168, 0.15)';
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.background = 'linear-gradient(135deg, #FAF5FF 0%, #F3E8FF 100%)';
-                  e.currentTarget.style.borderColor = '#D8B4FE';
-                  e.currentTarget.style.transform = 'translateY(0)';
-                  e.currentTarget.style.boxShadow = '0 2px 8px rgba(107, 33, 168, 0.08)';
-                }}
               >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                  <polyline points="7 10 12 15 17 10" />
-                  <line x1="12" y1="15" x2="12" y2="3" />
-                </svg>
-                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', textAlign: 'left', lineHeight: 1.25 }}>
-                  <span style={{ fontWeight: 800 }}>Download A2Z </span>
-                  <span style={{ fontSize: '0.72rem', color: 'black', fontWeight: 500 }}>Setup Wizard • Choose Install Location</span>
-                </div>
+                Download Desktop &amp; Mobile App
               </button>
             )}
-
-            {/* Footer Copyright */}
-            <div className="felix-copyright">
+            <div className="a2z-copyright">
               ©2026 Atriowings All rights reserved.
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* RIGHT HALF: Feature Quote Card + Minimalist City Skyline */}
+      <div className="a2z-login-right">
+        <div className="a2z-quote-card">
+          <div className="a2z-quote-mark-open" aria-hidden="true">“</div>
+          <p className="a2z-quote-text">
+            Fast barcode POS billing, GST retail &amp; wholesale invoices, live multi-branch stock tracking, and effortless daily register closing—built for A2Z Billing.
+          </p>
+          <div className="a2z-quote-mark-close" aria-hidden="true">”</div>
+
+          <div className="a2z-quote-author-row">
+            <div className="a2z-quote-avatar" aria-hidden="true">A</div>
+            <div>
+              <div className="a2z-quote-author-title">A2Z Billing Software</div>
+              <div className="a2z-quote-author-sub">POS Counter, GST Invoicing &amp; Inventory Hub</div>
+            </div>
+          </div>
+        </div>
+
+        <div className="a2z-skyline-wrap" aria-hidden="true">
+          <svg
+            viewBox="0 0 460 220"
+            className="a2z-skyline-svg"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+          >
+            {/* Left low building */}
+            <polygon points="36,120 112,138 112,218 36,218" fill="#DED7E6" stroke="#2F2131" strokeWidth="1.8" strokeLinejoin="round" />
+            <rect x="12" y="120" width="24" height="98" fill="#FFFFFF" stroke="#2F2131" strokeWidth="1.8" strokeLinejoin="round" />
+
+            {/* Tall slender building with arched entrance */}
+            <rect x="92" y="42" width="60" height="176" fill="#FFFFFF" stroke="#2F2131" strokeWidth="1.8" strokeLinejoin="round" />
+            <polygon points="152,42 182,56 182,218 152,218" fill="#DED7E6" stroke="#2F2131" strokeWidth="1.8" strokeLinejoin="round" />
+            <line x1="122" y1="68" x2="122" y2="218" stroke="#2F2131" strokeWidth="1.6" />
+
+            {/* Middle building with pitched roof */}
+            <polygon points="196,96 232,110 232,218 196,218" fill="#FFFFFF" stroke="#2F2131" strokeWidth="1.8" strokeLinejoin="round" />
+            <polygon points="232,110 278,110 278,218 232,218" fill="#DED7E6" stroke="#2F2131" strokeWidth="1.8" strokeLinejoin="round" />
+
+            {/* Tallest right office tower */}
+            <rect x="256" y="16" width="94" height="202" fill="#FFFFFF" stroke="#2F2131" strokeWidth="1.8" strokeLinejoin="round" />
+            <polygon points="350,16 392,34 392,218 350,218" fill="#DED7E6" stroke="#2F2131" strokeWidth="1.8" strokeLinejoin="round" />
+            {/* Office grid windows */}
+            <rect x="272" y="34" width="12" height="16" fill="#F8F6FB" stroke="#2F2131" strokeWidth="1.5" />
+            <rect x="296" y="34" width="12" height="16" fill="#F8F6FB" stroke="#2F2131" strokeWidth="1.5" />
+            <rect x="320" y="34" width="12" height="16" fill="#F8F6FB" stroke="#2F2131" strokeWidth="1.5" />
+            <rect x="272" y="64" width="12" height="16" fill="#F8F6FB" stroke="#2F2131" strokeWidth="1.5" />
+            <rect x="296" y="64" width="12" height="16" fill="#F8F6FB" stroke="#2F2131" strokeWidth="1.5" />
+            <rect x="320" y="64" width="12" height="16" fill="#F8F6FB" stroke="#2F2131" strokeWidth="1.5" />
+            <rect x="272" y="94" width="12" height="16" fill="#F8F6FB" stroke="#2F2131" strokeWidth="1.5" />
+            <rect x="296" y="94" width="12" height="16" fill="#F8F6FB" stroke="#2F2131" strokeWidth="1.5" />
+            <rect x="320" y="94" width="12" height="16" fill="#F8F6FB" stroke="#2F2131" strokeWidth="1.5" />
+
+            {/* Far right medium building */}
+            <polygon points="384,96 420,96 420,218 384,218" fill="#FFFFFF" stroke="#2F2131" strokeWidth="1.8" strokeLinejoin="round" />
+            <rect x="420" y="96" width="28" height="122" fill="#DED7E6" stroke="#2F2131" strokeWidth="1.8" strokeLinejoin="round" />
+
+            {/* 3 Minimalist Geometric Lollipop Trees */}
+            <circle cx="58" cy="180" r="19" fill="#F6F3FA" stroke="#2F2131" strokeWidth="1.6" />
+            <line x1="58" y1="180" x2="58" y2="218" stroke="#2F2131" strokeWidth="1.6" />
+
+            <circle cx="222" cy="176" r="22" fill="#F6F3FA" stroke="#2F2131" strokeWidth="1.6" />
+            <line x1="222" y1="176" x2="222" y2="218" stroke="#2F2131" strokeWidth="1.6" />
+
+            <circle cx="404" cy="184" r="17" fill="#F6F3FA" stroke="#2F2131" strokeWidth="1.6" />
+            <line x1="404" y1="184" x2="404" y2="218" stroke="#2F2131" strokeWidth="1.6" />
+
+            {/* Ground baseline */}
+            <line x1="12" y1="218" x2="448" y2="218" stroke="#2F2131" strokeWidth="2" strokeLinecap="round" />
+          </svg>
         </div>
       </div>
 

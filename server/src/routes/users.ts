@@ -1,10 +1,11 @@
 import { ROLES, type Role } from '../../../shared/types.ts';
 import { audit } from '../audit.ts';
-import { requirePerm } from '../auth.ts';
-import { bad, conflict, notFound, V, type Router } from '../http.ts';
+import { getTenantPlanLimits, requirePerm } from '../auth.ts';
+import { bad, conflict, forbidden, notFound, V, type Router } from '../http.ts';
 import { generateTemporaryPassword, hashPassword, newId, passwordProblem } from '../security.ts';
 import { parseEmail } from '../shopFields.ts';
 import { j } from '../db/index.ts';
+import { removeUserFromDirectory, syncUserToDirectory } from '../db/tenantManager.ts';
 
 const view = (u: any) => {
   const parseAllowed = (v: any): string[] | null => {
@@ -90,6 +91,37 @@ export function registerUsers(r: Router) {
       }
     }
 
+    const { subscription, limits, isDeveloper } = await getTenantPlanLimits(ctx);
+    if (!isDeveloper) {
+      if (role === 'manager') {
+        if (limits.maxManagers === 0) {
+          throw forbidden('Upgrade Plan: Store Manager creation requires Pro or Premium plan.', 'PLAN_LIMIT_REACHED', { upgradeRequired: true, recommendedPlan: 'PRO', limitType: 'managers', maxAllowed: 0 });
+        }
+        if (limits.maxManagers !== null) {
+          const mRow = await ctx.db.one<{ cnt: number }>(
+            "SELECT count(*)::int AS cnt FROM users WHERE tenant_id = ? AND role = 'manager' AND deleted_at IS NULL",
+            [ctx.user!.tenantId]
+          );
+          if (Number(mRow?.cnt ?? 0) >= limits.maxManagers) {
+            throw forbidden(`Upgrade Plan: Plan limit of ${limits.maxManagers} store managers reached.`, 'PLAN_LIMIT_REACHED', { upgradeRequired: true, recommendedPlan: 'PREMIUM', limitType: 'managers', maxAllowed: limits.maxManagers });
+          }
+        }
+      } else if (role === 'cashier' && limits.maxCashiersPerBranch !== null) {
+        const cRow = await ctx.db.one<{ cnt: number }>(
+          "SELECT count(*)::int AS cnt FROM users WHERE tenant_id = ? AND role = 'cashier' AND deleted_at IS NULL AND (upper(COALESCE(assigned_location, 'MAIN')) = upper(?) OR branch_id IN (SELECT id FROM branches WHERE tenant_id = ? AND upper(code) = upper(?)))",
+          [ctx.user!.tenantId, assignedLocation, ctx.user!.tenantId, assignedLocation]
+        );
+        const branchCashiers = Number(cRow?.cnt ?? 0);
+        if (branchCashiers >= limits.maxCashiersPerBranch) {
+          throw forbidden(
+            `Upgrade Plan: Your ${subscription.planName}${limits.proStoreOption ? ` (${limits.proStoreOption} Stores)` : ''} plan allows up to ${limits.maxCashiersPerBranch} cashiers per branch.`,
+            'PLAN_LIMIT_REACHED',
+            { upgradeRequired: true, recommendedPlan: 'PREMIUM', limitType: 'cashiers', maxAllowed: limits.maxCashiersPerBranch, currentCount: branchCashiers }
+          );
+        }
+      }
+    }
+
     const existing = await ctx.db.one(
       'SELECT id, email FROM users WHERE upper(id) = ? OR lower(email) = ?',
       [id.toUpperCase(), email.toLowerCase()]
@@ -117,6 +149,14 @@ export function registerUsers(r: Router) {
       }
       throw e;
     }
+    await syncUserToDirectory(ctx.masterDb, {
+      tenantId: ctx.user!.tenantId,
+      userId: id,
+      email,
+      employeeCode: id,
+      role,
+      active: true,
+    });
     return view(await ctx.db.one(`SELECT * FROM users WHERE id = ?`, [id]));
   });
 
@@ -166,6 +206,15 @@ export function registerUsers(r: Router) {
       );
       const action = t.active && !active ? 'user.deactivate' : !t.active && active ? 'user.activate' : role !== t.role ? 'user.role_change' : 'user.update';
       await audit(q, ctx, { action, entity: 'user', entityId: t.id, detail: { before: { name: t.name, role: t.role, active: t.active }, after: { name, role, active, assignedLocation, assignedCounter } } });
+      await syncUserToDirectory(ctx.masterDb, {
+        tenantId,
+        userId: t.id,
+        email: t.email,
+        username: t.username,
+        employeeCode: t.id,
+        role,
+        active,
+      });
       return view(await q.one(`SELECT * FROM users WHERE id = ?`, [t.id]));
     });
   });
@@ -213,6 +262,7 @@ export function registerUsers(r: Router) {
       await q.exec('DELETE FROM users WHERE id = ? AND tenant_id = ?', [target.id, tenantId]);
       await audit(q, ctx, { action: 'user.delete', entity: 'user', entityId: target.id, detail: { name: target.name, email: target.email, role: target.role } });
     });
+    await removeUserFromDirectory(ctx.masterDb, tenantId, target.id);
 
     return { ok: true, deleted: target.id };
   });

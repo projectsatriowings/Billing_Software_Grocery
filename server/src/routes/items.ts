@@ -1,5 +1,5 @@
-import { requirePerm } from '../auth.ts';
-import { bad, conflict, notFound, V, type Router, type Ctx } from '../http.ts';
+import { getTenantPlanLimits, requireFeature, requirePerm } from '../auth.ts';
+import { bad, conflict, forbidden, notFound, V, type Router, type Ctx } from '../http.ts';
 import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
 import { resolveBranchScope } from '../branchScope.ts';
@@ -338,8 +338,8 @@ export function registerItems(r: Router) {
     };
   };
 
-  r.get('/api/items/generate-barcode', requirePerm('items.write'), generateBarcodeHandler);
-  r.post('/api/items/generate-barcode', requirePerm('items.write'), generateBarcodeHandler);
+  r.get('/api/items/generate-barcode', requireFeature('barcode_management'), requirePerm('items.write'), generateBarcodeHandler);
+  r.post('/api/items/generate-barcode', requireFeature('barcode_management'), requirePerm('items.write'), generateBarcodeHandler);
 
   // Validate / duplicate-check barcode for a branch
   r.get('/api/items/check-barcode', requirePerm('items.view'), async (ctx) => {
@@ -823,7 +823,7 @@ export function registerItems(r: Router) {
   });
 
   // Get all registered barcodes for an item
-  r.get('/api/items/:id/barcodes', requirePerm('items.view'), async (ctx) => {
+  r.get('/api/items/:id/barcodes', requireFeature('barcode_management'), requirePerm('items.view'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const scope = await resolveBranchScope(ctx);
     let targetBranch: { id: string; name: string; code: string } | null = null;
@@ -865,7 +865,7 @@ export function registerItems(r: Router) {
   });
 
   // Add a new barcode (INTERNAL or MANUFACTURER) to an existing product
-  r.post('/api/items/:id/barcodes', requirePerm('items.write'), async (ctx) => {
+  r.post('/api/items/:id/barcodes', requireFeature('barcode_management'), requirePerm('items.write'), async (ctx) => {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
     const scope = await resolveBranchScope(ctx);
@@ -963,6 +963,22 @@ export function registerItems(r: Router) {
     }
     if (!branchId) {
       throw bad('Branch ID is required to create an item.', 'BRANCH_REQUIRED');
+    }
+
+    const { subscription, limits, isDeveloper } = await getTenantPlanLimits(ctx);
+    if (!isDeveloper && limits.maxProducts !== null) {
+      const cntRow = await ctx.db.one<{ cnt: number }>(
+        'SELECT count(*)::int AS cnt FROM items WHERE tenant_id = ?',
+        [tenantId]
+      );
+      const currentProducts = Number(cntRow?.cnt ?? 0);
+      if (currentProducts >= limits.maxProducts) {
+        throw forbidden(
+          `Upgrade Plan: Product limit reached (${limits.maxProducts.toLocaleString('en-IN')} products max on ${subscription.planName} plan). Upgrade Plan to add more products.`,
+          'PLAN_LIMIT_REACHED',
+          { upgradeRequired: true, recommendedPlan: subscription.planCode === 'STANDARD' ? 'PRO' : 'PREMIUM', currentPlan: subscription.planCode, limitType: 'products', maxAllowed: limits.maxProducts, currentCount: currentProducts }
+        );
+      }
     }
 
     const name = V.str(b.name, 'Item name', { required: true, max: 120 });

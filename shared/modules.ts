@@ -375,6 +375,12 @@ export function isModuleEnabledForRole(
     return true;
   }
 
+  // POS Billing is a core operational module: keep Admin/Owner POS protected and never let unrelated modules disable POS
+  if (moduleKey === 'pos' || moduleKey === 'shifts' || moduleKey === 'recent-bills' || moduleKey === 'day-closing') {
+    if (canonicalRole === 'owner') return true;
+    return roleAccess[moduleKey] ?? DEFAULT_ROLE_MODULE_ACCESS[canonicalRole]?.[moduleKey] ?? true;
+  }
+
   // Check if sub-module: if so, verify parent module first
   if (moduleKey.includes('.')) {
     const parentKey = moduleKey.split('.')[0];

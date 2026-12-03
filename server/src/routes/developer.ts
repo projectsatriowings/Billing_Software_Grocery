@@ -70,32 +70,15 @@ export function requireDeveloperMode(tokens: { secret: string }): Handler {
   return async (ctx) => {
     if (!ctx.user) throw forbidden('Authentication required.');
 
-    const token = (
-      (ctx.req?.headers?.['x-developer-token'] as string) ||
-      (ctx.query?.devToken as string) ||
-      ''
-    ).trim();
-
-    if (!token) {
-      throw forbidden(
-        'Developer Mode authorization required. Please unlock Developer Mode to manage modules.',
-        'DEVELOPER_MODE_REQUIRED'
-      );
+    if (ctx.user.role === 'developer') {
+      (ctx as any).isDeveloper = true;
+      return;
     }
 
-    const payload = verifyToken(token, tokens.secret);
-    if (
-      !payload ||
-      payload.scope !== 'developer' ||
-      payload.tid !== ctx.user.tenantId
-    ) {
-      throw forbidden(
-        'Developer session has expired or is invalid. Please unlock Developer Mode again.',
-        'DEVELOPER_TOKEN_EXPIRED'
-      );
-    }
-
-    (ctx as any).isDeveloper = true;
+    throw forbidden(
+      'Developer account authorization required. Only the authenticated Developer account can access this section.',
+      'DEVELOPER_REQUIRED'
+    );
   };
 }
 

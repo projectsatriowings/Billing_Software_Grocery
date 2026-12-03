@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { Crown } from 'lucide-react';
+import { Tooltip } from '../common/Tooltip.tsx';
 import {
   fetchTodayDashboard,
   fetchDayClosingCompliance,
@@ -40,6 +42,7 @@ interface TodayDashboardViewProps {
   onNavigateToShifts?: () => void;
   onNavigateToInventory: () => void;
   onNavigateToSalesAnalysis: () => void;
+  salesAnalysisLocked?: boolean;
   onNavigateToPurchases: () => void;
   onOpenAddProductModal: () => void;
   showToast?: (msg: string) => void;
@@ -305,6 +308,7 @@ export const TodayDashboardView: React.FC<TodayDashboardViewProps> = ({
   onNavigateToShifts,
   onNavigateToInventory,
   onNavigateToSalesAnalysis,
+  salesAnalysisLocked = false,
   onNavigateToPurchases,
   onOpenAddProductModal,
   showToast,
@@ -1610,14 +1614,25 @@ export const TodayDashboardView: React.FC<TodayDashboardViewProps> = ({
                     <span className="section-subtitle">Ranked by revenue & volume</span>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  className="section-link-pill-btn"
-                  onClick={onNavigateToSalesAnalysis}
-                >
-                  <span>Sales Analysis</span>
-                  <span className="pill-arrow">→</span>
-                </button>
+                <Tooltip label="Upgrade Plan" position="top" disabled={!salesAnalysisLocked}>
+                  <button
+                    type="button"
+                    className={`section-link-pill-btn ${salesAnalysisLocked ? 'plan-locked' : ''}`}
+                    onClick={() => {
+                      if (!salesAnalysisLocked) onNavigateToSalesAnalysis();
+                    }}
+                    aria-disabled={salesAnalysisLocked || undefined}
+                  >
+                    <span>Sales Analysis</span>
+                    {salesAnalysisLocked ? (
+                      <span className="nav-plan-crown-inline" aria-hidden="true">
+                        <Crown size={12} strokeWidth={2.3} />
+                      </span>
+                    ) : (
+                      <span className="pill-arrow">→</span>
+                    )}
+                  </button>
+                </Tooltip>
               </div>
 
               <div className="sellers-list" key={`sellers-${chartAnimKey}`}>

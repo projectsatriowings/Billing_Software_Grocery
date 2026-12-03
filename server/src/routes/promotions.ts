@@ -1,4 +1,6 @@
 import { requirePerm, requireUser } from '../auth.ts';
+import { getTenantSubscription } from '../services/subscriptionService.ts';
+import { checkSubscriptionFeature } from '../../../shared/plans.ts';
 import { resolveBranchScope } from '../branchScope.ts';
 import { bad, notFound, forbidden, V, type Router } from '../http.ts';
 import { newId } from '../security.ts';
@@ -573,6 +575,10 @@ export function registerPromotions(r: Router) {
   // 8. Authoritative POS promotion evaluation
   r.post('/api/promotions/evaluate', requireUser, async (ctx) => {
     const tenantId = ctx.user!.tenantId;
+    const sub = await getTenantSubscription(ctx.masterDb, tenantId);
+    if (!checkSubscriptionFeature(sub, 'promotions').allowed) {
+      return { applied: [], totalDiscountMinor: 0, freeItems: [] };
+    }
     const b = ctx.body ?? {};
     const cart: CartItemForEval[] = Array.isArray(b.cart) ? b.cart : [];
     const partyId = V.optStr(b.partyId, 'Party ID', 50);
