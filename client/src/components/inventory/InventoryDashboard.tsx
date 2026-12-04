@@ -22,6 +22,12 @@ import { StockLedgerView } from './StockLedgerView.tsx';
 import { StockAdjustmentModal } from './StockAdjustmentModal.tsx';
 import { PhysicalStockCountView } from './PhysicalStockCountView.tsx';
 import { ReorderConfigModal } from './ReorderConfigModal.tsx';
+import { DamagedDefectiveStockView } from './DamagedDefectiveStockView.tsx';
+import { SupplierReturnsView } from './SupplierReturnsView.tsx';
+import { SupplierReplacementsView } from './SupplierReplacementsView.tsx';
+import { SubscriptionRestrictedView } from '../common/SubscriptionRestrictedView.tsx';
+import { checkSubscriptionFeature, type TenantSubscriptionInfo } from '../../../../shared/plans.ts';
+import { Crown } from 'lucide-react';
 import { Skeleton } from '../common/Skeleton.tsx';
 import { TableSkeleton, type TableSkeletonColumn } from '../common/TableSkeleton.tsx';
 import { CardSkeleton } from '../common/CardSkeleton.tsx';
@@ -67,7 +73,9 @@ interface InventoryDashboardProps {
   userRole?: Role;
   businessType?: string;
   allowNegativeStock?: boolean;
-  initialTab?: 'overview' | 'ledger' | 'counts' | 'replenish' | 'insights';
+  initialTab?: 'overview' | 'ledger' | 'counts' | 'replenish' | 'insights' | 'damaged' | 'returns' | 'replacements';
+  subscription?: TenantSubscriptionInfo | null;
+  onOpenSubscriptionPage?: () => void;
   onNavigateToPurchases?: (supplierId?: string, itemId?: string) => void;
   onNavigateToCategories?: () => void;
   onNavigateToProductAnalysis?: () => void;
@@ -88,6 +96,8 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
   businessType = 'retail',
   allowNegativeStock = false,
   initialTab = 'overview',
+  subscription = null,
+  onOpenSubscriptionPage,
   onNavigateToPurchases,
   onNavigateToCategories,
   onNavigateToProductAnalysis,
@@ -95,11 +105,29 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
   showToast,
   onReloadItems,
 }) => {
-  const [activeSubTab, setActiveSubTab] = useState<'overview' | 'ledger' | 'counts' | 'replenish' | 'insights'>(initialTab);
+  const [activeSubTab, setActiveSubTab] = useState<'overview' | 'ledger' | 'counts' | 'replenish' | 'insights' | 'damaged' | 'returns' | 'replacements'>(initialTab);
 
   const isSuperAdmin = userRole === 'owner' || String(userRole).toUpperCase() === 'SUPER_ADMIN';
   const isOwnerOrManager = can(userRole, 'stock.adjust');
   const isAuthorizedForCost = ['owner', 'manager', 'accountant'].includes(userRole || '') || isSuperAdmin;
+  const stockReportCheck = useMemo(() => checkSubscriptionFeature(subscription, 'stock_report'), [subscription]);
+  const hasStockReportAccess = (userRole as string) === 'developer' || stockReportCheck.allowed;
+  const replenishRestrictedDecision = useMemo(() => ({
+    ...stockReportCheck,
+    featureLabel: 'Replenishment Suggestions',
+    message:
+      stockReportCheck.reason === 'NOT_IN_PLAN' && subscription?.moduleOverrides?.stock_report !== false
+        ? `Replenishment Suggestions is only available in the Premium plan (current plan: ${subscription?.planName || 'Standard'}). Upgrade to Premium to unlock low-stock replenishment recommendations.`
+        : stockReportCheck.message,
+  }), [stockReportCheck, subscription?.planName, subscription?.moduleOverrides?.stock_report]);
+  const insightsRestrictedDecision = useMemo(() => ({
+    ...stockReportCheck,
+    featureLabel: 'Insights & Risk Intelligence',
+    message:
+      stockReportCheck.reason === 'NOT_IN_PLAN' && subscription?.moduleOverrides?.stock_report !== false
+        ? `Insights & Risk Intelligence is only available in the Premium plan (current plan: ${subscription?.planName || 'Standard'}). Upgrade to Premium to unlock stockout predictions & risk alerts.`
+        : stockReportCheck.message,
+  }), [stockReportCheck, subscription?.planName, subscription?.moduleOverrides?.stock_report]);
 
   const itemsRef = useRef<Item[]>(items || []);
   useEffect(() => {
@@ -306,9 +334,9 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
     if (tab === 'overview') {
       loadTableItems();
     } else if (tab === 'replenish') {
-      loadDashboardStats();
+      if (hasStockReportAccess) loadDashboardStats();
     } else if (tab === 'insights') {
-      loadInsights();
+      if (hasStockReportAccess) loadInsights();
     }
   };
 
@@ -610,18 +638,18 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
 
   // 3. Sub-tab insights change
   useEffect(() => {
-    if (activeSubTab === 'insights') {
+    if (activeSubTab === 'insights' && hasStockReportAccess) {
       loadInsights();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSubTab]);
+  }, [activeSubTab, hasStockReportAccess]);
 
   // 4. Global branch switching and billing events
   useEffect(() => {
     const handleBranchChanged = () => {
       loadDashboardStats();
       loadTableItems();
-      if (activeSubTab === 'insights') {
+      if (activeSubTab === 'insights' && hasStockReportAccess) {
         loadInsights();
       }
     };
@@ -682,7 +710,7 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
   const handleRefreshAll = () => {
     loadDashboardStats();
     loadTableItems();
-    loadInsights();
+    if (hasStockReportAccess) loadInsights();
     onReloadItems();
   };
 
@@ -1198,7 +1226,11 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
         >
           <BellRingIcon size={16} />
           <span>Replenishment Suggestions</span>
-          {statsLoading && !stats ? (
+          {!hasStockReportAccess ? (
+            <span className="tab-count-badge amber" title="Available in Premium Plan" style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', padding: '1px 6px' }}>
+              <Crown size={11} />
+            </span>
+          ) : statsLoading && !stats ? (
             <Skeleton width={20} height={20} circle className="tab-badge-skeleton" />
           ) : stats && stats.replenishmentNeeded.length > 0 ? (
             <span className="tab-count-badge red blinking-badge-red">{stats.replenishmentNeeded.length}</span>
@@ -1211,13 +1243,41 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
         >
           <ZapIcon size={16} />
           <span>Insights & Risk Intelligence</span>
-          {insightsLoading && !insights ? (
+          {!hasStockReportAccess ? (
+            <span className="tab-count-badge amber" title="Available in Premium Plan" style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', padding: '1px 6px' }}>
+              <Crown size={11} />
+            </span>
+          ) : insightsLoading && !insights ? (
             <Skeleton width={20} height={20} circle className="tab-badge-skeleton" />
           ) : insights && ((insights.stockoutRisks?.length || 0) + (insights.batchWarnings?.length || 0) > 0) ? (
             <span className="tab-count-badge amber">
               {(insights.stockoutRisks?.length || 0) + (insights.batchWarnings?.length || 0)}
             </span>
           ) : null}
+        </button>
+        <button
+          type="button"
+          className={`inv-tab-btn ${activeSubTab === 'damaged' ? 'active' : ''}`}
+          onClick={() => handleSwitchTab('damaged' as any)}
+        >
+          <AlertOctagonIcon size={16} />
+          <span>Damaged & Defective Stock</span>
+        </button>
+        <button
+          type="button"
+          className={`inv-tab-btn ${activeSubTab === 'returns' ? 'active' : ''}`}
+          onClick={() => handleSwitchTab('returns' as any)}
+        >
+          <ArrowRightIcon size={16} />
+          <span>Supplier Returns</span>
+        </button>
+        <button
+          type="button"
+          className={`inv-tab-btn ${activeSubTab === 'replacements' ? 'active' : ''}`}
+          onClick={() => handleSwitchTab('replacements' as any)}
+        >
+          <RefreshCwIcon size={16} />
+          <span>Supplier Replacements</span>
         </button>
       </div>
 
@@ -2039,10 +2099,19 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
         </div>
       )}
 
-      {/* SUB-VIEW 4: Replenishment Suggestions */}
+      {/* SUB-VIEW 4: Replenishment Suggestions (Premium Plan only) */}
       {activeSubTab === 'replenish' && (
         <div className="inv-subview-content">
-
+          {!hasStockReportAccess ? (
+            <SubscriptionRestrictedView
+              decision={replenishRestrictedDecision}
+              subscription={subscription ?? null}
+              isSuperAdmin={isSuperAdmin}
+              onOpenSubscriptionPage={onOpenSubscriptionPage || (() => {})}
+              onGoHome={() => handleSwitchTab('overview')}
+            />
+          ) : (
+            <>
           {isReplenishRefreshing && (
             <div className="refresh-progress-bar-wrap">
               <div className="progress-line" />
@@ -2240,12 +2309,24 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
               </table>
             </div>
           )}
+            </>
+          )}
         </div>
       )}
 
-      {/* SUB-VIEW 5: Insights & Risk Intelligence (Phase 3) */}
+      {/* SUB-VIEW 5: Insights & Risk Intelligence (Phase 3 - Premium Plan only) */}
       {activeSubTab === 'insights' && (
         <div className="inv-subview-content">
+          {!hasStockReportAccess ? (
+            <SubscriptionRestrictedView
+              decision={insightsRestrictedDecision}
+              subscription={subscription ?? null}
+              isSuperAdmin={isSuperAdmin}
+              onOpenSubscriptionPage={onOpenSubscriptionPage || (() => {})}
+              onGoHome={() => handleSwitchTab('overview')}
+            />
+          ) : (
+            <>
           {isInsightsRefreshing && (
             <div className="refresh-progress-bar-wrap">
               <div className="progress-line" />
@@ -2652,6 +2733,48 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
               </div>
             </div>
           )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* SUB-VIEW 6: Damaged & Defective Stock */}
+      {activeSubTab === 'damaged' && (
+        <div className="inv-subview-content">
+          <DamagedDefectiveStockView
+            items={items}
+            suppliers={suppliers}
+            userRole={userRole}
+            onInventoryUpdated={handleRefreshAll}
+            showToast={showToast}
+            onNavigateToReturns={() => setActiveSubTab('returns')}
+          />
+        </div>
+      )}
+
+      {/* SUB-VIEW 7: Supplier Returns */}
+      {activeSubTab === 'returns' && (
+        <div className="inv-subview-content">
+          <SupplierReturnsView
+            items={items}
+            suppliers={suppliers}
+            userRole={userRole}
+            onInventoryUpdated={handleRefreshAll}
+            showToast={showToast}
+          />
+        </div>
+      )}
+
+      {/* SUB-VIEW 8: Supplier Replacements */}
+      {activeSubTab === 'replacements' && (
+        <div className="inv-subview-content">
+          <SupplierReplacementsView
+            items={items}
+            suppliers={suppliers}
+            userRole={userRole}
+            showToast={showToast}
+            onNavigateToReturns={() => setActiveSubTab('returns')}
+          />
         </div>
       )}
 

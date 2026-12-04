@@ -1,4 +1,5 @@
 import { getTenantPlanLimits, requirePerm, requireUser } from '../auth.ts';
+import { isMultiBranchEnabled } from '../branchScope.ts';
 import { audit } from '../audit.ts';
 import { bad, conflict, forbidden, notFound, HttpError, V, type Router } from '../http.ts';
 import { newId } from '../security.ts';
@@ -158,14 +159,15 @@ export function registerBranches(r: Router) {
     const allowManagerCounter = isDeveloper || (limits.allowBranchCreation && limits.maxManagers !== 0);
     await ensureDedicatedCounters(ctx.db, tenantId, { allowManagerCounter });
 
+    const multiBranch = await isMultiBranchEnabled(ctx);
     const isSuperAdmin = role === 'owner' || String(role).toUpperCase() === 'SUPER_ADMIN';
 
-    // Super Admin / Owner: All company branches
-    // Other roles: ONLY [their own branch]
+    // Super Admin / Owner (or single-shop tenants): All company branches
+    // Multi-branch other roles: ONLY [their own branch]
     let whereClause = 'WHERE b.tenant_id = ?';
     const params: unknown[] = [tenantId];
 
-    if (!isSuperAdmin) {
+    if (multiBranch && !isSuperAdmin) {
       if (ctx.query.for === 'transfer_destinations') {
         // Active destination branches for stock transfers
         whereClause += ' AND b.active = TRUE';

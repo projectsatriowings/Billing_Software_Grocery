@@ -2,7 +2,7 @@ import { getTenantPlanLimits, requireFeature, requirePerm } from '../auth.ts';
 import { bad, conflict, forbidden, notFound, V, type Router, type Ctx } from '../http.ts';
 import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
-import { resolveBranchScope } from '../branchScope.ts';
+import { isMultiBranchEnabled, resolveBranchScope, resolveWriteBranchId } from '../branchScope.ts';
 import { generateUniqueInternalBarcode } from '../../../shared/bulkImport.ts';
 import { syncItemStockStatus, type DeactivationReason } from '../services/stockStatus.ts';
 
@@ -285,26 +285,13 @@ export function registerItems(r: Router) {
     return { items: rows.map(formatItem) };
   });
 
-  // Generate a unique internal barcode (IBC) for a branch
+  // Generate a unique internal barcode (IBC)
   const generateBarcodeHandler = async (ctx: Ctx) => {
     const tenantId = ctx.user!.tenantId;
-    const scope = await resolveBranchScope(ctx);
-    const rawBranch = (ctx.query?.branchId ?? ctx.body?.branchId ?? scope.branchId ?? '').toString().trim();
-    let branchId = scope.branchId;
-    if (rawBranch && rawBranch.toLowerCase() !== 'all') {
-      const br = await ctx.db.one<{ id: string }>(
-        'SELECT id FROM branches WHERE tenant_id = ? AND (id = ? OR UPPER(code) = UPPER(?)) AND deleted_at IS NULL LIMIT 1',
-        [tenantId, rawBranch, rawBranch],
-      );
-      if (br) branchId = br.id;
-    }
-    if (!branchId) {
-      const mainBr = await ctx.db.one<{ id: string }>(
-        "SELECT id FROM branches WHERE tenant_id = ? AND deleted_at IS NULL ORDER BY (code = 'MAIN') DESC, created_at ASC LIMIT 1",
-        [tenantId],
-      );
-      branchId = mainBr?.id || null;
-    }
+    const multiBranch = await isMultiBranchEnabled(ctx);
+    const branchId = multiBranch
+      ? await resolveWriteBranchId(ctx, ctx.query?.branchId ?? ctx.body?.branchId)
+      : null;
 
     // Check duplicates ONLY within this branch, and only for internal barcodes
     let branchSql = '';
@@ -475,29 +462,16 @@ export function registerItems(r: Router) {
     }
   });
 
-  // Validate / duplicate-check SKU for a branch
+  // Validate / duplicate-check SKU
   r.get('/api/items/check-sku', requirePerm('items.view'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
-    const scope = await resolveBranchScope(ctx);
+    const multiBranch = await isMultiBranchEnabled(ctx);
     const sku = (ctx.query.sku ?? '').toString().trim();
     if (!sku) throw bad('SKU is required', 'VALIDATION', { field: 'sku' });
 
-    const rawBranch = (ctx.query.branchId ?? scope.branchId ?? '').toString().trim();
-    let branchId = scope.branchId;
-    if (rawBranch && rawBranch.toLowerCase() !== 'all') {
-      const br = await ctx.db.one<{ id: string }>(
-        'SELECT id FROM branches WHERE tenant_id = ? AND (id = ? OR UPPER(code) = UPPER(?)) AND deleted_at IS NULL LIMIT 1',
-        [tenantId, rawBranch, rawBranch],
-      );
-      if (br) branchId = br.id;
-    }
-    if (!branchId) {
-      const fallbackBr = await ctx.db.one<{ id: string }>(
-        "SELECT id FROM branches WHERE tenant_id = ? AND deleted_at IS NULL ORDER BY (code = 'MAIN') DESC, created_at ASC LIMIT 1",
-        [tenantId],
-      );
-      branchId = fallbackBr?.id || null;
-    }
+    const branchId = multiBranch
+      ? await resolveWriteBranchId(ctx, ctx.query.branchId)
+      : null;
 
     const excludeProductId = (ctx.query.productId ?? ctx.query.excludeId ?? '').toString().trim() || null;
 
@@ -944,23 +918,7 @@ export function registerItems(r: Router) {
   r.post('/api/items', requirePerm('items.write'), async (ctx) => {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
-    const scope = await resolveBranchScope(ctx);
-    let branchId: string | null = null;
-    const candidateBranch = (b.branchId || b.branch_id || scope.branchId || '').toString().trim();
-    if (candidateBranch && candidateBranch.toLowerCase() !== 'all') {
-      const br = await ctx.db.one<{ id: string }>(
-        'SELECT id FROM branches WHERE tenant_id = ? AND (id = ? OR UPPER(code) = UPPER(?)) AND deleted_at IS NULL LIMIT 1',
-        [tenantId, candidateBranch, candidateBranch],
-      );
-      if (br) branchId = br.id;
-    }
-    if (!branchId) {
-      const fallbackBr = await ctx.db.one<{ id: string }>(
-        "SELECT id FROM branches WHERE tenant_id = ? AND deleted_at IS NULL ORDER BY (code = 'MAIN') DESC, created_at ASC LIMIT 1",
-        [tenantId],
-      );
-      branchId = fallbackBr?.id || null;
-    }
+    const branchId = await resolveWriteBranchId(ctx, b.branchId ?? b.branch_id);
     if (!branchId) {
       throw bad('Branch ID is required to create an item.', 'BRANCH_REQUIRED');
     }

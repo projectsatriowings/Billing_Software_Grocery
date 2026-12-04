@@ -1,10 +1,11 @@
 import { getTenantPlanLimits, requirePerm } from '../auth.ts';
-import { resolveBranchScope } from '../branchScope.ts';
+import { resolveBranchScope, resolveWriteBranchId } from '../branchScope.ts';
 import { bad, conflict, forbidden, type Router } from '../http.ts';
 import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
 import { generateUniqueShortSku, generateUniqueInternalBarcode, parseImportNumeric } from '../../../shared/bulkImport.ts';
 import { syncItemStockStatus } from '../services/stockStatus.ts';
+import { reconcilePendingTempSalesForInward, normalizeTempProductKey } from '../services/tempSaleReconcile.ts';
 
 // ── Supported GST rates (basis points) ──────────────────────────────────────
 const VALID_GST_RATES_BP = new Set([0, 250, 500, 1200, 1800, 2800]);
@@ -38,6 +39,9 @@ export interface BulkImportRow {
   isRestock?: boolean;
   matchedItemId?: string | null;
   updatePrices?: boolean;
+  reconciledReplacementQtyMilli?: number | null;
+  replacementId?: string | null;
+  explicitTempSaleIds?: string[] | null;
 }
 
 interface ValidatedRow extends Omit<BulkImportRow, 'additionalBarcodes'> {
@@ -45,6 +49,9 @@ interface ValidatedRow extends Omit<BulkImportRow, 'additionalBarcodes'> {
   additionalBarcodes?: { barcode: string; barcodeType: 'INTERNAL' | 'MANUFACTURER' }[];
   imageUrl?: string | null;
   reorderMilli?: number | null;
+  reconciledReplacementQtyMilli?: number | null;
+  replacementId?: string | null;
+  explicitTempSaleIds?: string[] | null;
 }
 
 interface RowResult {
@@ -185,6 +192,11 @@ function validateRow(raw: Record<string, unknown>, rowIndex: number): { errors: 
       isRestock,
       matchedItemId,
       updatePrices: Boolean(raw.updatePrices),
+      reconciledReplacementQtyMilli: toNum(raw.reconciledReplacementQtyMilli) !== null ? Math.round(toNum(raw.reconciledReplacementQtyMilli)!) : null,
+      replacementId: toStr(raw.replacementId) || null,
+      explicitTempSaleIds: Array.isArray(raw.explicitTempSaleIds)
+        ? raw.explicitTempSaleIds.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+        : null,
       imageUrl: imageUrl || null,
     },
   };
@@ -208,23 +220,7 @@ export function registerItemsBulk(r: Router) {
   r.post('/api/items/bulk-import', requirePerm('items.write'), async (ctx) => {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
-    const scope = await resolveBranchScope(ctx);
-    const rawBranch = (typeof b.branchId === 'string' && b.branchId.trim()) ? b.branchId.trim() : scope.branchId;
-    let branchId = scope.branchId;
-    if (rawBranch && rawBranch.toLowerCase() !== 'all') {
-      const br = await ctx.db.one<{ id: string }>(
-        'SELECT id FROM branches WHERE tenant_id = ? AND (id = ? OR UPPER(code) = UPPER(?)) AND deleted_at IS NULL LIMIT 1',
-        [tenantId, rawBranch, rawBranch],
-      );
-      if (br) branchId = br.id;
-    }
-    if (!branchId) {
-      const fallbackBr = await ctx.db.one<{ id: string }>(
-        "SELECT id FROM branches WHERE tenant_id = ? AND deleted_at IS NULL ORDER BY (code = 'MAIN') DESC, created_at ASC LIMIT 1",
-        [tenantId],
-      );
-      branchId = fallbackBr?.id || null;
-    }
+    const branchId = await resolveWriteBranchId(ctx, b.branchId ?? b.branch_id);
     if (!branchId) throw bad('Branch is required for bulk product import', 'BRANCH_REQUIRED');
 
     if (!Array.isArray(b.rows)) throw bad('rows must be an array', 'VALIDATION', { field: 'rows' });
@@ -578,92 +574,91 @@ export function registerItemsBulk(r: Router) {
     );
     const seenImportBarcodes = new Set<string>();
 
-    // ── Step 5.5: Pre-fetch unreconciled temporary non-inventory sales matching Supplier Inv # ─
-    const pendingTempSales = supplierInvoiceNumber
+    // Pre-fetch supplier replacements recorded against this supplier invoice number
+    const pendingReplacements = supplierInvoiceNumber
       ? await ctx.db.query<any>(
-          `SELECT * FROM temporary_product_sales
-           WHERE tenant_id = ?
-             AND upper(trim(supplier_invoice_number)) = ?
-             AND reconciliation_status != 'reconciled'
-           ORDER BY created_at ASC`,
+          `SELECT srep.*, i.name AS item_name,
+                  GREATEST(0, srep.total_saleable_qty_milli - COALESCE(srep.reconciled_qty_milli, 0)) AS remaining_reconcilable_qty_milli
+           FROM supplier_replacements srep
+           JOIN items i ON i.id = srep.replacement_item_id AND i.tenant_id = srep.tenant_id
+           WHERE srep.tenant_id = ?
+             AND UPPER(TRIM(srep.supplier_invoice_no)) = ?
+             AND (srep.total_saleable_qty_milli - COALESCE(srep.reconciled_qty_milli, 0)) > 0
+           ORDER BY srep.created_at ASC`,
           [tenantId, supplierInvoiceNumber],
         )
       : [];
 
-    const normalizeTempNameKey = (s: string) => s.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-
-    const reconcileTempSalesForProduct = async (
+    const reconcileReplacementsForProduct = async (
       q: any,
-      args: { itemId: string; itemName: string; importedQtyMilli: number; purchaseId: string | null }
-    ): Promise<{ effectiveStockMilli: number; reconciledQtyMilli: number; reconciledCount: number }> => {
-      if (!pendingTempSales.length || args.importedQtyMilli <= 0) {
-        return { effectiveStockMilli: args.importedQtyMilli, reconciledQtyMilli: 0, reconciledCount: 0 };
+      args: {
+        itemId: string;
+        itemName: string;
+        availableStockMilli: number;
+        explicitReconciledMilli?: number | null;
+        explicitReplacementId?: string | null;
+      },
+    ): Promise<{ effectiveStockMilli: number; reconciledReplacementMilli: number }> => {
+      if (args.availableStockMilli <= 0) {
+        return { effectiveStockMilli: args.availableStockMilli, reconciledReplacementMilli: 0 };
       }
-      const rowKey = normalizeTempNameKey(args.itemName);
-      let remainingImportMilli = args.importedQtyMilli;
-      let totalReconciledMilli = 0;
-      let reconciledCount = 0;
 
-      for (const ts of pendingTempSales) {
-        if (remainingImportMilli <= 0) break;
-        const tsRemainingMilli = Number(ts._remainingMilli ?? ts.remainingQtyMilli ?? ts.remaining_qty_milli ?? Math.round(Number(ts.remainingQuantity ?? ts.remaining_quantity ?? 0) * 1000));
-        if (tsRemainingMilli <= 0) continue;
+      if (args.explicitReconciledMilli && args.explicitReconciledMilli > 0) {
+        const deducted = Math.min(args.availableStockMilli, args.explicitReconciledMilli);
+        if (args.explicitReplacementId && deducted > 0) {
+          await q.exec(
+            `UPDATE supplier_replacements
+             SET reconciled_qty_milli = COALESCE(reconciled_qty_milli, 0) + ?,
+                 import_batch_id = COALESCE(?, import_batch_id),
+                 reconciled_at = now(),
+                 updated_at = now()
+             WHERE id = ? AND tenant_id = ?`,
+            [deducted, importId, args.explicitReplacementId, tenantId],
+          );
+        }
+        return {
+          effectiveStockMilli: Math.max(0, args.availableStockMilli - deducted),
+          reconciledReplacementMilli: deducted,
+        };
+      }
 
-        const tsNameKey = normalizeTempNameKey(ts.normalizedName || ts.normalized_name || ts.productName || ts.product_name || '');
-        if (!tsNameKey || tsNameKey !== rowKey) continue;
+      if (!pendingReplacements.length) {
+        return { effectiveStockMilli: args.availableStockMilli, reconciledReplacementMilli: 0 };
+      }
 
-        const matchMilli = Math.min(remainingImportMilli, tsRemainingMilli);
-        const newRemainingMilli = Math.max(0, tsRemainingMilli - matchMilli);
-        const prevReconciledMilli = Number(ts._reconciledMilli ?? ts.reconciledQtyMilli ?? ts.reconciled_qty_milli ?? Math.round(Number(ts.reconciledQuantity ?? ts.reconciled_quantity ?? 0) * 1000));
-        const nextReconciledMilli = prevReconciledMilli + matchMilli;
-        const newStatus = newRemainingMilli <= 0 ? 'reconciled' : 'partially_reconciled';
+      const rowKey = normalizeTempProductKey(args.itemName);
+      let remainingMilli = args.availableStockMilli;
+      let totalDeductedMilli = 0;
 
-        ts._remainingMilli = newRemainingMilli;
-        ts._reconciledMilli = nextReconciledMilli;
-        remainingImportMilli -= matchMilli;
-        totalReconciledMilli += matchMilli;
-        reconciledCount++;
+      for (const rep of pendingReplacements) {
+        if (remainingMilli <= 0) break;
+        const repRemMilli = Number(rep._remainingRecMilli ?? rep.remainingReconcilableQtyMilli ?? rep.remaining_reconcilable_qty_milli ?? 0);
+        if (repRemMilli <= 0) continue;
+
+        const idMatches = Boolean(args.itemId && (rep.replacementItemId ?? rep.replacement_item_id) === args.itemId);
+        const repKey = normalizeTempProductKey(rep.itemName || rep.item_name || '');
+        const nameMatches = Boolean(repKey && rowKey && (repKey === rowKey || rowKey.includes(repKey) || repKey.includes(rowKey)));
+        if (!idMatches && !nameMatches) continue;
+
+        const matchMilli = Math.min(remainingMilli, repRemMilli);
+        rep._remainingRecMilli = repRemMilli - matchMilli;
+        remainingMilli -= matchMilli;
+        totalDeductedMilli += matchMilli;
 
         await q.exec(
-          `UPDATE temporary_product_sales
-           SET reconciled_quantity = ?,
-               reconciled_qty_milli = ?,
-               remaining_quantity = ?,
-               remaining_qty_milli = ?,
-               reconciliation_status = ?,
-               matched_item_id = ?,
-               reconciled_purchase_id = COALESCE(?, reconciled_purchase_id),
+          `UPDATE supplier_replacements
+           SET reconciled_qty_milli = COALESCE(reconciled_qty_milli, 0) + ?,
+               import_batch_id = COALESCE(?, import_batch_id),
                reconciled_at = now(),
                updated_at = now()
            WHERE id = ? AND tenant_id = ?`,
-          [
-            Number((nextReconciledMilli / 1000).toFixed(3)),
-            nextReconciledMilli,
-            Number((newRemainingMilli / 1000).toFixed(3)),
-            newRemainingMilli,
-            newStatus,
-            args.itemId,
-            args.purchaseId,
-            ts.id,
-            tenantId,
-          ],
+          [matchMilli, importId, rep.id, tenantId],
         );
-
-        const lineId = ts.invoiceLineId ?? ts.invoice_line_id;
-        if (lineId) {
-          await q.exec(
-            `UPDATE invoice_lines
-             SET item_id = ?
-             WHERE id = ? AND tenant_id = ? AND item_id IS NULL`,
-            [args.itemId, lineId, tenantId],
-          );
-        }
       }
 
       return {
-        effectiveStockMilli: Math.max(0, args.importedQtyMilli - totalReconciledMilli),
-        reconciledQtyMilli: totalReconciledMilli,
-        reconciledCount,
+        effectiveStockMilli: Math.max(0, args.availableStockMilli - totalDeductedMilli),
+        reconciledReplacementMilli: totalDeductedMilli,
       };
     };
 
@@ -678,6 +673,18 @@ export function registerItemsBulk(r: Router) {
     let purchaseNumber: string | null = null;
 
     await ctx.db.tx(async (q) => {
+      // Lock ALL unreconciled temporary non-inventory sales matching Supplier Inv # inside the transaction
+      const pendingTempSales = supplierInvoiceNumber
+        ? await q.query<any>(
+            `SELECT * FROM temporary_product_sales
+             WHERE tenant_id = ?
+               AND upper(trim(supplier_invoice_number)) = ?
+               AND reconciliation_status != 'reconciled'
+             ORDER BY created_at ASC
+             FOR UPDATE`,
+            [tenantId, supplierInvoiceNumber],
+          )
+        : [];
       // 1. Create missing categories if not already existing or deleted
       for (const row of rowsReadyForInsert) {
         if (row.category && !catByName.has(row.category.toLowerCase())) {
@@ -798,24 +805,42 @@ export function registerItemsBulk(r: Router) {
               insertedPurchaseLines.push({ id: lineId, lineSubtotal });
             }
 
-            const rec = await reconcileTempSalesForProduct(q, {
-              itemId,
-              itemName: row.name,
-              importedQtyMilli: qtyMilli,
+            const rec = await reconcilePendingTempSalesForInward(q, {
+              tenantId,
               purchaseId,
+              pendingTempSales,
+              input: {
+                itemId,
+                productName: row.name,
+                importedQtyMilli: qtyMilli,
+                explicitTempSaleIds: row.explicitTempSaleIds ?? undefined,
+              },
             });
             totalReconciledCount += rec.reconciledCount;
-            totalReconciledQtyMilli += rec.reconciledQtyMilli;
+            totalReconciledQtyMilli += rec.totalDeductedMilli;
 
-            if (rec.effectiveStockMilli > 0) {
+            const repRec = await reconcileReplacementsForProduct(q, {
+              itemId,
+              itemName: row.name,
+              availableStockMilli: rec.effectiveStockMilli,
+              explicitReconciledMilli: row.reconciledReplacementQtyMilli,
+              explicitReplacementId: row.replacementId,
+            });
+
+            if (repRec.effectiveStockMilli > 0) {
               const supplierNote = supplier ? `Supplier: ${supplier.name}` : 'Direct bulk import';
-              const recNote = rec.reconciledQtyMilli > 0
-                ? `${supplierNote} (Reconciled ${(rec.reconciledQtyMilli / 1000).toFixed(3).replace(/\.?0+$/, '')} from pending temp sales)`
-                : supplierNote;
+              const notesParts: string[] = [];
+              if (rec.totalDeductedMilli > 0) {
+                notesParts.push(`Reconciled ${(rec.totalDeductedMilli / 1000).toFixed(3).replace(/\.?0+$/, '')} from pending temp sales`);
+              }
+              if (repRec.reconciledReplacementMilli > 0) {
+                notesParts.push(`Deducted ${(repRec.reconciledReplacementMilli / 1000).toFixed(3).replace(/\.?0+$/, '')} already received via supplier replacement`);
+              }
+              const recNote = notesParts.length > 0 ? `${supplierNote} (${notesParts.join('; ')})` : supplierNote;
               await q.exec(
                 `INSERT INTO stock_moves (id, tenant_id, branch_id, item_id, location, qty_milli, kind, ref_type, ref_id, ref_line_id, unit_cost_minor, reason, notes, bdate, user_id)
                  VALUES (?, ?, ?, ?, ?, ?, 'purchase', 'purchase', ?, ?, ?, 'Bulk import restock shipment', ?, ?, ?)`,
-                [newId('sm'), tenantId, branchId, itemId, firstLocation, rec.effectiveStockMilli, purchaseId || importId, lineId, costMinor, recNote, effectivePurchaseDate, ctx.user!.id],
+                [newId('sm'), tenantId, branchId, itemId, firstLocation, repRec.effectiveStockMilli, purchaseId || importId, lineId, costMinor, recNote, effectivePurchaseDate, ctx.user!.id],
               );
             }
           }
@@ -1115,25 +1140,45 @@ export function registerItemsBulk(r: Router) {
               insertedPurchaseLines.push({ id: lineId, lineSubtotal });
             }
 
-            const rec = await reconcileTempSalesForProduct(q, {
-              itemId: id,
-              itemName: row.name,
-              importedQtyMilli: qtyMilli,
+            const rec = await reconcilePendingTempSalesForInward(q, {
+              tenantId,
               purchaseId,
+              pendingTempSales,
+              input: {
+                itemId: id,
+                productName: row.name,
+                importedQtyMilli: qtyMilli,
+                explicitTempSaleIds: row.explicitTempSaleIds ?? undefined,
+              },
             });
             totalReconciledCount += rec.reconciledCount;
-            totalReconciledQtyMilli += rec.reconciledQtyMilli;
+            totalReconciledQtyMilli += rec.totalDeductedMilli;
 
-            if (rec.effectiveStockMilli > 0) {
+            const repRec = await reconcileReplacementsForProduct(q, {
+              itemId: id,
+              itemName: row.name,
+              availableStockMilli: rec.effectiveStockMilli,
+              explicitReconciledMilli: row.reconciledReplacementQtyMilli,
+              explicitReplacementId: row.replacementId,
+            });
+
+            if (repRec.effectiveStockMilli > 0) {
               const supplierNote = supplier ? `Supplier: ${supplier.name}` : 'Direct bulk import';
-              const recNote = rec.reconciledQtyMilli > 0
-                ? `${supplierNote} (Reconciled ${(rec.reconciledQtyMilli / 1000).toFixed(3).replace(/\.?0+$/, '')} from pending temp sales)`
-                : supplierNote;
+              const notesParts: string[] = [];
+              if (rec.totalDeductedMilli > 0) {
+                notesParts.push(`Reconciled ${(rec.totalDeductedMilli / 1000).toFixed(3).replace(/\.?0+$/, '')} from pending temp sales`);
+              }
+              if (repRec.reconciledReplacementMilli > 0) {
+                notesParts.push(`Deducted ${(repRec.reconciledReplacementMilli / 1000).toFixed(3).replace(/\.?0+$/, '')} already received via supplier replacement`);
+              }
+              const recNote = notesParts.length > 0 ? `${supplierNote} (${notesParts.join('; ')})` : supplierNote;
               await q.exec(
                 `INSERT INTO stock_moves (id, tenant_id, branch_id, item_id, location, qty_milli, kind, ref_type, ref_id, ref_line_id, unit_cost_minor, reason, notes, bdate, user_id)
                  VALUES (?, ?, ?, ?, ?, ?, 'opening', 'purchase', ?, ?, ?, 'Bulk import opening stock', ?, ?, ?)`,
-                [newId('sm'), tenantId, branchId, id, firstLocation, rec.effectiveStockMilli, purchaseId || importId, lineId, costMinor, recNote, effectivePurchaseDate, ctx.user!.id],
+                [newId('sm'), tenantId, branchId, id, firstLocation, repRec.effectiveStockMilli, purchaseId || importId, lineId, costMinor, recNote, effectivePurchaseDate, ctx.user!.id],
               );
+            } else if (qtyMilli > 0) {
+              await syncItemStockStatus(q, tenantId, id);
             }
           }
 

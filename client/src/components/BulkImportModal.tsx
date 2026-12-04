@@ -20,8 +20,9 @@ import * as XLSX from 'xlsx';
 import {
   api,
   bulkImportItems,
+  checkTemporarySalesMatch,
   fetchItemByBarcode,
-  fetchPendingTemporarySales,
+  fetchSupplierReplacementsByInvoice,
   getActiveBranchScope,
   type BulkImportRow,
   type BulkImportResult,
@@ -409,6 +410,7 @@ export interface GridRow {
   priceComparison?: PriceComparison | null;
   isUserActionManual?: boolean;
   updatePrices: boolean; // whether to update pricing on restock
+  explicitTempSaleIds?: string[];
 
   // Validation details
   errors: RowErrorItem[];
@@ -602,6 +604,7 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
   const [globalPurchaseDate, setGlobalPurchaseDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [appliedPurchaseDate, setAppliedPurchaseDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [pendingTempSales, setPendingTempSales] = useState<PendingTemporarySale[]>([]);
+  const [matchedReplacements, setMatchedReplacements] = useState<any[]>([]);
 
   // Selected rows for reorder level application
   const [selectedRowIds, setSelectedRowIds] = useState<Set<number>>(new Set());
@@ -610,19 +613,131 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
     const cleanInv = supplierInvoiceNumber.trim().toUpperCase();
     if (!cleanInv) {
       setPendingTempSales([]);
+      setMatchedReplacements([]);
       return;
     }
+    let active = true;
     const timer = window.setTimeout(() => {
-      fetchPendingTemporarySales(cleanInv)
+      checkTemporarySalesMatch(cleanInv)
         .then((res) => {
-          setPendingTempSales(res?.pendingSales || []);
+          if (active) setPendingTempSales(res?.matches || []);
         })
         .catch(() => {
-          setPendingTempSales([]);
+          if (active) setPendingTempSales([]);
+        });
+
+      fetchSupplierReplacementsByInvoice(cleanInv)
+        .then((res) => {
+          if (active && res && Array.isArray(res.replacements)) {
+            setMatchedReplacements(res.replacements);
+          } else if (active) {
+            setMatchedReplacements([]);
+          }
+        })
+        .catch(() => {
+          if (active) setMatchedReplacements([]);
         });
     }, 250);
-    return () => window.clearTimeout(timer);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
   }, [supplierInvoiceNumber]);
+
+  const normalizeImportProductKey = (s: string) =>
+    (s || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  const getRowTempSaleReconciliation = useCallback(
+    (row: GridRow) => {
+      if (!pendingTempSales || pendingTempSales.length === 0) return null;
+      const incomingQty = parseImportNumeric(row.openingStock) || 0;
+      if (incomingQty <= 0) return null;
+
+      const rowKey = normalizeImportProductKey(row.name);
+      const explicitSet = new Set(row.explicitTempSaleIds || []);
+      let remaining = incomingQty;
+      let deductedQty = 0;
+      const matchedSales: PendingTemporarySale[] = [];
+
+      const ordered = [...pendingTempSales].sort((a, b) => {
+        const aExp = explicitSet.has(a.id) ? 0 : 1;
+        const bExp = explicitSet.has(b.id) ? 0 : 1;
+        return aExp - bExp;
+      });
+
+      for (const ts of ordered) {
+        if (remaining <= 0) break;
+        const tsRem = Number(ts.remainingQuantity ?? ((ts.remainingQtyMilli || 0) / 1000));
+        if (tsRem <= 0) continue;
+
+        const isExplicit = explicitSet.has(ts.id);
+        const tsKey = normalizeImportProductKey(ts.normalizedName || ts.productName || '');
+        const isNameMatch = Boolean(
+          rowKey &&
+          tsKey &&
+          (rowKey === tsKey || (Math.min(rowKey.length, tsKey.length) >= 3 && (rowKey.includes(tsKey) || tsKey.includes(rowKey)))),
+        );
+        if (!isExplicit && !isNameMatch) continue;
+
+        const take = Math.min(remaining, tsRem);
+        remaining -= take;
+        deductedQty += take;
+        matchedSales.push(ts);
+      }
+
+      if (deductedQty <= 0 || matchedSales.length === 0) return null;
+      return {
+        matchedSales,
+        deductedQty: Number(deductedQty.toFixed(3)),
+        remainingAfterTemp: Number(Math.max(0, incomingQty - deductedQty).toFixed(3)),
+      };
+    },
+    [pendingTempSales],
+  );
+
+  const getRowReplacementReconciliation = useCallback(
+    (row: GridRow, availableAfterTempQty?: number) => {
+      if (!matchedReplacements || matchedReplacements.length === 0) return null;
+
+      const rowNormName = normalizeImportProductKey(row.name || '');
+      const parentId = row.matchedItem?.id;
+
+      const rep = matchedReplacements.find((r) => {
+        const repItemId = r.replacementItemId ?? r.replacement_item_id;
+        const repName = normalizeImportProductKey(r.itemName || r.item_name || '');
+        const idMatches = Boolean(parentId && repItemId && repItemId === parentId);
+        const nameMatches = Boolean(
+          rowNormName &&
+          repName &&
+          (rowNormName === repName || rowNormName.includes(repName) || repName.includes(rowNormName)),
+        );
+        return idMatches || nameMatches;
+      });
+
+      if (!rep) return null;
+
+      const totalSaleableMilli = Number(rep.totalSaleableQtyMilli ?? rep.total_saleable_qty_milli ?? 0);
+      const alreadyReconciledMilli = Number(rep.reconciledQtyMilli ?? rep.reconciled_qty_milli ?? 0);
+      const remainingReconcilable =
+        Number(
+          rep.remainingReconcilableQtyMilli ??
+            rep.remaining_reconcilable_qty_milli ??
+            Math.max(0, totalSaleableMilli - alreadyReconciledMilli),
+        ) / 1000;
+      const baseQty = availableAfterTempQty !== undefined ? availableAfterTempQty : (parseImportNumeric(row.openingStock) || 0);
+      const reconciledQty = Math.min(Math.max(0, baseQty), Math.max(0, remainingReconcilable));
+
+      if (reconciledQty <= 0) return null;
+
+      return {
+        rep,
+        reconciledQty: Number(reconciledQty.toFixed(3)),
+        remainingImportQty: Number(Math.max(0, baseQty - reconciledQty).toFixed(3)),
+        replacementNumber: rep.replacementNumber ?? rep.replacement_number ?? 'REP',
+      };
+    },
+    [matchedReplacements],
+  );
 
   // Toast notification state
   const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -2042,6 +2157,10 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
           reorderMilli = 0;
         }
 
+        const tempRec = getRowTempSaleReconciliation(r);
+        const afterTempQty = tempRec ? tempRec.remainingAfterTemp : (parseImportNumeric(r.openingStock) || 0);
+        const repRec = getRowReplacementReconciliation(r, afterTempQty);
+
         return {
           name: r.name.trim(),
           sku: r.sku.trim() || null,
@@ -2063,6 +2182,9 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
           isRestock,
           matchedItemId: isRestock && r.matchedItem ? r.matchedItem.id : null,
           updatePrices: r.updatePrices,
+          explicitTempSaleIds: r.explicitTempSaleIds && r.explicitTempSaleIds.length > 0 ? r.explicitTempSaleIds : null,
+          reconciledReplacementQtyMilli: repRec && repRec.reconciledQty > 0 ? Math.round(repRec.reconciledQty * 1000) : null,
+          replacementId: repRec?.rep?.id || null,
         };
       });
 
@@ -3552,17 +3674,86 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
 
                 {/* PENDING NON-INVENTORY SALES AUTO-RECONCILIATION BANNER */}
                 {pendingTempSales.length > 0 && (
-                  <div style={{ background: '#fffbeb', border: '1.5px solid #f59e0b', borderRadius: '8px', padding: '0.55rem 0.9rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexShrink: 0, gap: '0.75rem', flexWrap: 'wrap' }}>
+                  <div style={{ background: '#fffbeb', border: '1.5px solid #f59e0b', borderRadius: '8px', padding: '0.6rem 0.9rem', display: 'flex', flexDirection: 'column', flexShrink: 0, gap: '0.45rem' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                       <AlertTriangleIcon size={18} color="#d97706" />
                       <div>
                         <span style={{ fontWeight: 700, color: '#92400e', fontSize: '0.84rem' }}>
                           {pendingTempSales.length} Pending Non-Inventory POS Sale{pendingTempSales.length !== 1 ? 's' : ''} Found for Inv #{supplierInvoiceNumber.trim().toUpperCase()}
                         </span>
-                        <div style={{ fontSize: '0.76rem', color: '#b45309', marginTop: '1px' }}>
-                          Matching products imported below ({pendingTempSales.map((s) => `${s.productName} × ${s.remainingQtyMilli / 1000}`).join(', ')}) will automatically reconcile and deduct already-sold quantities from opening stock.
+                        <div style={{ fontSize: '0.75rem', color: '#b45309', marginTop: '1px' }}>
+                          Matching items automatically reduce net inward stock. If a cashier typed a shorter/different name, map it to an import row below:
                         </div>
                       </div>
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem', alignItems: 'center' }}>
+                      {pendingTempSales.map((ts) => {
+                        const remQty = Number(ts.remainingQuantity ?? ((ts.remainingQtyMilli || 0) / 1000)).toFixed(3).replace(/\.?0+$/, '');
+                        const assignedRow = validatedRows.find((r) => (r.explicitTempSaleIds || []).includes(ts.id));
+                        return (
+                          <div
+                            key={ts.id}
+                            style={{
+                              background: '#ffffff',
+                              border: '1px solid #fcd34d',
+                              borderRadius: '6px',
+                              padding: '0.25rem 0.5rem',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              fontSize: '0.74rem',
+                              color: '#78350f',
+                            }}
+                          >
+                            <span style={{ fontWeight: 700 }}>
+                              {ts.productName} (-{remQty} {ts.unit || 'pcs'})
+                            </span>
+                            <select
+                              value={assignedRow ? String(assignedRow._id) : ''}
+                              onChange={(e) => {
+                                const targetRowId = e.target.value ? Number(e.target.value) : null;
+                                setRawRows((prev) =>
+                                  prev.map((r) => {
+                                    const filtered = (r.explicitTempSaleIds || []).filter((id) => id !== ts.id);
+                                    if (targetRowId !== null && r._id === targetRowId) {
+                                      return { ...r, explicitTempSaleIds: [...filtered, ts.id] };
+                                    }
+                                    return { ...r, explicitTempSaleIds: filtered.length > 0 ? filtered : undefined };
+                                  }),
+                                );
+                              }}
+                              style={{
+                                fontSize: '0.72rem',
+                                padding: '2px 5px',
+                                borderRadius: '4px',
+                                border: '1px solid #d97706',
+                                background: assignedRow ? '#fef3c7' : '#ffffff',
+                                color: '#78350f',
+                                fontWeight: 600,
+                              }}
+                            >
+                              <option value="">Auto-match by name</option>
+                              {validatedRows.map((r) => (
+                                <option key={r._id} value={String(r._id)}>
+                                  Link → {r.name || `Row #${r.rowNum}`}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* MATCHED SUPPLIER REPLACEMENTS BANNER */}
+                {matchedReplacements.length > 0 && (
+                  <div style={{ background: '#ecfeff', border: '1.5px solid #06b6d4', borderRadius: '8px', padding: '0.55rem 0.9rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexShrink: 0, gap: '0.75rem', flexWrap: 'wrap' }}>
+                    <div style={{ fontSize: '0.78rem', color: '#155e75' }}>
+                      <strong style={{ fontWeight: 800 }}>
+                        {matchedReplacements.length} Supplier Replacement Receipt(s) Linked to Inv #{supplierInvoiceNumber.trim().toUpperCase()}
+                      </strong>{' '}
+                      — Pre-received replacement units ({matchedReplacements.map((r) => `${r.itemName ?? r.item_name ?? 'Item'} × ${(Number(r.remainingReconcilableQtyMilli ?? r.remaining_reconcilable_qty_milli ?? 0) / 1000)}`).join(', ')}) will be automatically deducted from incoming stock to avoid double-counting.
                     </div>
                   </div>
                 )}
@@ -3768,7 +3959,11 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                         visibleRows.map((row, idx) => {
                           const incomingStock = parseImportNumeric(row.openingStock) || 0;
                           const existingStock = row.matchedItem ? row.matchedItem.currentStockMilli / 1000 : 0;
-                          const finalStock = existingStock + incomingStock;
+                          const tempRec = getRowTempSaleReconciliation(row);
+                          const afterTempStock = tempRec ? tempRec.remainingAfterTemp : incomingStock;
+                          const repRec = getRowReplacementReconciliation(row, afterTempStock);
+                          const netIncomingStock = repRec ? repRec.remainingImportQty : afterTempStock;
+                          const finalStock = Number((existingStock + netIncomingStock).toFixed(3));
 
                           const hasNameErr = row.errors.some((e) => e.field === 'name');
                           const hasPriceErr = row.errors.some((e) => e.field === 'sellingPrice');
@@ -4313,6 +4508,16 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                                     onChange={(e) => updateRowField(row._id, 'openingStock', e.target.value)}
                                     style={{ ...cellInputStyle, fontWeight: 600 }}
                                   />
+                                  {tempRec && (
+                                    <div style={{ fontSize: '0.67rem', fontWeight: 700, color: '#b45309', marginTop: '2px', lineHeight: 1.2 }}>
+                                      Pre-sold: -{tempRec.deductedQty} → Net: +{netIncomingStock}
+                                    </div>
+                                  )}
+                                  {repRec && (
+                                    <div style={{ fontSize: '0.67rem', fontWeight: 700, color: '#0e7490', marginTop: '2px', lineHeight: 1.2 }}>
+                                      Rep {repRec.replacementNumber}: -{repRec.reconciledQty}
+                                    </div>
+                                  )}
                                 </td>
 
                                 {/* CURRENT STOCK */}

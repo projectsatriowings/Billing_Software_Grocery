@@ -31,6 +31,7 @@ export const DEVELOPER_PLATFORM_TENANT_ID = 't_developer_platform';
 const tenantPools = new Map<string, CachedTenantPool>();
 const tenantMetaCache = new Map<string, CachedTenantMeta>();
 const inFlightPoolConnects = new Map<string, Promise<DB>>();
+const migratedTenantKeys = new Set<string>();
 
 const META_CACHE_TTL_MS = 30_000;
 
@@ -255,6 +256,10 @@ export async function getTenantDb(tenantId: string, masterDbOverride?: DB): Prom
       connectionTimeoutMillis: 20_000,
       warmPing: false,
     });
+    if (!migratedTenantKeys.has(inFlightKey)) {
+      await migrate(db, { tenantId });
+      migratedTenantKeys.add(inFlightKey);
+    }
     tenantPools.set(tenantId, {
       db,
       urlHash,

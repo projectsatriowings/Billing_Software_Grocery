@@ -62,7 +62,6 @@ export type DeveloperSection =
   | 'trial_customers'
   | 'active_customers'
   | 'plans'
-  | 'payments'
   | 'history'
   | 'databases';
 
@@ -221,7 +220,7 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
 
   // Manage / Activate Subscription Modal (Payment-Based Activation)
   const [managingCustomer, setManagingCustomer] = useState<AdminCustomerSubscriptionRow | null>(null);
-  const [manageMode, setManageMode] = useState<'subscription' | 'trial' | 'payment'>('subscription');
+  const [manageMode, setManageMode] = useState<'subscription' | 'trial'>('subscription');
   const [formPlanCode, setFormPlanCode] = useState('STANDARD');
   const [formProStoreOption, setFormProStoreOption] = useState<3 | 5>(3);
   const [formCycle, setFormCycle] = useState<BillingCycle>('monthly');
@@ -373,7 +372,7 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
 
   const openManageModal = (
     cust: AdminCustomerSubscriptionRow,
-    mode: 'subscription' | 'trial' | 'payment' = 'subscription',
+    mode: 'subscription' | 'trial' = 'subscription',
     opts?: { presetPlanCode?: string; presetPaymentStatus?: SubscriptionPaymentStatus }
   ) => {
     setManagingCustomer(cust);
@@ -601,7 +600,6 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
     if (activeSection === 'trial_customers') return { title: 'Trial Customers', sub: 'Customers using a trial subscription — extend trial or convert to paid upon payment' };
     if (activeSection === 'active_customers') return { title: 'Active Customers', sub: 'Customers with active Paid subscriptions — upgrade, downgrade, or renew' };
     if (activeSection === 'plans') return { title: 'Plan Management (Standard, Pro & Premium)', sub: 'Configure monthly/yearly pricing, duration, status, and centralized feature permissions' };
-    if (activeSection === 'payments') return { title: 'Payment Status Management', sub: 'Verify payment statuses across all customers — paid plans activate only when Payment Status is Paid' };
     if (activeSection === 'history') return { title: 'Customer Subscription History', sub: 'Complete customer plan assignment, payment verification, renewal, and expiry audit log' };
     if (activeSection === 'databases') return { title: 'Tenant Databases (Neon Control Plane)', sub: 'Inspect isolated per-customer Neon databases, active connection pools, backups, or delete databases for offboarded clients' };
     return { title: 'Developer Dashboard', sub: 'Manage your clients, plans, payment verification, and subscriptions' };
@@ -1027,13 +1025,6 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                             })}
 
                           {renderDevActionBtn({
-                            label: 'Update Payment Status',
-                            variant: 'secondary',
-                            icon: <CreditCard size={15} strokeWidth={2.1} />,
-                            onClick: () => openManageModal(c, 'payment'),
-                          })}
-
-                          {renderDevActionBtn({
                             label: 'View Details',
                             variant: 'secondary',
                             icon: <Eye size={15} strokeWidth={2.1} />,
@@ -1171,114 +1162,6 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                 </div>
               );
             })}
-          </div>
-        </div>
-      )}
-
-      {/* =====================================================================
-          PAYMENT STATUS MANAGEMENT SECTION
-         ===================================================================== */}
-      {activeSection === 'payments' && (
-        <div className="card" style={{ padding: '1.15rem 1.25rem', borderRadius: '14px', border: '1px solid #EBE5EB' }}>
-          <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'center', marginBottom: '0.9rem' }}>
-            <div style={{ position: 'relative', flex: '1 1 260px' }}>
-              <Search size={15} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: '#94a3b8' }} />
-              <input
-                type="text"
-                className="form-input"
-                placeholder="Search business, owner, or email..."
-                value={searchQ}
-                onChange={(e) => setSearchQ(e.target.value)}
-                style={{ paddingLeft: '36px', width: '100%' }}
-              />
-            </div>
-            <select
-              className="form-input"
-              value={paymentFilter}
-              onChange={(e) => setPaymentFilter(e.target.value)}
-              style={{ width: 'auto', minWidth: '175px' }}
-            >
-              <option value="all">All Payment Status</option>
-              <option value="pending">Pending</option>
-              <option value="paid">Paid</option>
-              <option value="failed">Failed</option>
-              <option value="refunded">Refunded</option>
-              <option value="trial">Trial</option>
-            </select>
-          </div>
-
-          <div style={{ overflowX: 'auto' }}>
-            <table className="table" style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead>
-                <tr style={{ borderBottom: '1.5px solid #e9e2e9', background: '#faf8fa', textAlign: 'left', fontSize: '0.74rem', color: '#64748b', textTransform: 'uppercase' }}>
-                  <th style={{ padding: '0.7rem 0.6rem' }}>Business Name</th>
-                  <th style={{ padding: '0.7rem 0.6rem' }}>Owner &amp; Contact</th>
-                  <th style={{ padding: '0.7rem 0.6rem' }}>Selected Plan</th>
-                  <th style={{ padding: '0.7rem 0.6rem' }}>Cycle &amp; Amount</th>
-                  <th style={{ padding: '0.7rem 0.6rem' }}>Payment Status</th>
-                  <th style={{ padding: '0.7rem 0.6rem' }}>Customer Status</th>
-                  <th style={{ padding: '0.7rem 0.6rem', textAlign: 'right' }}>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredCustomers.map((c) => {
-                  const amt = c.billingCycle === 'yearly' ? c.yearlyPriceMinor : c.monthlyPriceMinor;
-                  return (
-                    <tr key={c.tenantId} style={{ borderBottom: '1px solid #f1eef1', fontSize: '0.84rem' }}>
-                      <td style={{ padding: '0.72rem 0.6rem', fontWeight: 700 }}>{c.tenantName}</td>
-                      <td style={{ padding: '0.72rem 0.6rem' }}>
-                        <div style={{ fontWeight: 600 }}>{c.customerName}</div>
-                        <div style={{ fontSize: '0.74rem', color: '#64748b' }}>{c.phone || c.customerEmail}</div>
-                      </td>
-                      <td style={{ padding: '0.72rem 0.6rem' }}>
-                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '3px' }}>
-                          <span style={{ ...planBadgeStyle(c.planCode), padding: '3px 9px', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700 }}>
-                            {c.planName}{c.planCode === 'PRO' && c.proStoreOption ? ` (${c.proStoreOption} Stores)` : ''}
-                          </span>
-                          {c.hasPendingUpgrade && c.requestedPlanName && (
-                            <span
-                              style={{
-                                fontSize: '0.68rem',
-                                fontWeight: 700,
-                                padding: '2px 7px',
-                                borderRadius: '6px',
-                                background: '#fef3c7',
-                                color: '#92400e',
-                                border: '1px solid #fde68a',
-                              }}
-                            >
-                              Upgrade Req: {c.requestedPlanName}{c.requestedPlanCode === 'PRO' && c.requestedProStoreOption ? ` (${c.requestedProStoreOption} Stores)` : ''}
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td style={{ padding: '0.72rem 0.6rem', fontWeight: 700 }}>
-                        {fmtINR(amt)}{' '}
-                        <span style={{ fontWeight: 500, color: '#64748b', textTransform: 'capitalize' }}>({c.billingCycle})</span>
-                      </td>
-                      <td style={{ padding: '0.72rem 0.6rem' }}>
-                        <span style={{ ...paymentBadgeStyle(c.paymentStatus), padding: '3px 10px', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700, textTransform: 'capitalize' }}>
-                          {c.paymentStatus}
-                        </span>
-                      </td>
-                      <td style={{ padding: '0.72rem 0.6rem' }}>
-                        <span style={{ ...statusBadgeStyle(c.effectiveStatus), padding: '3px 10px', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700, textTransform: 'capitalize' }}>
-                          {c.effectiveStatus}
-                        </span>
-                      </td>
-                      <td style={{ padding: '0.72rem 0.6rem', textAlign: 'right' }}>
-                        {renderDevActionBtn({
-                          label: 'Update Payment Status',
-                          variant: 'primary',
-                          icon: <CreditCard size={15} strokeWidth={2.1} />,
-                          onClick: () => openManageModal(c, 'payment'),
-                        })}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
           </div>
         </div>
       )}
@@ -1816,8 +1699,6 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                   <h3 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800, color: '#1F1620' }}>
                     {manageMode === 'trial'
                       ? `Manage Trial: ${managingCustomer.tenantName}`
-                      : manageMode === 'payment'
-                      ? `Update Payment Status: ${managingCustomer.tenantName}`
                       : `Manage Subscription: ${managingCustomer.tenantName}`}
                   </h3>
                   <div style={{ fontSize: '0.79rem', color: '#64748b', marginTop: '3px', overflowWrap: 'anywhere' }}>
@@ -1841,7 +1722,6 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                   [
                     { id: 'subscription', label: 'Paid Plan & Activation' },
                     { id: 'trial', label: 'Trial Subscription' },
-                    { id: 'payment', label: 'Payment Status' },
                   ] as const
                 ).map((m) => (
                   <button

@@ -50,10 +50,6 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
   const [gstin, setGstin] = useState('');
 
   // Step 2: Retail Billing Preferences
-  const [businessModel, setBusinessModel] = useState<'retail' | 'wholesale' | 'both'>('retail');
-  const [enableBarcode, setEnableBarcode] = useState(true);
-  const [enableExpiry, setEnableExpiry] = useState(true);
-  const [units, setUnits] = useState({ pieces: true, kg: true, grams: true, litres: false, ml: false });
   const [invoicePrefix, setInvoicePrefix] = useState('INV');
   const [language, setLanguage] = useState<'en' | 'ta' | 'hi'>('en');
   const [selectedPlan, setSelectedPlan] = useState<'STANDARD' | 'PRO' | 'PREMIUM'>('STANDARD');
@@ -188,14 +184,6 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
       setIsSubmitting(false);
     }
   };
-
-  const activeUnitLabels = [
-    units.pieces && 'Pieces',
-    units.kg && 'Kilograms',
-    units.grams && 'Grams',
-    units.litres && 'Litres',
-    units.ml && 'Millilitres',
-  ].filter(Boolean) as string[];
 
   return (
     <div className="plum-reg-page">
@@ -533,106 +521,6 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
                   )}
                 </div>
 
-                <div className="plum-reg-module-card">
-                  <h4 className="plum-reg-module-head">
-                    <ShoppingBag size={17} strokeWidth={2.2} />
-                    <span>Retail &amp; Inventory Preferences</span>
-                  </h4>
-
-                  <div className="plum-reg-field">
-                    <label className="plum-reg-label">Operating Model</label>
-                    <div className="plum-reg-radio-row">
-                      <label className="plum-reg-choice-label">
-                        <input
-                          type="radio"
-                          name="retailModel"
-                          checked={businessModel === 'retail'}
-                          onChange={() => setBusinessModel('retail')}
-                        />
-                        <span>Retail Counter (Barcode &amp; Thermal)</span>
-                      </label>
-                      <label className="plum-reg-choice-label">
-                        <input
-                          type="radio"
-                          name="retailModel"
-                          checked={businessModel === 'wholesale'}
-                          onChange={() => setBusinessModel('wholesale')}
-                        />
-                        <span>Wholesale B2B Billing</span>
-                      </label>
-                      <label className="plum-reg-choice-label">
-                        <input
-                          type="radio"
-                          name="retailModel"
-                          checked={businessModel === 'both'}
-                          onChange={() => setBusinessModel('both')}
-                        />
-                        <span>Both (Retail + Wholesale)</span>
-                      </label>
-                    </div>
-                  </div>
-
-                  <div className="plum-reg-check-row">
-                    <label className="plum-reg-choice-label">
-                      <input
-                        type="checkbox"
-                        checked={enableBarcode}
-                        onChange={(e) => setEnableBarcode(e.target.checked)}
-                      />
-                      <span>Fast USB / Bluetooth Barcode POS Mode</span>
-                    </label>
-                    <label className="plum-reg-choice-label">
-                      <input
-                        type="checkbox"
-                        checked={enableExpiry}
-                        onChange={(e) => setEnableExpiry(e.target.checked)}
-                      />
-                      <span>Batch &amp; Low Stock / Expiry Alerts</span>
-                    </label>
-                  </div>
-
-                  <div className="plum-reg-field">
-                    <label className="plum-reg-label">Active Units for Inventory</label>
-                    <div className="plum-reg-chips-row">
-                      <button
-                        type="button"
-                        className={`plum-reg-chip ${units.pieces ? 'active' : ''}`}
-                        onClick={() => setUnits({ ...units, pieces: !units.pieces })}
-                      >
-                        Pieces (pcs)
-                      </button>
-                      <button
-                        type="button"
-                        className={`plum-reg-chip ${units.kg ? 'active' : ''}`}
-                        onClick={() => setUnits({ ...units, kg: !units.kg })}
-                      >
-                        Kilograms (kg)
-                      </button>
-                      <button
-                        type="button"
-                        className={`plum-reg-chip ${units.grams ? 'active' : ''}`}
-                        onClick={() => setUnits({ ...units, grams: !units.grams })}
-                      >
-                        Grams (g)
-                      </button>
-                      <button
-                        type="button"
-                        className={`plum-reg-chip ${units.litres ? 'active' : ''}`}
-                        onClick={() => setUnits({ ...units, litres: !units.litres })}
-                      >
-                        Litres (l)
-                      </button>
-                      <button
-                        type="button"
-                        className={`plum-reg-chip ${units.ml ? 'active' : ''}`}
-                        onClick={() => setUnits({ ...units, ml: !units.ml })}
-                      >
-                        Millilitres (ml)
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
                 <h3 className="plum-reg-section-title" style={{ marginTop: '0.5rem' }}>
                   <Receipt size={17} strokeWidth={2.2} />
                   <span>Invoicing &amp; Language</span>
@@ -876,7 +764,7 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
                   <div className="plum-reg-review-top">
                     <h4 className="plum-reg-review-title">
                       <Receipt size={17} strokeWidth={2.2} />
-                      <span>Active Preferences &amp; Units</span>
+                      <span>Billing &amp; Plan Summary</span>
                     </h4>
                     <button type="button" onClick={() => setCurrentStep(2)} className="plum-reg-edit-pill">
                       <Edit3 size={12} />
@@ -896,24 +784,6 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
                       <Check size={12} strokeWidth={2.5} />
                       {language === 'en' ? 'English' : language === 'ta' ? 'Tamil' : 'Hindi'} Receipts
                     </span>
-                    {enableBarcode && (
-                      <span className="plum-reg-feature-badge">
-                        <Check size={12} strokeWidth={2.5} />
-                        Barcode POS Ready
-                      </span>
-                    )}
-                    {enableExpiry && (
-                      <span className="plum-reg-feature-badge">
-                        <Check size={12} strokeWidth={2.5} />
-                        Stock &amp; Expiry Tracking
-                      </span>
-                    )}
-                    {activeUnitLabels.length > 0 && (
-                      <span className="plum-reg-feature-badge">
-                        <Check size={12} strokeWidth={2.5} />
-                        Units: {activeUnitLabels.join(', ')}
-                      </span>
-                    )}
                     <span className="plum-reg-feature-badge">
                       <Check size={12} strokeWidth={2.5} />
                       Dedicated Tenant Workspace

@@ -1956,7 +1956,29 @@ export const TodayDashboardView: React.FC<TodayDashboardViewProps> = ({
           </div>
         </div>
 
-        {/* WS CARD 6: WHOLESALE OUTSTANDING / CREDIT AMOUNT */}
+        {/* WS CARD 6: TODAY'S WHOLESALE PROFIT (Owner / Store Manager only) */}
+        {wholesale.profitVisible !== false && (
+          <div className="today-kpi-card">
+            <div className="kpi-card-header">
+              <span className="kpi-label" title="TODAY'S WHOLESALE PROFIT">WHOLESALE PROFIT</span>
+              <span className="kpi-icon-badge green">
+                <TrendingUpIcon size={16} style={{ color: "#059669" }} />
+              </span>
+            </div>
+            <div className="kpi-value-row">
+              <span className={`kpi-value mono ${(wholesale.profitMinor ?? 0) >= 0 ? 'text-success' : 'text-danger'}`}>
+                <AnimatedCounter value={wholesale.profitMinor ?? 0} isRupees={true} animKey={chartAnimKey} />
+              </span>
+            </div>
+            <div className="kpi-footer-row">
+              <span className="kpi-meta-text">
+                Margin {(wholesale.marginPct ?? 0).toFixed(1)}% · COGS {formatRupees(wholesale.cogsMinor ?? 0)}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* WS CARD 7: WHOLESALE OUTSTANDING / CREDIT AMOUNT */}
         <div className="today-kpi-card">
           <div className="kpi-card-header">
             <span className="kpi-label" title="OUTSTANDING CREDIT">OUTSTANDING CREDIT</span>

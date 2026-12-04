@@ -1,5 +1,5 @@
 import { requirePerm } from '../auth.ts';
-import { resolveBranchScope } from '../branchScope.ts';
+import { resolveBranchScope, resolveWriteBranchId } from '../branchScope.ts';
 import { bad, conflict, notFound, forbidden, FileResponse, V, type Router } from '../http.ts';
 import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
@@ -160,15 +160,7 @@ export function registerExpenses(r: Router) {
   r.post('/api/expenses', requirePerm('expenses.write'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const b = ctx.body ?? {};
-    const scope = await resolveBranchScope(ctx);
-    let branchId = V.optStr(b.branchId ?? b.branch_id, 'branchId') || scope.branchId;
-    if (!branchId) {
-      const mainBr = await ctx.db.one<{ id: string }>(
-        "SELECT id FROM branches WHERE tenant_id = ? ORDER BY code = 'MAIN' DESC LIMIT 1",
-        [tenantId],
-      );
-      branchId = mainBr?.id || null;
-    }
+    const branchId = await resolveWriteBranchId(ctx, V.optStr(b.branchId ?? b.branch_id, 'branchId'));
     if (!branchId) throw bad('Branch is required for expenses', 'BRANCH_REQUIRED');
 
     // 1. Idempotency Check

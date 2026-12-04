@@ -75,9 +75,9 @@ export const SubscriptionRestrictedView: React.FC<SubscriptionRestrictedViewProp
       >
         <Crown size={13} />
         {isPendingPayment
-          ? 'Payment Verification Pending'
+          ? 'Plan Activation Pending'
           : isExpired
-          ? 'Subscription Expired'
+          ? 'Plan Expired'
           : isSuspended
           ? `Subscription ${subscription?.effectiveStatus || 'Suspended'}`
           : `${subscription?.planName || 'Current'} Plan Restriction`}
@@ -85,9 +85,9 @@ export const SubscriptionRestrictedView: React.FC<SubscriptionRestrictedViewProp
 
       <h2 style={{ margin: '0 0 0.65rem', fontSize: '1.4rem', fontWeight: 800, color: '#0f172a' }}>
         {isPendingPayment
-          ? 'Subscription Activation Required'
+          ? 'Plan Will Be Activated Soon'
           : isExpired
-          ? 'Renew Your Subscription to Continue'
+          ? 'Renew or Upgrade Your Plan'
           : isSuspended
           ? 'Subscription Access Paused'
           : `${decision.featureLabel} Requires ${decision.recommendedPlan} Plan`}
@@ -129,22 +129,24 @@ export const SubscriptionRestrictedView: React.FC<SubscriptionRestrictedViewProp
                 fontWeight: 700,
                 marginTop: '2px',
                 textTransform: 'capitalize',
-                color: subscription.isActive ? '#059669' : '#dc2626',
+                color: subscription.isActive ? '#059669' : isPendingPayment ? '#d97706' : '#dc2626',
               }}
             >
-              {subscription.effectiveStatus}
+              {isPendingPayment ? 'Pending Activation' : subscription.effectiveStatus}
             </div>
           </div>
           <div>
             <div style={{ fontSize: '0.7rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase' }}>
-              Expiry Date
+              {isPendingPayment ? 'Activation Window' : 'Expiry Date'}
             </div>
             <div style={{ fontSize: '0.9rem', fontWeight: 700, color: '#0f172a', marginTop: '2px' }}>
-              {new Date(subscription.expiryDate).toLocaleDateString('en-IN', {
-                day: '2-digit',
-                month: 'short',
-                year: 'numeric',
-              })}
+              {isPendingPayment
+                ? 'Few hours to 1 day'
+                : new Date(subscription.expiryDate).toLocaleDateString('en-IN', {
+                    day: '2-digit',
+                    month: 'short',
+                    year: 'numeric',
+                  })}
             </div>
           </div>
         </div>
@@ -164,7 +166,15 @@ export const SubscriptionRestrictedView: React.FC<SubscriptionRestrictedViewProp
               fontWeight: 700,
             }}
           >
-            <span>{isExpired || isSuspended ? 'Renew / Reactivate Subscription' : 'Upgrade Plan & Manage Subscriptions'}</span>
+            <span>
+              {isPendingPayment
+                ? 'View Plan & Subscription Status'
+                : isExpired
+                ? 'Renew or Upgrade Plan'
+                : isSuspended
+                ? 'Renew / Reactivate Subscription'
+                : 'Upgrade Plan & Manage Subscriptions'}
+            </span>
             <ArrowUpRight size={16} />
           </button>
         ) : (

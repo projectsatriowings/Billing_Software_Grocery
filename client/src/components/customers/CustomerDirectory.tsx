@@ -189,34 +189,43 @@ export const CustomerDirectory: React.FC<CustomerDirectoryProps> = ({
 
   // Export CSV
   const handleExportCSV = () => {
-    const headers = [
-      'Customer Name',
-      'Mobile Phone',
-      'Email',
-      'Loyalty Points Balance',
-      'Cash Discount Value (INR)',
-      'Status',
-    ];
+    const headers = loyaltyAllowedByPlan
+      ? [
+          'Customer Name',
+          'Mobile Phone',
+          'Email',
+          'Loyalty Points Balance',
+          'Cash Discount Value (INR)',
+          'Status',
+        ]
+      : ['Customer Name', 'Mobile Phone', 'Email', 'Status'];
 
     const rows = filteredCustomers.map((c) => {
       const { points } = getCustomerPointsData(c);
       const cashVal = (points * 0.1).toFixed(2);
 
-      return [
-        `"${c.name.replace(/"/g, '""')}"`,
-        `"${c.phone || ''}"`,
-        `"${c.email || ''}"`,
-        points,
-        cashVal,
-        c.active !== false ? 'Active' : 'Inactive',
-      ];
+      return loyaltyAllowedByPlan
+        ? [
+            `"${c.name.replace(/"/g, '""')}"`,
+            `"${c.phone || ''}"`,
+            `"${c.email || ''}"`,
+            points,
+            cashVal,
+            c.active !== false ? 'Active' : 'Inactive',
+          ]
+        : [
+            `"${c.name.replace(/"/g, '""')}"`,
+            `"${c.phone || ''}"`,
+            `"${c.email || ''}"`,
+            c.active !== false ? 'Active' : 'Inactive',
+          ];
     });
 
     const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `customer_points_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.setAttribute('download', `${loyaltyAllowedByPlan ? 'customer_points' : 'customers'}_${new Date().toISOString().slice(0, 10)}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -547,22 +556,24 @@ export const CustomerDirectory: React.FC<CustomerDirectoryProps> = ({
 
                 {/* Card Body: Points badge & Spend metrics */}
                 <div className="customer-m-stats-row">
-                  <div className="customer-m-stat-box points">
-                    <span className="stat-label">Loyalty Points</span>
-                    <div className="stat-value-wrap">
-                      <span className="points-coin-icon">
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="#f59e0b" stroke="#d97706" strokeWidth="2">
-                          <circle cx="12" cy="12" r="10"></circle>
-                          <path d="M12 6v12M15 9.5a2.5 2.5 0 0 0-5 0c0 4 5 2 5 6a2.5 2.5 0 0 1-5 0"></path>
-                        </svg>
-                      </span>
-                      <span className="stat-val-bold mono">{data.points.toLocaleString()}</span>
-                      <span className="stat-unit">pts</span>
+                  {loyaltyAllowedByPlan && (
+                    <div className="customer-m-stat-box points">
+                      <span className="stat-label">Loyalty Points</span>
+                      <div className="stat-value-wrap">
+                        <span className="points-coin-icon">
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="#f59e0b" stroke="#d97706" strokeWidth="2">
+                            <circle cx="12" cy="12" r="10"></circle>
+                            <path d="M12 6v12M15 9.5a2.5 2.5 0 0 0-5 0c0 4 5 2 5 6a2.5 2.5 0 0 1-5 0"></path>
+                          </svg>
+                        </span>
+                        <span className="stat-val-bold mono">{data.points.toLocaleString()}</span>
+                        <span className="stat-unit">pts</span>
+                      </div>
+                      <div className="customer-m-val-sub">
+                        ✓ Value: {pointsValueStr}
+                      </div>
                     </div>
-                    <div className="customer-m-val-sub">
-                      ✓ Value: {pointsValueStr}
-                    </div>
-                  </div>
+                  )}
 
                   <div className="customer-m-stat-box spend">
                     <span className="stat-label">Total Spend</span>
@@ -637,10 +648,12 @@ export const CustomerDirectory: React.FC<CustomerDirectoryProps> = ({
           <table className="customer-modern-table">
             <thead>
               <tr>
-                <th className="col-sticky-customer" style={{ width: '38%', minWidth: '200px' }}>CUSTOMER NAME</th>
-                <th style={{ width: '28%', minWidth: '170px' }}>MOBILE NUMBER</th>
-                <th style={{ width: '22%', minWidth: '150px' }}>LOYALTY POINTS</th>
-                <th style={{ width: '12%', minWidth: '130px', textAlign: 'right' }}>ACTIONS</th>
+                <th className="col-sticky-customer" style={{ width: loyaltyAllowedByPlan ? '38%' : '50%', minWidth: '200px' }}>CUSTOMER NAME</th>
+                <th style={{ width: loyaltyAllowedByPlan ? '28%' : '34%', minWidth: '170px' }}>MOBILE NUMBER</th>
+                {loyaltyAllowedByPlan && (
+                  <th style={{ width: '22%', minWidth: '150px' }}>LOYALTY POINTS</th>
+                )}
+                <th style={{ width: loyaltyAllowedByPlan ? '12%' : '16%', minWidth: '130px', textAlign: 'right' }}>ACTIONS</th>
               </tr>
             </thead>
             <tbody>
@@ -702,23 +715,25 @@ export const CustomerDirectory: React.FC<CustomerDirectoryProps> = ({
                     </td>
 
                     {/* Loyalty Points Balance & Cash Value */}
-                    <td>
-                      <div className="loyalty-points-cell">
-                        <div className="points-badge-row">
-                          <span className="points-coin-icon">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="#f59e0b" stroke="#d97706" strokeWidth="2">
-                              <circle cx="12" cy="12" r="10"></circle>
-                              <path d="M12 6v12M15 9.5a2.5 2.5 0 0 0-5 0c0 4 5 2 5 6a2.5 2.5 0 0 1-5 0"></path>
-                            </svg>
-                          </span>
-                          <span className="points-number mono">{data.points.toLocaleString()}</span>
-                          <span className="points-unit">pts</span>
+                    {loyaltyAllowedByPlan && (
+                      <td>
+                        <div className="loyalty-points-cell">
+                          <div className="points-badge-row">
+                            <span className="points-coin-icon">
+                              <svg width="16" height="16" viewBox="0 0 24 24" fill="#f59e0b" stroke="#d97706" strokeWidth="2">
+                                <circle cx="12" cy="12" r="10"></circle>
+                                <path d="M12 6v12M15 9.5a2.5 2.5 0 0 0-5 0c0 4 5 2 5 6a2.5 2.5 0 0 1-5 0"></path>
+                              </svg>
+                            </span>
+                            <span className="points-number mono">{data.points.toLocaleString()}</span>
+                            <span className="points-unit">pts</span>
+                          </div>
+                          <div className="points-value-pill" title={`Store rule: ₹100 spent = ${activePointsPer100} pts | 1 pt = ${formatRupees(activePointValMinor)}`}>
+                            ✓ Value: {pointsValueStr}
+                          </div>
                         </div>
-                        <div className="points-value-pill" title={`Store rule: ₹100 spent = ${activePointsPer100} pts | 1 pt = ${formatRupees(activePointValMinor)}`}>
-                          ✓ Value: {pointsValueStr}
-                        </div>
-                      </div>
-                    </td>
+                      </td>
+                    )}
 
                     {/* Clean Actions: Edit & Deactivate */}
                     <td>
@@ -751,7 +766,7 @@ export const CustomerDirectory: React.FC<CustomerDirectoryProps> = ({
 
               {filteredCustomers.length === 0 && (
                 <tr>
-                  <td colSpan={4}>
+                  <td colSpan={loyaltyAllowedByPlan ? 4 : 3}>
                     <div className="customer-empty-state">
                       <div className="empty-icon-box">
                         <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" strokeWidth="1.8">

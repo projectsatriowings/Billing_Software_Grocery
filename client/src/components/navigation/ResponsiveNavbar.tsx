@@ -532,6 +532,18 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
 
             {/* Sheet Scrollable Navigation Grid */}
             <div className="sheet-content-scroll">
+              {/* Category: Wholesale B2B */}
+              {!isCashier && isModuleVisible('wholesale') && (
+                <div className="sheet-section">
+                  <div className="sheet-section-title">Wholesale &amp; B2B</div>
+                  <div className="sheet-items-grid">
+                    {isModuleVisible('wholesale.billing') && renderSheetItem('wholesale', 'wholesale.billing', <Warehouse size={18} />, 'Wholesale Billing')}
+                    {isModuleVisible('wholesale.invoices') && renderSheetItem('wholesale-invoices', 'wholesale.invoices', <Receipt size={18} />, 'WH Invoices')}
+                    {isModuleVisible('wholesale.sales_analysis') && renderSheetItem('wholesale-sales-analysis', 'wholesale.sales_analysis', <BarChart2 size={18} />, 'WH Analytics')}
+                  </div>
+                </div>
+              )}
+
               {/* Category: Catalog & Inventory */}
               {!isCashier && (isModuleVisible('items') || isModuleVisible('categories') || isModuleVisible('inventory')) && (
                 <div className="sheet-section">

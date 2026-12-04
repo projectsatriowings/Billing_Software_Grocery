@@ -4,7 +4,7 @@ import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
 import { normalizePhone } from '../../../shared/whatsapp.ts';
 import { validateGstin } from '../../../shared/tax.ts';
-import { resolveBranchScope } from '../branchScope.ts';
+import { resolveBranchScope, resolveWriteBranchId } from '../branchScope.ts';
 
 function validateCustom(raw: unknown): Record<string, string | number> {
   if (raw === undefined || raw === null || raw === '') return {};
@@ -337,9 +337,7 @@ export function registerParties(r: Router) {
   r.post('/api/parties', requirePerm('parties.write'), async (ctx) => {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
-    const scope = await resolveBranchScope(ctx);
-
-    const branchId = V.optStr(b.branchId ?? b.branch_id, 'branchId') || scope.branchId;
+    const branchId = await resolveWriteBranchId(ctx, V.optStr(b.branchId ?? b.branch_id, 'branchId'));
     if (!branchId) {
       throw bad('Branch is required for party creation', 'BRANCH_REQUIRED');
     }

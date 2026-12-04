@@ -1,4 +1,5 @@
 import { getTenantPlanLimits, requireUser } from '../auth.ts';
+import { ensureDefaultBranchId, isMultiBranchEnabled } from '../branchScope.ts';
 import { audit } from '../audit.ts';
 import { bad, conflict, forbidden, HttpError, notFound, V, type Router, type Ctx } from '../http.ts';
 import { hashPassword, newId, verifyPassword } from '../security.ts';
@@ -48,8 +49,9 @@ export async function requireStoreManagerBranch(ctx: Ctx): Promise<any> {
     if (brByCode) return brByCode;
   }
 
-  // 4. If super admin / owner, allow optional query parameter or pick first active branch
-  if (role === 'owner' || (role as string) === 'super_admin') {
+  // 4. If super admin / owner, or single-shop tenant, allow optional query parameter or pick first active branch
+  const multiBranch = await isMultiBranchEnabled(ctx);
+  if (role === 'owner' || (role as string) === 'super_admin' || !multiBranch) {
     if (ctx.query.branchId) {
       const qBr = await ctx.db.one<any>(
         'SELECT id, tenant_id, code, name, active, counters, manager_id FROM branches WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL',
@@ -57,11 +59,14 @@ export async function requireStoreManagerBranch(ctx: Ctx): Promise<any> {
       );
       if (qBr) return qBr;
     }
-    const anyBr = await ctx.db.one<any>(
-      "SELECT id, tenant_id, code, name, active, counters, manager_id FROM branches WHERE tenant_id = ? AND deleted_at IS NULL ORDER BY code = 'SKS_POR' DESC, code = 'MAIN' DESC LIMIT 1",
-      [tenantId],
-    );
-    if (anyBr) return anyBr;
+    const defaultId = await ensureDefaultBranchId(ctx.db, tenantId);
+    if (defaultId) {
+      const anyBr = await ctx.db.one<any>(
+        'SELECT id, tenant_id, code, name, active, counters, manager_id FROM branches WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL LIMIT 1',
+        [defaultId, tenantId],
+      );
+      if (anyBr) return anyBr;
+    }
   }
 
   // Manager has no branch assigned!

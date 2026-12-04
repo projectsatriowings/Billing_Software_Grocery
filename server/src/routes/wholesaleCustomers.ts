@@ -48,7 +48,7 @@ export function registerWholesaleCustomers(r: Router) {
       SELECT
         wc.*,
         COALESCE(
-          (SELECT SUM(i.balance_minor) FROM invoices i WHERE (i.wholesale_customer_id = wc.id OR i.party_id = wc.id) AND i.tenant_id = wc.tenant_id AND i.status = 'posted'),
+          (SELECT SUM(wi.balance_minor) FROM wholesale_invoices wi WHERE wi.wholesale_customer_id = wc.id AND wi.tenant_id = wc.tenant_id AND wi.status = 'posted' AND wi.kind = 'sale'),
           0
         )::bigint AS unpaid_invoices_minor
       FROM wholesale_customers wc
@@ -83,7 +83,7 @@ export function registerWholesaleCustomers(r: Router) {
       `SELECT
         wc.*,
         COALESCE(
-          (SELECT SUM(i.balance_minor) FROM invoices i WHERE (i.wholesale_customer_id = wc.id OR i.party_id = wc.id) AND i.tenant_id = wc.tenant_id AND i.status = 'posted'),
+          (SELECT SUM(wi.balance_minor) FROM wholesale_invoices wi WHERE wi.wholesale_customer_id = wc.id AND wi.tenant_id = wc.tenant_id AND wi.status = 'posted' AND wi.kind = 'sale'),
           0
         )::bigint AS unpaid_invoices_minor
       FROM wholesale_customers wc
@@ -330,8 +330,8 @@ export function registerWholesaleCustomers(r: Router) {
 
     // Check if invoices are attached
     const hasInvoices = await ctx.db.one(
-      'SELECT 1 FROM invoices WHERE tenant_id = ? AND (wholesale_customer_id = ? OR party_id = ?) LIMIT 1',
-      [tenantId, existing.id, existing.id]
+      'SELECT 1 FROM wholesale_invoices WHERE tenant_id = ? AND wholesale_customer_id = ? LIMIT 1',
+      [tenantId, existing.id]
     );
 
     if (hasInvoices) {
