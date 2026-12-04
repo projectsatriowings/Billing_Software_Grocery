@@ -18,6 +18,28 @@ import { syncItemStockStatus } from '../services/stockStatus.ts';
 import { getTenantDb } from '../db/tenantManager.ts';
 import { loadPrintableWholesaleInvoice } from './wholesaleInvoices.ts';
 
+function formatInvoiceBillDateText(inv: any, createdAt: unknown): string {
+  const isLate = Boolean(inv?.isLateSale ?? inv?.is_late_sale);
+  const bdateStr = typeof inv?.bdate === 'string' ? inv.bdate.trim() : '';
+  const createdDate = new Date(createdAt as any);
+  if (isLate && /^\d{4}-\d{2}-\d{2}$/.test(bdateStr)) {
+    const billedDateText = new Date(`${bdateStr}T12:00:00+05:30`).toLocaleDateString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      dateStyle: 'medium',
+    });
+    const timeText = createdDate.toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      timeStyle: 'short',
+    });
+    return `${billedDateText}, ${timeText}`;
+  }
+  return createdDate.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+}
+
 export function registerInvoices(r: Router) {
   // List invoices
   r.get('/api/invoices', requireUser, async (ctx) => {
@@ -1250,7 +1272,7 @@ export function registerInvoices(r: Router) {
       number: inv.number,
       kind: 'sale',
       invoiceType: isWholesale ? 'wholesale' : 'retail',
-      dateText: new Date(createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' }),
+      dateText: formatInvoiceBillDateText(inv, createdAt),
       shop: {
         name: isWholesale
           ? (wholesaleDisplayName || wholesaleLegalName || shop.wholesaleBusinessName || shop.wholesale_business_name || shop.name)
@@ -1560,7 +1582,7 @@ export function registerInvoices(r: Router) {
       number: inv.number,
       kind: 'sale',
       invoiceType: isWholesale ? 'wholesale' : 'retail',
-      dateText: new Date(createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' }),
+      dateText: formatInvoiceBillDateText(inv, createdAt),
       shop: {
         name: isWholesale
           ? (wholesaleDisplayName || wholesaleLegalName || shop.wholesaleBusinessName || shop.wholesale_business_name || shop.name)
