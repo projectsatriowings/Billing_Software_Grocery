@@ -56,6 +56,9 @@ import {
   markAllDayClosingNotificationsRead,
   downloadInvoicePdf,
   triggerBlobDownload,
+  withAuthToken,
+  checkTemporarySalesMatch,
+  type PendingTemporarySale,
 } from './api';
 import { BranchProvider } from './contexts/BranchContext';
 import { moneyInWords } from '../../shared/money.ts';
@@ -175,6 +178,8 @@ import { fileToOptimizedDataUrl, resolveDriveImageUrl, isGoogleDriveUrl, handleP
 import { BulkImportModal } from './components/BulkImportModal';
 import { SupplierInvoiceConverterModal } from './components/supplierInvoice/SupplierInvoiceConverterModal';
 import { WholesaleBillingView } from './components/wholesale/WholesaleBillingView';
+import { WholesaleInvoicesView } from './components/wholesale/WholesaleInvoicesView';
+import { WholesaleSalesAnalysisView } from './components/wholesale/WholesaleSalesAnalysisView';
 import {
   Warehouse,
   LayoutDashboard,
@@ -199,7 +204,6 @@ import {
   UserPlus,
   Hourglass,
   History,
-  CreditCard,
   CheckCircle2,
   Database,
   Sliders,
@@ -237,8 +241,11 @@ import { LoyaltySchemeModal } from './components/loyalty/LoyaltySchemeModal.tsx'
 import { PosReturnExchangeModal, type ReturnSelectedLine } from './components/pos/PosReturnExchangeModal.tsx';
 import { TemporaryProductModal, type TemporaryProductRowInput } from './components/pos/TemporaryProductModal.tsx';
 import { LateSaleModal } from './components/pos/LateSaleModal.tsx';
+import { LateSaleConfirmModal } from './components/pos/LateSaleConfirmModal.tsx';
 import { ConfirmModal } from './components/common/ConfirmModal.tsx';
+import { Pagination } from './components/common/Pagination.tsx';
 import { Tooltip } from './components/common/Tooltip';
+import { SizeRatioInwardModal } from './components/purchases/SizeRatioInwardModal.tsx';
 import { DayClosingView } from './components/shifts/DayClosingView.tsx';
 import { ReturnReportsView } from './components/reports/ReturnReportsView.tsx';
 import { NotificationsPageView } from './components/notifications/NotificationsPageView.tsx';
@@ -339,12 +346,16 @@ export const HIDE_BUSINESS_BAR_ROUTES = [
   '/receivables',
   '/reports',
   '/user-management',
+  '/wholesale-invoices',
+  '/wholesale-sales-analysis',
   '/gst-import-export',
   '/gst-filing-history',
 ];
 
 export const HIDE_BUSINESS_BAR_TABS = new Set([
   'shifts',
+  'wholesale-invoices',
+  'wholesale-sales-analysis',
   'items',
   'categories',
   'inventory',
@@ -394,10 +405,14 @@ export const PAGE_TITLES: Record<string, string> = {
   '/receivables': 'Accounts & Finance',
   '/reports': 'Accounts & Finance',
   '/wholesale': 'Wholesale Billing & B2B Tax Invoices',
+  '/wholesale-invoices': 'Wholesale Invoices',
+  '/wholesale-sales-analysis': 'Wholesale Sales Analysis',
 };
 
 export const TAB_PAGE_TITLES: Record<string, string> = {
   'wholesale': 'Wholesale Billing & B2B Tax Invoices',
+  'wholesale-invoices': 'Wholesale Invoices',
+  'wholesale-sales-analysis': 'Wholesale Sales Analysis',
   'shifts': 'Cashier Shifts & Day-End Closing',
   'inventory': 'Inventory Hub',
   'items': 'Product Catalogue',
@@ -743,6 +758,8 @@ export function App() {
     | 'dashboard'
     | 'pos'
     | 'wholesale'
+    | 'wholesale-invoices'
+    | 'wholesale-sales-analysis'
     | 'shifts'
     | 'items'
     | 'categories'
@@ -839,6 +856,11 @@ export function App() {
   }, [user?.role, activeTabRaw]);
 
   // Collapsible sidebar accordion sections
+  const isWholesaleTabActive = [
+    'wholesale',
+    'wholesale-invoices',
+    'wholesale-sales-analysis',
+  ].includes(activeTab);
   const isAccountsTabActive = [
     'invoices',
     'purchases',
@@ -860,8 +882,17 @@ export function App() {
     'gst-filing-history',
   ].includes(activeTab);
 
+  const [isWholesaleOpen, setIsWholesaleOpen] = useState<boolean>(() => isWholesaleTabActive);
   const [isAccountsOpen, setIsAccountsOpen] = useState<boolean>(() => isAccountsTabActive);
   const [isGstOpen, setIsGstOpen] = useState<boolean>(() => isGstTabActive);
+
+  const prevWholesaleTabActiveRef = useRef(isWholesaleTabActive);
+  useEffect(() => {
+    if (isWholesaleTabActive && !prevWholesaleTabActiveRef.current) {
+      setIsWholesaleOpen(true);
+    }
+    prevWholesaleTabActiveRef.current = isWholesaleTabActive;
+  }, [isWholesaleTabActive]);
 
   const prevAccountsTabActiveRef = useRef(isAccountsTabActive);
   useEffect(() => {
@@ -1126,7 +1157,7 @@ export function App() {
   ].includes(activeTab);
 
   const [isInventoryOpen, setIsInventoryOpen] = useState<boolean>(() => isInventoryTabActive);
-  const [inventoryInitialTab, setInventoryInitialTab] = useState<'overview' | 'ledger' | 'counts' | 'replenish' | 'insights'>('overview');
+  const [inventoryInitialTab, setInventoryInitialTab] = useState<'overview' | 'ledger' | 'counts' | 'replenish' | 'insights' | 'damaged' | 'returns' | 'replacements'>('overview');
 
   // Auto-expand Inventory Hub when entering an inventory submodule from outside
   const prevInventoryTabActiveRef = useRef(isInventoryTabActive);
@@ -1229,8 +1260,60 @@ export function App() {
 
   const [showReturnExchangeModal, setShowReturnExchangeModal] = useState<boolean>(false);
   const [showTempProductModal, setShowTempProductModal] = useState<boolean>(false);
+  const [showSizeRatioModal, setShowSizeRatioModal] = useState<boolean>(false);
   const [showLateSaleModal, setShowLateSaleModal] = useState<boolean>(false);
-  const [lateSaleMode, setLateSaleMode] = useState<{ active: boolean; businessDate: string; reason?: string } | null>(null);
+  const [showLateSaleConfirmModal, setShowLateSaleConfirmModal] = useState<boolean>(false);
+  const [lateSaleInitialDate, setLateSaleInitialDate] = useState<string | undefined>(undefined);
+  const [lateSaleMode, setLateSaleMode] = useState<{ active: boolean; businessDate: string; reason?: string } | null>(() => {
+    try {
+      const saved = sessionStorage.getItem('pos_late_sale_mode');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+  useEffect(() => {
+    try {
+      if (lateSaleMode?.active) {
+        sessionStorage.setItem('pos_late_sale_mode', JSON.stringify(lateSaleMode));
+      } else {
+        sessionStorage.removeItem('pos_late_sale_mode');
+      }
+    } catch { }
+  }, [lateSaleMode]);
+
+  const canAccessLateSale = ['owner', 'super_admin', 'store_manager', 'manager', 'admin'].includes(
+    String(user?.role || '').toLowerCase()
+  );
+
+  const handleStartLateSale = (businessDate: string, reason?: string) => {
+    setLateSaleMode({
+      active: true,
+      businessDate,
+      reason,
+    });
+    setShowLateSaleModal(false);
+    setActiveTab('pos');
+    showToast(`🕒 Late Sale Mode ACTIVE: Transactions will be recorded under closed business date ${businessDate}`, 'info');
+  };
+
+  const handleExitLateSale = () => {
+    if (cart.length > 0) {
+      askConfirmation({
+        title: 'Exit Late Sale Mode?',
+        message: "You have items in your cart. Exiting Late Sale mode will revert billing to today's date. Do you want to continue?",
+        confirmText: 'Exit Late Sale',
+        variant: 'danger',
+        onConfirm: () => {
+          setLateSaleMode(null);
+          showToast('Exited Late Sale Entry mode. System reverted to current date billing.', 'info');
+        },
+      });
+      return;
+    }
+    setLateSaleMode(null);
+    showToast('Exited Late Sale Entry mode. System reverted to current date billing.', 'info');
+  };
   const showReturnExchangeModalRef = useRef(showReturnExchangeModal);
   useEffect(() => {
     showReturnExchangeModalRef.current = showReturnExchangeModal;
@@ -1442,7 +1525,6 @@ export function App() {
       'Active Customers',
       'Plan Management',
       'Plan Access Control',
-      'Payment Status',
       'Subscription History',
       'Tenant Databases',
       'Module Management',
@@ -1567,23 +1649,26 @@ export function App() {
     return getActiveBranchScope();
   });
 
-  // Ensure non-superadmin accounts (Store Managers, Cashiers) are strictly locked to their assigned branch
+  // Single-shop tenants (multi-branch disabled) must not send branch IDs; multi-branch staff stay locked to their assigned branch
   useEffect(() => {
     if (!user) return;
+    if (subscription && !isDeveloperUser && !planLimits.allowBranchCreation) {
+      if (selectedBranchScope !== 'all') {
+        setSelectedBranchScope('all');
+        setActiveBranchScope('all');
+      }
+      return;
+    }
+
     const isSuperAdmin = user.role === 'owner' || String(user.role).toUpperCase() === 'SUPER_ADMIN';
     if (!isSuperAdmin) {
       const enforced = user.branchId || (user as any).branch_id || user.assignedLocation;
       if (enforced && selectedBranchScope !== enforced) {
         setSelectedBranchScope(enforced);
-        try {
-          localStorage.setItem('sa_selected_branch', enforced);
-          localStorage.setItem('selected_branch', enforced);
-          sessionStorage.setItem('sa_selected_branch', enforced);
-          sessionStorage.setItem('selected_branch', enforced);
-        } catch { }
+        setActiveBranchScope(enforced);
       }
     }
-  }, [user?.id, user?.branchId, user?.role, selectedBranchScope]);
+  }, [user?.id, user?.branchId, user?.role, selectedBranchScope, subscription, isDeveloperUser, planLimits.allowBranchCreation]);
 
   // Day Closing Overdue Alert state for top global header bar
   const [topOverdueClosing, setTopOverdueClosing] = useState<{
@@ -1779,7 +1864,9 @@ export function App() {
     );
   }, [isSuperAdminUser, selectedBranchScope, branches, user]);
 
-  const currentBranchName = activeBranch
+  const currentBranchName = !isDeveloperUser && !planLimits.allowBranchCreation
+    ? (shop?.name || 'Main Store')
+    : activeBranch
     ? activeBranch.name
     : (!selectedBranchScope || selectedBranchScope.toLowerCase() === 'all'
       ? 'All Branches (Overall)'
@@ -2610,7 +2697,8 @@ export function App() {
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [purchasesLoading, setPurchasesLoading] = useState(false);
   const [purchaseSearch, setPurchaseSearch] = useState('');
-  const [purchaseStatusFilter, setPurchaseStatusFilter] = useState<'ALL' | 'unpaid' | 'partial' | 'paid' | 'voided'>('ALL');
+  const [purchasePage, setPurchasePage] = useState(1);
+  const [purchasePageLimit, setPurchasePageLimit] = useState(7);
   const [showPurchaseModal, setShowPurchaseModal] = useState(false);
   const [selectedPurchaseDetails, setSelectedPurchaseDetails] = useState<Purchase | null>(null);
   const [detailsLoading, setDetailsLoading] = useState(false);
@@ -2630,6 +2718,7 @@ export function App() {
   const [purNote, setPurNote] = useState('');
   const [purAttachmentName, setPurAttachmentName] = useState('');
   const [purAttachmentData, setPurAttachmentData] = useState('');
+  const [purPendingTempSales, setPurPendingTempSales] = useState<PendingTemporarySale[]>([]);
   const [purLines, setPurLines] = useState<Array<{
     itemId: string;
     name: string;
@@ -2643,7 +2732,30 @@ export function App() {
     expiry: string;
     trackBatch?: boolean;
     sellingPriceMinor?: number;
+    explicitTempSaleIds?: string[];
   }>>([]);
+
+  useEffect(() => {
+    if (!showPurchaseModal) {
+      setPurPendingTempSales([]);
+      return;
+    }
+    const cleanInv = purSupplierInvoiceNumber.trim().toUpperCase();
+    if (cleanInv.length < 2) {
+      setPurPendingTempSales([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      checkTemporarySalesMatch(cleanInv)
+        .then((res) => {
+          setPurPendingTempSales(res?.matches || []);
+        })
+        .catch(() => {
+          setPurPendingTempSales([]);
+        });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [showPurchaseModal, purSupplierInvoiceNumber]);
 
   // Success Modal (Section 9.2)
   const [purchaseSuccess, setPurchaseSuccess] = useState<{
@@ -2929,7 +3041,9 @@ export function App() {
     dashboard: 'dashboard',
     pos: 'pos',
     shifts: 'shifts',
-    wholesale: 'wholesale',
+    wholesale: 'wholesale.billing',
+    'wholesale-invoices': 'wholesale.invoices',
+    'wholesale-sales-analysis': 'wholesale.sales_analysis',
     notifications: 'notifications',
     items: 'items',
     categories: 'categories',
@@ -3063,6 +3177,14 @@ export function App() {
         try { sessionStorage.setItem('app_entered', 'true'); } catch { }
         setView('dashboard');
         setActiveTab('wholesale');
+      } else if (hash === 'wholesale-invoices' || path === '/wholesale-invoices') {
+        try { sessionStorage.setItem('app_entered', 'true'); } catch { }
+        setView('dashboard');
+        setActiveTab('wholesale-invoices');
+      } else if (hash === 'wholesale-sales-analysis' || path === '/wholesale-sales-analysis') {
+        try { sessionStorage.setItem('app_entered', 'true'); } catch { }
+        setView('dashboard');
+        setActiveTab('wholesale-sales-analysis');
       } else if (hash === 'expenses' || path === '/expenses') {
         try { sessionStorage.setItem('app_entered', 'true'); } catch { }
         setView('dashboard');
@@ -3905,6 +4027,7 @@ export function App() {
           taxRateBp: l.taxRateBp,
           batchNo: l.batchNo?.trim() || undefined,
           expiry: l.expiry?.trim() || undefined,
+          explicitTempSaleIds: l.explicitTempSaleIds && l.explicitTempSaleIds.length > 0 ? l.explicitTempSaleIds : undefined,
         })),
       };
 
@@ -4542,6 +4665,33 @@ export function App() {
     }));
     setCart((prev) => [...prev, ...newEntries]);
     showToast(`Added ${newEntries.length} non-inventory item${newEntries.length === 1 ? '' : 's'} linked to Supplier Inv #${cleanInv}.`);
+  };
+
+  const handleAddRatioLinesToPurchase = (lines: Array<{
+    itemId: string;
+    name: string;
+    billedQtyMilli: number;
+    receivedQtyMilli: number;
+    costMinor: number;
+    taxRateBp: number;
+    unit: string;
+  }>) => {
+    setPurLines((prev) => [
+      ...prev,
+      ...lines.map((l) => ({
+        itemId: l.itemId,
+        name: l.name,
+        billedQty: l.billedQtyMilli / 1000,
+        receivedQty: l.receivedQtyMilli / 1000,
+        costRupees: l.costMinor / 100,
+        taxRateBp: l.taxRateBp || 0,
+        unit: l.unit || 'pcs',
+        discountRupees: 0,
+        batchNo: '',
+        expiry: '',
+      })),
+    ]);
+    showToast(`Added ${lines.length} inward line(s) to purchase`);
   };
 
   // Cart operations with stock validation
@@ -6289,7 +6439,7 @@ export function App() {
     showToast('✓ Added return item(s) to cart. You can now scan replacement products.');
   };
 
-  const handleCheckout = async (isKot = false) => {
+  const handleCheckout = async (isKot = false, confirmedLateSale = false) => {
     if (cart.length === 0) return;
 
     if (!selectedCounter) {
@@ -6342,6 +6492,12 @@ export function App() {
       custName = `${custName || 'Client'} [Ref: ${jobRef}]`;
     }
     const checkoutCustName = custName || (selectedCustomer ? selectedCustomer.name : (quickCustomerName.trim() || (checkoutPhone ? `Customer ${checkoutPhone.slice(-4)}` : undefined)));
+
+    // Two-step audit confirmation when billing in Late Sale mode
+    if (lateSaleMode?.active && !confirmedLateSale) {
+      setShowLateSaleConfirmModal(true);
+      return;
+    }
 
     setIsCheckingOut(true);
     try {
@@ -6398,7 +6554,7 @@ export function App() {
         loadItems();
         try {
           const tenantParam = shop?.id ? `?tenantId=${encodeURIComponent(shop.id)}` : '';
-          window.open(`/api/exchanges/${exchangeRes.exchangeId}/print${tenantParam}`, '_blank', 'width=900,height=800');
+          window.open(withAuthToken(`/api/exchanges/${exchangeRes.exchangeId}/print${tenantParam}`), '_blank', 'width=900,height=800');
         } catch { }
 
         setActiveExchangeLines([]);
@@ -6608,7 +6764,14 @@ export function App() {
         }
       }
       const smsSuffix = res.sms?.sent ? ' • 📲 SMS Sent!' : '';
-      showToast(isKot ? `KOT & Bill Generated: ${res.number}` : `Invoice ${res.number} generated!${pointsMsg}${smsSuffix}`);
+      if (lateSaleMode?.active) {
+        const recordedDate = lateSaleMode.businessDate;
+        setLateSaleMode(null);
+        setShowLateSaleConfirmModal(false);
+        showToast(`🕒 Late Sale Bill #${res.number} recorded for closed business date ${recordedDate}! Stock deducted & Day Close reconciled.`, 'success');
+      } else {
+        showToast(isKot ? `KOT & Bill Generated: ${res.number}` : `Invoice ${res.number} generated!${pointsMsg}${smsSuffix}`);
+      }
       window.dispatchEvent(new CustomEvent('bill_completed', { detail: res }));
 
       // Trigger Checkout Success Modal for final bill (Section 4.1: Restaurant flow triggers after final bill, not KOT)
@@ -9060,7 +9223,6 @@ export function App() {
                       { tab: 'Active Customers', label: 'Active Customers', icon: CheckCircle2 },
                       { tab: 'Plan Management', label: 'Plan Management', icon: Crown },
                       { tab: 'Plan Access Control', label: 'Plan Access Control', icon: Sliders },
-                      { tab: 'Payment Status', label: 'Payment Status', icon: CreditCard },
                       { tab: 'Subscription History', label: 'Subscription History', icon: History },
                       { tab: 'Tenant Databases', label: 'Tenant Databases', icon: Database },
                       { tab: 'Module Management', label: 'Module Management', icon: Layers },
@@ -9110,15 +9272,64 @@ export function App() {
                 label: 'POS Counter',
               })}
 
-              {/* 2b. Wholesale Billing (Traditional A4 Tax Invoices) - STRICTLY ADMIN ONLY */}
-              {user?.role !== 'cashier' && isModuleRoleVisible('wholesale') && renderSidebarNavItem({
-                moduleKey: 'wholesale',
-                active: activeTab === 'wholesale',
-                onClick: () => setActiveTab('wholesale'),
-                title: 'Wholesale Billing (B2B Tax Invoices)',
-                icon: <Warehouse size={20} strokeWidth={2.2} />,
-                label: 'Wholesale Billing',
-              })}
+              {/* 2b. Wholesale Module (3 Independent Submodules: Wholesale Billing, Wholesale Invoices, Wholesale Sales Analysis) */}
+              {user?.role !== 'cashier' && isModuleRoleVisible('wholesale') && (
+                <>
+                  {renderSidebarNavItem({
+                    moduleKey: 'wholesale',
+                    active: false,
+                    extraClassName: `${isWholesaleTabActive ? 'has-active-child' : ''} ${isWholesaleOpen && !isWholesaleTabActive ? 'open-highlight' : ''}`.trim(),
+                    onClick: () => {
+                      if (isSidebarCollapsed) {
+                        setIsSidebarCollapsed(false);
+                      }
+                      setIsWholesaleOpen((prev) => !prev);
+                    },
+                    ariaExpanded: isWholesaleOpen,
+                    title: 'Wholesale',
+                    icon: <Warehouse size={20} strokeWidth={2.2} />,
+                    label: 'Wholesale',
+                    rightSlot: (
+                      <span className="nav-right-slot">
+                        <span className={`sidebar-chevron ${isWholesaleOpen ? 'open' : ''}`} aria-hidden="true">
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="6 9 12 15 18 9" />
+                          </svg>
+                        </span>
+                      </span>
+                    ),
+                  })}
+
+                  {!isModuleLockedByPlan('wholesale') && !isSidebarCollapsed && isWholesaleOpen && (
+                    <div className="sidebar-sub-items">
+                      {isModuleRoleVisible('wholesale.billing') && renderSidebarNavItem({
+                        moduleKey: 'wholesale.billing',
+                        active: activeTab === 'wholesale',
+                        onClick: () => setActiveTab('wholesale'),
+                        title: 'Wholesale Billing (B2B Tax Invoices)',
+                        icon: <Warehouse size={16} strokeWidth={2.2} />,
+                        label: 'Wholesale Billing',
+                      })}
+                      {isModuleRoleVisible('wholesale.invoices') && renderSidebarNavItem({
+                        moduleKey: 'wholesale.invoices',
+                        active: activeTab === 'wholesale-invoices',
+                        onClick: () => setActiveTab('wholesale-invoices'),
+                        title: 'Wholesale Invoices (WH Series Register)',
+                        icon: <Receipt size={16} strokeWidth={2.2} />,
+                        label: 'Wholesale Invoices',
+                      })}
+                      {isModuleRoleVisible('wholesale.sales_analysis') && renderSidebarNavItem({
+                        moduleKey: 'wholesale.sales_analysis',
+                        active: activeTab === 'wholesale-sales-analysis',
+                        onClick: () => setActiveTab('wholesale-sales-analysis'),
+                        title: 'Wholesale Sales Analysis & Profit Reports',
+                        icon: <BarChart2 size={16} strokeWidth={2.2} />,
+                        label: 'Sales Analysis',
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
 
               {/* 3. Cashier Shifts: ONLY for Cashier */}
               {user?.role === 'cashier' && (
@@ -10687,8 +10898,10 @@ export function App() {
             </div>
           </div>
 
-          {/* Subscription Expiry / Renewal Alert Banner */}
-          {!isDeveloperUser && subscription && (['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(subscription.effectiveStatus) || subscription.isExpired || subscription.isSuspended || (!subscription.isExpired && subscription.daysRemaining <= 5)) && displayTab !== 'subscription' && (
+          {/* Subscription Activation / Expiry / Renewal Alert Banner */}
+          {!isDeveloperUser && subscription && (['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(subscription.effectiveStatus) || subscription.isExpired || subscription.isSuspended || (!subscription.isExpired && subscription.daysRemaining <= 5)) && displayTab !== 'subscription' && (() => {
+            const isPendingActivation = ['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(subscription.effectiveStatus);
+            return (
             <div
               style={{
                 margin: '0 1.25rem 0.75rem',
@@ -10707,16 +10920,22 @@ export function App() {
             >
               <div>
                 <strong>
-                  {subscription.isExpired
-                    ? `Your ${subscription.planName} subscription has expired.`
+                  {isPendingActivation
+                    ? `Your ${subscription.planName} plan is registered and awaiting activation.`
+                    : subscription.isExpired
+                    ? `Your ${subscription.planName} plan has expired.`
                     : subscription.isSuspended
                     ? `Your ${subscription.planName} subscription is ${subscription.effectiveStatus}.`
                     : `Your ${subscription.planName} subscription expires in ${subscription.daysRemaining} day(s).`}
                 </strong>{' '}
                 <span>
-                  {subscription.isExpired || subscription.isSuspended
+                  {isPendingActivation
+                    ? 'Your plan will be activated within a few hours to 1 day.'
+                    : subscription.isExpired
+                    ? 'Please renew your plan or upgrade to continue. All your business data remains preserved.'
+                    : subscription.isSuspended
                     ? 'Paid features are locked while all your business data remains preserved.'
-                    : 'Renew soon to avoid service interruption.'}
+                    : 'Renew or upgrade soon to avoid service interruption.'}
                 </span>
               </div>
               {isSuperAdminUser && (
@@ -10726,11 +10945,12 @@ export function App() {
                   onClick={() => setActiveTab('subscription')}
                   style={{ padding: '0.38rem 0.85rem', fontSize: '0.78rem', fontWeight: 700 }}
                 >
-                  Renew / Manage Plan
+                  {isPendingActivation ? 'View Plan Status' : subscription.isExpired ? 'Renew or Upgrade Plan' : 'Renew / Upgrade Plan'}
                 </button>
               )}
             </div>
-          )}
+            );
+          })()}
 
           {/* View Transition Stage (SPA Bento Transition) */}
           <div key={displayTab} className={`app-view-stage ${hideBusinessBar ? 'stage-business-bar-hidden' : ''}`}>
@@ -10747,7 +10967,7 @@ export function App() {
             ) : (
               <>
             {/* Tab Headers */}
-            {!isDeveloperUser && !hideBusinessBar && displayTab !== 'pos' && displayTab !== 'shifts' && displayTab !== 'sales-analysis' && displayTab !== 'dashboard' && displayTab !== 'stock-transfer' && displayTab !== 'wholesale' && activeTab !== 'wholesale' && displayTab !== 'user-management' && activeTab !== 'user-management' && (
+            {!isDeveloperUser && !hideBusinessBar && displayTab !== 'pos' && displayTab !== 'shifts' && displayTab !== 'sales-analysis' && displayTab !== 'dashboard' && displayTab !== 'stock-transfer' && displayTab !== 'wholesale' && activeTab !== 'wholesale' && displayTab !== 'wholesale-invoices' && activeTab !== 'wholesale-invoices' && displayTab !== 'wholesale-sales-analysis' && activeTab !== 'wholesale-sales-analysis' && displayTab !== 'user-management' && activeTab !== 'user-management' && (
               <header className="content-top-header">
                 <div className="content-header-left">
                   <h1 className="content-page-title">
@@ -10890,7 +11110,10 @@ export function App() {
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                       <button
                         type="button"
-                        onClick={() => setShowLateSaleModal(true)}
+                        onClick={() => {
+                          setLateSaleInitialDate(lateSaleMode.businessDate);
+                          setShowLateSaleModal(true);
+                        }}
                         style={{
                           padding: '0.32rem 0.7rem',
                           borderRadius: '8px',
@@ -10906,10 +11129,7 @@ export function App() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          setLateSaleMode(null);
-                          showToast('Exited Late Sale Entry mode. Returning to live shift billing.');
-                        }}
+                        onClick={handleExitLateSale}
                         style={{
                           padding: '0.32rem 0.7rem',
                           borderRadius: '8px',
@@ -11000,10 +11220,18 @@ export function App() {
                           >
                             <span>+ Non-Inventory Product</span>
                           </button>
+                          {canAccessLateSale && (
                           <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
                             <button
                               type="button"
-                              onClick={() => setShowLateSaleModal(true)}
+                              onClick={() => {
+                                if (lateSaleMode?.active) {
+                                  handleExitLateSale();
+                                } else {
+                                  setLateSaleInitialDate(undefined);
+                                  setShowLateSaleModal(true);
+                                }
+                              }}
                               style={{
                                 background: lateSaleMode?.active ? '#fef3c7' : '#f8fafc',
                                 color: lateSaleMode?.active ? '#92400e' : '#334155',
@@ -11017,7 +11245,7 @@ export function App() {
                                 gap: '5px',
                                 cursor: 'pointer',
                               }}
-                              title="Record a bill for a closed past business date"
+                              title={lateSaleMode?.active ? 'Click to exit Late Sale Entry mode' : 'Enter a sale for a previously closed past business date'}
                             >
                               <ClockIcon size={13} />
                               <span>{lateSaleMode?.active ? `Late Sale (${lateSaleMode.businessDate})` : 'Late Sale Entry'}</span>
@@ -11025,10 +11253,7 @@ export function App() {
                             {lateSaleMode?.active && (
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setLateSaleMode(null);
-                                  showToast('Exited Late Sale Entry mode.');
-                                }}
+                                onClick={handleExitLateSale}
                                 style={{
                                   background: '#fef3c7',
                                   color: '#92400e',
@@ -11046,6 +11271,7 @@ export function App() {
                               </button>
                             )}
                           </div>
+                          )}
                           <button
                             type="button"
                             className="bento-exchange-btn"
@@ -14211,7 +14437,7 @@ export function App() {
               </div>
             )}
 
-            {/* TAB: WHOLESALE BILLING & B2B TAX INVOICES - STRICTLY ADMIN ONLY */}
+            {/* TAB: WHOLESALE BILLING & B2B TAX INVOICES */}
             {displayTab === 'wholesale' && user && user.role !== 'cashier' && (
               <div className="tab-content-wrapper" key={`wholesale-${selectedBranchScope}`}>
                 <WholesaleBillingView
@@ -14227,6 +14453,34 @@ export function App() {
                   }}
                   showToast={showToast}
                   onNavigateToSettings={() => setActiveTab('settings')}
+                />
+              </div>
+            )}
+
+            {/* TAB: WHOLESALE INVOICES */}
+            {displayTab === 'wholesale-invoices' && user && user.role !== 'cashier' && (
+              <div className="tab-content-wrapper" key={`wholesale-invoices-${selectedBranchScope}`}>
+                <WholesaleInvoicesView
+                  user={user}
+                  shop={shop}
+                  selectedBranch={selectedBranchScope}
+                  showToast={showToast}
+                  onNavigateToBilling={() => setActiveTab('wholesale')}
+                  onRefreshData={async () => {
+                    loadItems();
+                  }}
+                />
+              </div>
+            )}
+
+            {/* TAB: WHOLESALE SALES ANALYSIS */}
+            {displayTab === 'wholesale-sales-analysis' && user && user.role !== 'cashier' && (
+              <div className="tab-content-wrapper" key={`wholesale-sales-analysis-${selectedBranchScope}`}>
+                <WholesaleSalesAnalysisView
+                  user={user}
+                  selectedBranch={selectedBranchScope}
+                  showToast={showToast}
+                  onNavigateToInvoices={() => setActiveTab('wholesale-invoices')}
                 />
               </div>
             )}
@@ -14425,15 +14679,30 @@ export function App() {
                         <button
                           id="bulk-import-open-btn"
                           className="btn btn-secondary product-catalog-action-btn"
-                          onClick={() => setShowBulkImportModal(true)}
-                          title="Bulk import products from Excel or spreadsheet"
+                          style={isProductLimitReached ? { opacity: 0.75, borderStyle: 'dashed' } : undefined}
+                          aria-disabled={isProductLimitReached || undefined}
+                          onClick={() => {
+                            if (isProductLimitReached) {
+                              showToast(
+                                `Upgrade Plan: Maximum limit of ${planLimits.maxProducts!.toLocaleString('en-IN')} products reached. Upgrade Plan to import more products.`,
+                                'warning',
+                              );
+                              return;
+                            }
+                            setShowBulkImportModal(true);
+                          }}
+                          title={isProductLimitReached ? 'Upgrade Plan to import more products' : 'Bulk import products from Excel or spreadsheet'}
                         >
-                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                            <polyline points="7 10 12 15 17 10" />
-                            <line x1="12" y1="15" x2="12" y2="3" />
-                          </svg>
-                          <span>Import Products</span>
+                          {isProductLimitReached ? (
+                            <Crown size={15} strokeWidth={2.2} style={{ color: '#f59e0b', flexShrink: 0 }} />
+                          ) : (
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+                              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                              <polyline points="7 10 12 15 17 10" />
+                              <line x1="12" y1="15" x2="12" y2="3" />
+                            </svg>
+                          )}
+                          <span>{isProductLimitReached ? 'Import Products (Upgrade Plan)' : 'Import Products'}</span>
                         </button>
                         <button
                           id="scan-manufacturer-barcodes-catalog-btn"
@@ -15942,6 +16211,8 @@ export function App() {
                 businessType={shop?.businessType}
                 allowNegativeStock={shop?.businessType === 'restaurant' || shop?.businessType === 'service'}
                 initialTab={inventoryInitialTab}
+                subscription={subscription}
+                onOpenSubscriptionPage={() => setActiveTab('subscription')}
                 onNavigateToCategories={() => setActiveTab('categories')}
                 onNavigateToProductAnalysis={() => {
                   setActiveTab('product-movement');
@@ -16158,86 +16429,32 @@ export function App() {
             {/* TAB: PURCHASES & STOCK INWARD */}
             {user?.role !== 'cashier' && displayTab === 'purchases' && (() => {
               const filteredPurchases = purchases.filter((p) => {
-                if (purchaseStatusFilter === 'voided') {
-                  if (p.status !== 'voided') return false;
-                } else if (purchaseStatusFilter === 'unpaid') {
-                  if (p.status === 'voided' || (p.paidMinor || 0) > 0) return false;
-                } else if (purchaseStatusFilter === 'partial') {
-                  if (p.status === 'voided' || (p.paidMinor || 0) === 0 || (p.balanceMinor || 0) === 0) return false;
-                } else if (purchaseStatusFilter === 'paid') {
-                  if (p.status === 'voided' || (p.balanceMinor || 0) > 0) return false;
-                }
                 if (!purchaseSearch.trim()) return true;
                 const q = purchaseSearch.trim().toLowerCase();
+                const supName = (p.supplierName || 'Direct Inward').toLowerCase();
                 return (
                   (p.purchaseNumber && p.purchaseNumber.toLowerCase().includes(q)) ||
                   (p.supplierInvoiceNumber && p.supplierInvoiceNumber.toLowerCase().includes(q)) ||
                   (p.billNo && p.billNo.toLowerCase().includes(q)) ||
-                  (p.supplierName && p.supplierName.toLowerCase().includes(q)) ||
+                  supName.includes(q) ||
+                  (!p.supplierId && 'direct stock inward no supplier'.includes(q)) ||
                   (p.supplierGstin && p.supplierGstin.toLowerCase().includes(q)) ||
                   (p.supplierPhone && p.supplierPhone.includes(q))
                 );
               });
 
-              const nonVoidedPurchases = purchases.filter((p) => p.status !== 'voided');
-              const totalPurchasesVolume = nonVoidedPurchases.reduce((sum, p) => sum + (p.totalMinor || 0), 0);
-              const totalItcRecorded = nonVoidedPurchases.reduce((sum, p) => sum + (p.itcMinor || 0), 0);
-              const totalBalancePayable = nonVoidedPurchases.reduce((sum, p) => sum + (p.balanceMinor || 0), 0);
-              const openBillsCount = nonVoidedPurchases.filter((p) => (p.balanceMinor || 0) > 0).length;
+              const totalPurchases = filteredPurchases.length;
+              const totalPurchasePages = Math.max(1, Math.ceil(totalPurchases / purchasePageLimit));
+              const safePurchasePage = Math.min(Math.max(1, purchasePage), totalPurchasePages);
+              const pagedPurchases = filteredPurchases.slice(
+                (safePurchasePage - 1) * purchasePageLimit,
+                safePurchasePage * purchasePageLimit,
+              );
 
               return (
                 <div>
-                  {/* Purchases Metric Cards - Store Manager Deep Burgundy Theme */}
-                  <div className="kpi-grid" style={{ marginBottom: '1.25rem' }}>
-                    <div className="kpi-card" style={{ border: '1.5px solid #D9C8D0', borderRadius: '16px', background: '#FAF6F8', boxShadow: '0 4px 18px -2px rgba(101, 59, 75, 0.05)' }}>
-                      <div className="kpi-icon" style={{ background: '#F5ECF0', color: '#653B4B', border: '1px solid #D9C8D0', borderRadius: '12px' }}>
-                        <TruckIcon size={24} />
-                      </div>
-                      <div>
-                        <div className="kpi-val mono" style={{ color: '#2D1822' }}>
-                          {formatRupees(totalPurchasesVolume)}
-                        </div>
-                        <div className="kpi-label" style={{ color: '#64555E' }}>Total Inward Stock Volume</div>
-                      </div>
-                    </div>
-
-                    <div className="kpi-card" style={{ border: '1.5px solid #D9C8D0', borderRadius: '16px', background: '#FAF6F8', boxShadow: '0 4px 18px -2px rgba(101, 59, 75, 0.05)' }}>
-                      <div className="kpi-icon" style={{ background: '#F5ECF0', color: '#653B4B', border: '1px solid #D9C8D0', borderRadius: '12px' }}>
-                        <LandmarkIcon size={24} />
-                      </div>
-                      <div>
-                        <div className="kpi-val mono" style={{ color: '#2D1822' }}>
-                          {formatRupees(totalItcRecorded)}
-                        </div>
-                        <div className="kpi-label" style={{ color: '#64555E' }}>Input Tax Credit (ITC) Recorded</div>
-                      </div>
-                    </div>
-
-                    <div className="kpi-card" style={{ border: '1.5px solid #D9C8D0', borderRadius: '16px', background: '#FAF6F8', boxShadow: '0 4px 18px -2px rgba(101, 59, 75, 0.05)' }}>
-                      <div className="kpi-icon" style={{ background: '#F5ECF0', color: '#522E3C', border: '1px solid #D9C8D0', borderRadius: '12px' }}>
-                        <CreditCardIcon size={24} />
-                      </div>
-                      <div>
-                        <div className="kpi-val mono" style={{ color: '#522E3C' }}>
-                          {formatRupees(totalBalancePayable)}
-                        </div>
-                        <div className="kpi-label" style={{ color: '#64555E' }}>Supplier Payable Balance</div>
-                      </div>
-                    </div>
-
-                    <div className="kpi-card" style={{ border: '1.5px solid #D9C8D0', borderRadius: '16px', background: '#FAF6F8', boxShadow: '0 4px 18px -2px rgba(101, 59, 75, 0.05)' }}>
-                      <div className="kpi-icon" style={{ background: '#F5ECF0', color: '#653B4B', border: '1px solid #D9C8D0', borderRadius: '12px' }}>
-                        <FileTextIcon size={24} />
-                      </div>
-                      <div>
-                        <div className="kpi-val mono" style={{ color: '#2D1822' }}>{openBillsCount}</div>
-                        <div className="kpi-label" style={{ color: '#64555E' }}>Open Supplier Bills</div>
-                      </div>
-                    </div>
-                  </div>
-
                   {/* Main Purchases Table Card */}
-                  <div className="card" style={{ border: '1.5px solid #D9C8D0', borderRadius: '18px', background: '#ffffff', boxShadow: '0 4px 18px -2px rgba(101, 59, 75, 0.05)' }}>
+                  <div className="card" style={{ border: '1.5px solid #D9C8D0', marginTop: '20px', borderRadius: '18px', background: '#ffffff', boxShadow: '0 4px 18px -2px rgba(101, 59, 75, 0.05)' }}>
                     <div className="card-title" style={{ flexWrap: 'wrap', gap: '0.75rem', alignItems: 'center' }}>
                       <div>
                         <div style={{ fontSize: '0.8rem', color: '#64555E', fontWeight: 500, margin: 0 }}>
@@ -16246,259 +16463,147 @@ export function App() {
                       </div>
 
                       <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
-                        {/* Status Filter Tabs */}
-                        <div style={{ display: 'flex', background: '#F5ECF0', borderRadius: '10px', padding: '3px', border: '1px solid #D9C8D0' }}>
-                          {([
-                            { id: 'ALL', label: 'All Bills' },
-                            { id: 'unpaid', label: 'Unpaid' },
-                            { id: 'partial', label: 'Part-Paid' },
-                            { id: 'paid', label: 'Paid' },
-                            { id: 'voided', label: 'Voided' },
-                          ] as const).map((st) => (
-                            <button
-                              key={st.id}
-                              type="button"
-                              style={{
-                                padding: '0.35rem 0.75rem',
-                                fontSize: '0.8rem',
-                                border: 'none',
-                                borderRadius: '7px',
-                                cursor: 'pointer',
-                                fontWeight: 700,
-                                background: purchaseStatusFilter === st.id ? '#653B4B' : 'transparent',
-                                color: purchaseStatusFilter === st.id ? '#ffffff' : '#64555E',
-                                boxShadow: purchaseStatusFilter === st.id ? '0 1px 4px rgba(101, 59, 75, 0.3)' : 'none',
-                                transition: 'all 0.18s ease',
-                              }}
-                              onClick={() => setPurchaseStatusFilter(st.id)}
-                            >
-                              {st.label}
-                            </button>
-                          ))}
-                        </div>
-
                         <input
                           type="text"
                           className="form-input"
                           style={{ width: '230px', padding: '0.45rem 0.75rem', fontSize: '0.85rem', border: '1.5px solid #D9C8D0', borderRadius: '10px', background: '#FAF6F8', color: '#2D1822' }}
                           placeholder="Search bill #, supplier, invoice #..."
                           value={purchaseSearch}
-                          onChange={(e) => setPurchaseSearch(e.target.value)}
+                          onChange={(e) => {
+                            setPurchaseSearch(e.target.value);
+                            setPurchasePage(1);
+                          }}
                         />
-
-                        <button
-                          className="btn btn-primary"
-                          style={{ background: 'linear-gradient(135deg, #7A475B 0%, #653B4B 100%)', borderColor: '#653B4B', color: '#ffffff', borderRadius: '10px', fontWeight: 700 }}
-                          onClick={() => openNewPurchaseModal()}
-                        >
-                          + Inward Goods / New Bill
-                        </button>
                       </div>
                     </div>
 
-                    <table className="data-table">
-                      <thead style={{ background: '#FAF6F8' }}>
-                        <tr>
-                          <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>Purchase # & Date</th>
-                          <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>Supplier Invoice # & Date</th>
-                          <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>Supplier / Vendor</th>
-                          <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>Status</th>
-                          <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>Taxable Amount</th>
-                          <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>GST (ITC)</th>
-                          <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>Total Amount</th>
-                          <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>Paid / Balance</th>
-                          <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {filteredPurchases.map((p) => {
-                          const isVoided = p.status === 'voided';
-                          const isPaid = !isVoided && (p.balanceMinor || 0) === 0;
-                          const isPartPaid = !isVoided && (p.paidMinor || 0) > 0 && (p.balanceMinor || 0) > 0;
-                          const isUnpaid = !isVoided && (p.paidMinor || 0) === 0;
-
-                          return (
-                            <tr key={p.id} style={{ opacity: isVoided ? 0.65 : 1 }}>
-                              <td>
-                                <div style={{ fontWeight: 700, color: isVoided ? '#94a3b8' : '#653B4B' }}>
-                                  {p.purchaseNumber || (p.billNo ? `#${p.billNo}` : `Ref: ${p.id.slice(-6)}`)}
-                                </div>
-                                <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
-                                  {p.purchaseDate || p.bdate || (p.createdAt ? new Date(p.createdAt).toISOString().slice(0, 10) : '—')}
-                                </div>
-                              </td>
-                              <td>
-                                <div style={{ fontWeight: 600 }}>{p.supplierInvoiceNumber || p.billNo || '—'}</div>
-                                <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
-                                  {p.supplierInvoiceDate || p.bdate || '—'}
-                                </div>
-                              </td>
-                              <td>
-                                <div style={{ fontWeight: 600 }}>{p.supplierName || 'Unknown Supplier'}</div>
-                                {p.supplierGstin ? (
-                                  <div className="mono" style={{ fontSize: '0.75rem', color: '#64748b' }}>
-                                    GSTIN: {p.supplierGstin}
+                    <div style={{ overflowX: 'auto', width: '100%' }}>
+                      <table className="data-table">
+                        <thead style={{ background: '#FAF6F8' }}>
+                          <tr>
+                            <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>Purchase # & Date</th>
+                            <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>Supplier Invoice # & Date</th>
+                            <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>Supplier / Vendor</th>
+                            <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>Taxable Amount</th>
+                            <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>GST (ITC)</th>
+                            <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>Total Amount</th>
+                            <th style={{ color: '#653B4B', fontWeight: 700, borderBottom: '1.5px solid #D9C8D0' }}>Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {pagedPurchases.map((p) => {
+                            const isVoided = p.status === 'voided';
+                            return (
+                              <tr key={p.id} style={{ opacity: isVoided ? 0.65 : 1 }}>
+                                <td>
+                                  <div style={{ fontWeight: 700, color: isVoided ? '#94a3b8' : '#653B4B' }}>
+                                    {p.purchaseNumber || (p.billNo ? `#${p.billNo}` : `Ref: ${p.id.slice(-6)}`)}
                                   </div>
-                                ) : (
-                                  <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>Unregistered Supplier</div>
-                                )}
-                                {p.supplierPhone && (
-                                  <div className="mono" style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
-                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}><PhoneIcon size={12} /> {p.supplierPhone}</span>
+                                  <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
+                                    {p.purchaseDate || p.bdate || (p.createdAt ? new Date(p.createdAt).toISOString().slice(0, 10) : '—')}
                                   </div>
-                                )}
-                              </td>
-                              <td>
-                                {isVoided ? (
-                                  <span
-                                    className="badge"
-                                    style={{ background: '#f8fafc', color: '#64748b', border: '1px solid #e2e8f0', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                                    title={p.voidReason ? `Voided: ${p.voidReason}` : 'Voided'}
-                                  >
-                                    <XCircleIcon size={12} /> Voided
-                                  </span>
-                                ) : isPaid ? (
-                                  <span
-                                    className="badge"
-                                    style={{ background: '#FAF6F8', color: '#522E3C', border: '1px solid #D9C8D0', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                                  >
-                                    <CheckCircleIcon size={12} /> Paid
-                                  </span>
-                                ) : isPartPaid ? (
-                                  <span
-                                    className="badge"
-                                    style={{ background: '#F5ECF0', color: '#7A475B', border: '1px solid #D9C8D0', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                                  >
-                                    <ClockIcon size={12} /> Part-Paid
-                                  </span>
-                                ) : (
-                                  <span
-                                    className="badge"
-                                    style={{ background: '#F5ECF0', color: '#653B4B', border: '1px solid #D9C8D0', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                                  >
-                                    <AlertTriangleIcon size={12} /> UNPAID
-                                  </span>
-                                )}
-                              </td>
-                              <td className="mono" style={{ color: '#2D1822' }}>{formatRupees(p.taxableMinor)}</td>
-                              <td className="mono" style={{ color: '#653B4B', fontWeight: 600 }}>
-                                {formatRupees(p.itcMinor ?? (p.cgstMinor + p.sgstMinor + p.igstMinor))}
-                              </td>
-                              <td className="mono" style={{ fontWeight: 800, color: '#2D1822' }}>
-                                {formatRupees(p.totalMinor)}
-                              </td>
-                              <td>
-                                <div className="mono" style={{ color: '#653B4B', fontSize: '0.85rem', fontWeight: 600 }}>
-                                  Paid: {formatRupees(p.paidMinor)}
-                                </div>
-                                {(p.balanceMinor || 0) > 0 && !isVoided && (
-                                  <div className="mono" style={{ color: '#522E3C', fontSize: '0.8rem', fontWeight: 700 }}>
-                                    Bal: {formatRupees(p.balanceMinor)}
+                                </td>
+                                <td>
+                                  <div style={{ fontWeight: 600 }}>{p.supplierInvoiceNumber || p.billNo || '—'}</div>
+                                  <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
+                                    {p.supplierInvoiceDate || p.bdate || '—'}
                                   </div>
-                                )}
-                              </td>
-                              <td>
-                                <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center', flexWrap: 'wrap' }}>
-                                  <button
-                                    type="button"
-                                    className="btn btn-secondary"
-                                    style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem', borderColor: '#D9C8D0', color: '#653B4B', background: '#FAF6F8' }}
-                                    onClick={() => handleViewPurchaseDetails(p.id)}
-                                  >
-                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}><EyeIcon size={13} /> View</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn btn-secondary"
-                                    style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem', borderColor: '#D9C8D0', color: '#653B4B', background: '#FAF6F8' }}
-                                    onClick={() => window.open(`/api/purchases/${p.id}/print?format=a4`, '_blank')}
-                                    title="Print A4 Purchase Document"
-                                  >
-                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}><PrinterIcon size={13} /> Print</span>
-                                  </button>
-                                  {!isVoided && (p.balanceMinor || 0) > 0 && can(user?.role as any, 'purchases.pay') && (
-                                    <button
-                                      type="button"
-                                      className="btn btn-primary"
-                                      style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem', background: '#653B4B', borderColor: '#653B4B', color: '#ffffff', borderRadius: '6px', fontWeight: 600 }}
-                                      onClick={() => {
-                                        const sup = parties.find((part) => part.id === p.supplierId);
-                                        if (sup) {
-                                          handleOpenPaySupplier(sup);
-                                        } else {
-                                          handleOpenPaySupplier({
-                                            id: p.supplierId,
-                                            name: p.supplierName || 'Supplier',
-                                            phone: p.supplierPhone,
-                                            payableMinor: p.balanceMinor,
-                                            openPurchasesCount: 1,
-                                            type: 'supplier',
-                                            creditLimitMinor: 0,
-                                          });
-                                        }
-                                      }}
-                                      title="Pay supplier balance"
-                                    >
-                                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}><CreditCardIcon size={13} /> Pay</span>
-                                    </button>
+                                </td>
+                                <td>
+                                  <div style={{ fontWeight: 600 }}>{p.supplierName || 'Direct Inward'}</div>
+                                  {p.supplierGstin ? (
+                                    <div className="mono" style={{ fontSize: '0.75rem', color: '#64748b' }}>
+                                      GSTIN: {p.supplierGstin}
+                                    </div>
+                                  ) : (
+                                    <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>
+                                      {p.supplierId ? 'Unregistered Supplier' : 'Direct Stock Inward (No Supplier)'}
+                                    </div>
                                   )}
-                                  {!isVoided && can(user?.role as any, 'purchases.void') && (
+                                  {p.supplierPhone && (
+                                    <div className="mono" style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
+                                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}><PhoneIcon size={12} /> {p.supplierPhone}</span>
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="mono" style={{ color: '#2D1822' }}>{formatRupees(p.taxableMinor)}</td>
+                                <td className="mono" style={{ color: '#653B4B', fontWeight: 600 }}>
+                                  {formatRupees(p.itcMinor ?? (p.cgstMinor + p.sgstMinor + p.igstMinor))}
+                                </td>
+                                <td className="mono" style={{ fontWeight: 800, color: '#2D1822' }}>
+                                  {formatRupees(p.totalMinor)}
+                                </td>
+                                <td>
+                                  <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center', flexWrap: 'wrap' }}>
                                     <button
                                       type="button"
                                       className="btn btn-secondary"
-                                      style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem', color: '#ef4444' }}
-                                      onClick={() => handleOpenVoidPurchase(p)}
-                                      title="Void this purchase and reverse stock inward"
+                                      style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem', borderColor: '#D9C8D0', color: '#653B4B', background: '#FAF6F8' }}
+                                      onClick={() => handleViewPurchaseDetails(p.id)}
                                     >
-                                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}><Trash2Icon size={13} /> Void</span>
+                                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}><EyeIcon size={13} /> View</span>
                                     </button>
-                                  )}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                          {filteredPurchases.length === 0 && (
+                            <tr>
+                              <td colSpan={7} style={{ textAlign: 'center', padding: '3.5rem 1.5rem', color: '#94a3b8' }}>
+                                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.75rem' }}>
+                                  <div
+                                    style={{
+                                      width: '54px',
+                                      height: '54px',
+                                      borderRadius: '14px',
+                                      background: '#F5ECF0',
+                                      color: '#653B4B',
+                                      border: '1px solid #D9C8D0',
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      boxShadow: '0 2px 8px rgba(101, 59, 75, 0.08)',
+                                    }}
+                                  >
+                                    <InboxIcon size={28} />
+                                  </div>
+                                  <div style={{ fontWeight: 700, fontSize: '1rem', color: '#2D1822' }}>
+                                    No purchase bills found matching your filter
+                                  </div>
+                                  <div style={{ fontSize: '0.825rem', color: '#64555E', maxWidth: '380px', lineHeight: 1.5 }}>
+                                    Record supplier invoices to inward products into your stock ledger and track input GST credit.
+                                  </div>
                                 </div>
                               </td>
                             </tr>
-                          );
-                        })}
-                        {filteredPurchases.length === 0 && (
-                          <tr>
-                            <td colSpan={9} style={{ textAlign: 'center', padding: '3.5rem 1.5rem', color: '#94a3b8' }}>
-                              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.75rem' }}>
-                                <div
-                                  style={{
-                                    width: '54px',
-                                    height: '54px',
-                                    borderRadius: '14px',
-                                    background: '#F5ECF0',
-                                    color: '#653B4B',
-                                    border: '1px solid #D9C8D0',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'center',
-                                    boxShadow: '0 2px 8px rgba(101, 59, 75, 0.08)',
-                                  }}
-                                >
-                                  <InboxIcon size={28} />
-                                </div>
-                                <div style={{ fontWeight: 700, fontSize: '1rem', color: '#2D1822' }}>
-                                  No purchase bills found matching your filter
-                                </div>
-                                <div style={{ fontSize: '0.825rem', color: '#64555E', maxWidth: '380px', lineHeight: 1.5 }}>
-                                  Record supplier invoices to inward products into your stock ledger and track input GST credit.
-                                </div>
-                                <button
-                                  type="button"
-                                  className="btn btn-primary"
-                                  style={{ marginTop: '0.4rem', display: 'inline-flex', alignItems: 'center', gap: '0.4rem', padding: '0.55rem 1.25rem', fontWeight: 700, background: 'linear-gradient(135deg, #7A475B 0%, #653B4B 100%)', borderColor: '#653B4B', color: '#ffffff', borderRadius: '10px' }}
-                                  onClick={() => openNewPurchaseModal()}
-                                >
-                                  <PlusIcon size={16} />
-                                  Record Your First Purchase Bill
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        )}
-                      </tbody>
-                    </table>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {totalPurchases > 0 && (
+                      <Pagination
+                        currentPage={safePurchasePage}
+                        totalItems={totalPurchases}
+                        pageSize={purchasePageLimit}
+                        onPageChange={(p) => setPurchasePage(p)}
+                        onPageSizeChange={(sz) => {
+                          setPurchasePageLimit(sz);
+                          setPurchasePage(1);
+                        }}
+                        pageSizeOptions={[7, 10, 15, 20, 25, 50, 100]}
+                        limitLabel="Limit:"
+                        itemLabel="purchases"
+                        style={{
+                          borderTop: '1.5px solid #F0E6EC',
+                          padding: '0.85rem 1.25rem',
+                          background: '#ffffff',
+                          borderBottomLeftRadius: '18px',
+                          borderBottomRightRadius: '18px',
+                        }}
+                      />
+                    )}
                   </div>
                 </div>
               );
@@ -17023,7 +17128,6 @@ export function App() {
                   'Trial Customers',
                   'Active Customers',
                   'Plan Management',
-                  'Payment Status',
                   'Subscription History',
                   'Tenant Databases',
                 ].includes(activeSettingsTab) ? (
@@ -17037,8 +17141,6 @@ export function App() {
                         ? 'active_customers'
                         : activeSettingsTab === 'Plan Management'
                         ? 'plans'
-                        : activeSettingsTab === 'Payment Status'
-                        ? 'payments'
                         : activeSettingsTab === 'Subscription History'
                         ? 'history'
                         : activeSettingsTab === 'Tenant Databases'
@@ -17052,7 +17154,6 @@ export function App() {
                         trial_customers: 'Trial Customers',
                         active_customers: 'Active Customers',
                         plans: 'Plan Management',
-                        payments: 'Payment Status',
                         history: 'Subscription History',
                         databases: 'Tenant Databases',
                       };
@@ -19335,11 +19436,11 @@ export function App() {
                 </div>
                 <div style={{ padding: '0.5rem', maxHeight: isTargetWholesale ? '75vh' : '520px', overflowY: 'auto' }}>
                   <iframe
-                    src={
+                    src={withAuthToken(
                       isTargetWholesale
                         ? `/api/invoices/${printModalInvoiceId}/print?paper=wholesale_a4`
                         : `/api/invoices/${printModalInvoiceId}/print?paper=thermal80`
-                    }
+                    )}
                     style={{ width: '100%', height: isTargetWholesale ? '680px' : '480px', border: 'none' }}
                     title={isTargetWholesale ? 'Wholesale A4 Tax Invoice' : 'Thermal Receipt'}
                   />
@@ -19348,7 +19449,7 @@ export function App() {
                   {isTargetWholesale ? (
                     <>
                       <a
-                        href={`/api/invoices/${printModalInvoiceId}/print?paper=wholesale_a4&autoprint=true`}
+                        href={withAuthToken(`/api/invoices/${printModalInvoiceId}/print?paper=wholesale_a4&autoprint=true`)}
                         target="_blank"
                         rel="noreferrer"
                         className="btn btn-primary"
@@ -19377,7 +19478,7 @@ export function App() {
                   ) : (
                     <>
                       <a
-                        href={`/api/invoices/${printModalInvoiceId}/print?paper=thermal80&autoprint=true`}
+                        href={withAuthToken(`/api/invoices/${printModalInvoiceId}/print?paper=thermal80&autoprint=true`)}
                         target="_blank"
                         rel="noreferrer"
                         className="btn btn-primary"
@@ -20094,7 +20195,7 @@ export function App() {
                   className="product-edit-split-grid"
                 >
                   {/* ── LEFT COLUMN: MEDIA & INVENTORY SETTINGS ── */}
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0 }}>
                     {/* Product Photo Studio Card */}
                     <div
                       style={{
@@ -20354,7 +20455,7 @@ export function App() {
                   </div>
 
                   {/* ── RIGHT COLUMN: PRODUCT IDENTITY & PRICING ── */}
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0 }}>
                     {/* General Information Card */}
                     <div
                       style={{
@@ -20435,8 +20536,8 @@ export function App() {
                         )}
                       </div>
 
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.85rem' }}>
-                        <div className="form-group" style={{ marginBottom: 0 }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '0.85rem' }}>
+                        <div className="form-group" style={{ marginBottom: 0, minWidth: 0 }}>
                           <label className="form-label">SKU / Item Code</label>
                           <input
                             type="text"
@@ -20487,8 +20588,8 @@ export function App() {
                         </div>
                       </div>
 
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.85rem' }}>
-                        <div className="form-group" style={{ marginBottom: 0 }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '0.85rem' }}>
+                        <div className="form-group" style={{ marginBottom: 0, minWidth: 0 }}>
                           <label className="form-label">Category</label>
                           <select
                             className="form-input"
@@ -20541,8 +20642,8 @@ export function App() {
                         Pricing &amp; Taxation
                       </div>
 
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.85rem' }}>
-                        <div className="form-group" style={{ marginBottom: 0 }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '0.85rem' }}>
+                        <div className="form-group" style={{ marginBottom: 0, minWidth: 0 }}>
                           <label className="form-label">Selling Price (₹) *</label>
                           <input
                             type="number"
@@ -20568,8 +20669,8 @@ export function App() {
                       </div>
 
                       {/* Wholesale Pricing Tier */}
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.85rem' }}>
-                        <div className="form-group" style={{ marginBottom: 0 }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '0.85rem' }}>
+                        <div className="form-group" style={{ marginBottom: 0, minWidth: 0 }}>
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.25rem' }}>
                             <label className="form-label" style={{ margin: 0 }}>Wholesale Price (₹)</label>
                             <span style={{ fontSize: '0.68rem', color: '#6366f1', fontWeight: 600, background: '#eef2ff', padding: '1px 6px', borderRadius: '4px' }}>Wholesale</span>
@@ -20597,8 +20698,8 @@ export function App() {
                         </div>
                       </div>
 
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.85rem' }}>
-                        <div className="form-group" style={{ position: 'relative', marginBottom: 0 }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '0.85rem' }}>
+                        <div className="form-group" style={{ position: 'relative', marginBottom: 0, minWidth: 0 }}>
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.25rem' }}>
                             <label className="form-label" style={{ margin: 0 }}>HSN / SAC Code</label>
                             <span style={{ fontSize: '0.72rem', color: '#38bdf8', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
@@ -20716,19 +20817,23 @@ export function App() {
                                 display: 'flex',
                                 alignItems: 'center',
                                 gap: '0.3rem',
+                                minWidth: 0,
+                                maxWidth: '100%',
                               }}
+                              title={selectedHsnDesc}
                             >
-                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              <span style={{ display: 'block', flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                 ✓ {selectedHsnDesc}
                               </span>
                             </div>
                           )}
                         </div>
 
-                        <div className="form-group" style={{ marginBottom: 0 }}>
+                        <div className="form-group" style={{ marginBottom: 0, minWidth: 0 }}>
                           <label className="form-label">GST Tax Rate</label>
                           <select
                             className="form-input"
+                            style={{ width: '100%', minWidth: 0 }}
                             value={itemFormTax}
                             onChange={(e) => setItemFormTax(e.target.value)}
                           >
@@ -22408,6 +22513,48 @@ export function App() {
                     </div>
                   </div>
 
+                  {/* Pending Non-Inventory Sales Reconciliation Banner */}
+                  {purPendingTempSales.length > 0 && (
+                    <div
+                      style={{
+                        background: '#fffbeb',
+                        border: '1.5px solid #fcd34d',
+                        borderRadius: '10px',
+                        padding: '0.7rem 0.9rem',
+                        marginBottom: '0.75rem',
+                        fontSize: '0.8rem',
+                        color: '#92400e',
+                      }}
+                    >
+                      <div style={{ fontWeight: 800, marginBottom: '0.3rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <ClockIcon size={15} />
+                        <span>
+                          {purPendingTempSales.length} Pre-Inward Non-Inventory Sale(s) Found for Invoice "{purSupplierInvoiceNumber.trim().toUpperCase()}"
+                        </span>
+                      </div>
+                      <div style={{ fontSize: '0.75rem', color: '#78350f', marginBottom: '0.35rem' }}>
+                        Saving this purchase will automatically deduct matching pre-sold quantities from inwarded stock while keeping full supplier payable &amp; ITC on billed quantities:
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                        {purPendingTempSales.map((ts) => (
+                          <span
+                            key={ts.id}
+                            style={{
+                              background: '#ffffff',
+                              border: '1px solid #f59e0b',
+                              borderRadius: '6px',
+                              padding: '2px 8px',
+                              fontSize: '0.73rem',
+                              fontWeight: 700,
+                            }}
+                          >
+                            {ts.productName}: -{Number(ts.remainingQuantity ?? ((ts.remainingQtyMilli || 0) / 1000)).toFixed(3).replace(/\.?0+$/, '')} {ts.unit || 'pcs'} ({ts.invoiceNumber})
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Bento Tile 3: Lines Table Zone */}
                   <div className="pbm-lines-card">
                     <div className="pbm-lines-header">
@@ -22428,6 +22575,15 @@ export function App() {
                           onClick={openAddItemModal}
                         >
                           <PlusIcon size={12} /> New Item
+                        </button>
+                        <button
+                          type="button"
+                          className="pbm-pill-btn"
+                          style={{ background: '#fdf2f8', color: '#db2777', borderColor: '#fbcfe8' }}
+                          onClick={() => setShowSizeRatioModal(true)}
+                          title="Break down inward order by Size Ratio (S:M:L:XL) or fabric roll metres with shrinkage/wastage %"
+                        >
+                          📏 Size-Ratio / Fabric Inward
                         </button>
                         <button
                           type="button"
@@ -22889,14 +23045,14 @@ export function App() {
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  onClick={() => window.open(`/api/purchases/${purchaseSuccess.purchase.id}/print?format=a4`, '_blank')}
+                  onClick={() => window.open(withAuthToken(`/api/purchases/${purchaseSuccess.purchase.id}/print?format=a4`), '_blank')}
                 >
                   📄 Print A4
                 </button>
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  onClick={() => window.open(`/api/purchases/${purchaseSuccess.purchase.id}/print?format=thermal`, '_blank')}
+                  onClick={() => window.open(withAuthToken(`/api/purchases/${purchaseSuccess.purchase.id}/print?format=thermal`), '_blank')}
                 >
                   🧾 Print Thermal
                 </button>
@@ -23197,14 +23353,14 @@ export function App() {
                     <button
                       type="button"
                       className="btn btn-secondary"
-                      onClick={() => window.open(`/api/purchases/${pur.id}/print?format=a4`, '_blank')}
+                      onClick={() => window.open(withAuthToken(`/api/purchases/${pur.id}/print?format=a4`), '_blank')}
                     >
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}><PrinterIcon size={14} /> Print A4</span>
                     </button>
                     <button
                       type="button"
                       className="btn btn-secondary"
-                      onClick={() => window.open(`/api/purchases/${pur.id}/print?format=thermal`, '_blank')}
+                      onClick={() => window.open(withAuthToken(`/api/purchases/${pur.id}/print?format=thermal`), '_blank')}
                     >
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}><PrinterIcon size={14} /> Print Thermal</span>
                     </button>
@@ -24032,7 +24188,7 @@ export function App() {
                   {/* Print Options */}
                   <div className="checkout-action-links">
                     <a
-                      href={`/api/invoices/${checkoutSuccess.invoiceId}/print?paper=thermal80&autoprint=true`}
+                      href={withAuthToken(`/api/invoices/${checkoutSuccess.invoiceId}/print?paper=thermal80&autoprint=true`)}
                       target="_blank"
                       rel="noreferrer"
                       className="btn btn-secondary checkout-action-btn"
@@ -24832,7 +24988,7 @@ export function App() {
                     type="button"
                     className="btn btn-secondary"
                     onClick={() => {
-                      const w = window.open(`/api/payments/${receiptSuccessPayment.id}/receipt?format=thermal80`, '_blank', 'width=420,height=600');
+                      const w = window.open(withAuthToken(`/api/payments/${receiptSuccessPayment.id}/receipt?format=thermal80`), '_blank', 'width=420,height=600');
                       if (w) w.focus();
                     }}
                     style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.4rem', padding: '0.55rem' }}
@@ -24844,7 +25000,7 @@ export function App() {
                     type="button"
                     className="btn btn-secondary"
                     onClick={() => {
-                      const w = window.open(`/api/payments/${receiptSuccessPayment.id}/receipt?format=a4`, '_blank');
+                      const w = window.open(withAuthToken(`/api/payments/${receiptSuccessPayment.id}/receipt?format=a4`), '_blank');
                       if (w) w.focus();
                     }}
                     style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.4rem', padding: '0.55rem' }}
@@ -25128,7 +25284,7 @@ export function App() {
                       const params = new URLSearchParams();
                       if (ledgerFromDate) params.append('from', ledgerFromDate);
                       if (ledgerToDate) params.append('to', ledgerToDate);
-                      const w = window.open(`/api/parties/${ledgerCustomer.id}/statement?${params.toString()}`, '_blank');
+                      const w = window.open(withAuthToken(`/api/parties/${ledgerCustomer.id}/statement?${params.toString()}`), '_blank');
                       if (w) w.focus();
                     }}
                     style={{ display: 'flex', alignItems: 'center', gap: '0.3rem', padding: '0.4rem 0.75rem', fontSize: '0.82rem' }}
@@ -25730,7 +25886,7 @@ export function App() {
 
                                     <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
                                       <a
-                                        href={`/api/credit-notes/${cn.id}/print?paper=thermal80&autoprint=true`}
+                                        href={withAuthToken(`/api/credit-notes/${cn.id}/print?paper=thermal80&autoprint=true`)}
                                         target="_blank"
                                         rel="noreferrer"
                                         style={{
@@ -25750,7 +25906,7 @@ export function App() {
                                         🖨️ Thermal
                                       </a>
                                       <a
-                                        href={`/api/credit-notes/${cn.id}/print?paper=a4`}
+                                        href={withAuthToken(`/api/credit-notes/${cn.id}/print?paper=a4`)}
                                         target="_blank"
                                         rel="noreferrer"
                                         style={{
@@ -26553,7 +26709,7 @@ export function App() {
                 {/* Action Buttons */}
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.65rem', marginBottom: '0.75rem' }}>
                   <a
-                    href={`/api/credit-notes/${creditNoteSuccess.creditNoteId}/print?paper=thermal80&autoprint=true`}
+                    href={withAuthToken(`/api/credit-notes/${creditNoteSuccess.creditNoteId}/print?paper=thermal80&autoprint=true`)}
                     target="_blank"
                     rel="noreferrer"
                     style={{
@@ -26571,7 +26727,7 @@ export function App() {
                     🖨️ Thermal 80mm
                   </a>
                   <a
-                    href={`/api/credit-notes/${creditNoteSuccess.creditNoteId}/print?paper=thermal58&autoprint=true`}
+                    href={withAuthToken(`/api/credit-notes/${creditNoteSuccess.creditNoteId}/print?paper=thermal58&autoprint=true`)}
                     target="_blank"
                     rel="noreferrer"
                     style={{
@@ -26591,7 +26747,7 @@ export function App() {
                 </div>
 
                 <a
-                  href={`/api/credit-notes/${creditNoteSuccess.creditNoteId}/print?paper=a4`}
+                  href={withAuthToken(`/api/credit-notes/${creditNoteSuccess.creditNoteId}/print?paper=a4`)}
                   target="_blank"
                   rel="noreferrer"
                   style={{
@@ -27084,15 +27240,44 @@ export function App() {
           onAdd={handleAddTemporaryProducts}
         />
 
+        {/* Textile Size-Ratio & Fabric Purchase Inward Modal */}
+        <SizeRatioInwardModal
+          isOpen={showSizeRatioModal}
+          onClose={() => setShowSizeRatioModal(false)}
+          items={items}
+          onAddLinesToPurchase={handleAddRatioLinesToPurchase}
+        />
+
         {/* LATE SALE ENTRY MODAL */}
         <LateSaleModal
           isOpen={showLateSaleModal}
-          initialDate={lateSaleMode?.businessDate}
           onClose={() => setShowLateSaleModal(false)}
-          onConfirm={(businessDate, reason) => {
-            setLateSaleMode({ active: true, businessDate, reason });
-            showToast(`Late Sale Mode enabled for ${businessDate}.`);
-          }}
+          onStartLateSale={handleStartLateSale}
+          branchId={activeBranch?.id || user?.branchId || undefined}
+          formatRupees={formatRupees}
+          initialBusinessDate={lateSaleInitialDate}
+        />
+
+        {/* LATE SALE CONFIRMATION MODAL */}
+        <LateSaleConfirmModal
+          isOpen={showLateSaleConfirmModal}
+          onClose={() => setShowLateSaleConfirmModal(false)}
+          onConfirm={() => handleCheckout(false, true)}
+          isSaving={isCheckingOut}
+          businessDate={lateSaleMode?.businessDate || ''}
+          reason={lateSaleMode?.reason || ''}
+          customerName={parties.find((p) => p.id === selectedPartyId)?.name || quickCustomerName || 'Walk-in Customer'}
+          customerPhone={parties.find((p) => p.id === selectedPartyId)?.phone || customerSearch || undefined}
+          items={cart.map((c) => ({
+            name: c.item.name,
+            variantSize: (c.item as any)?.custom?.size || undefined,
+            variantColour: (c.item as any)?.custom?.colour || undefined,
+            qty: c.qty,
+            priceMinor: c.item.priceMinor,
+            totalMinor: Math.round(c.item.priceMinor * c.qty),
+          }))}
+          totalMinor={cartTotalMinor}
+          paymentMethod={selectedPayMode}
         />
 
         {/* Super Admin & Store Manager Logout Confirmation Dialog */}

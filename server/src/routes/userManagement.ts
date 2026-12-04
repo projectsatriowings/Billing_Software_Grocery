@@ -7,6 +7,7 @@ import { j, type DB } from '../db/index.ts';
 import { removeUserFromDirectory, syncUserToDirectory } from '../db/tenantManager.ts';
 import { enqueueUserEmail, sendTestEmail, getOwnerEmailForTenant, enqueueDeletionAlertEmail } from '../services/mailer.ts';
 import { ensureDedicatedCounters } from './branches.ts';
+import { resolveWriteBranchId } from '../branchScope.ts';
 
 /**
  * Super Admin check: only 'owner' or 'super_admin' roles have access.
@@ -1068,7 +1069,8 @@ export function registerUserManagement(r: Router) {
 
     const name = V.str(b.name, 'Counter name', { required: true, max: 80 }).trim();
     const code = V.str(b.code, 'Counter code', { required: true, max: 30 }).trim().toUpperCase();
-    const branchId = V.str(b.branchId, 'Branch ID', { required: true });
+    const branchId = await resolveWriteBranchId(ctx, b.branchId ?? b.branch_id);
+    if (!branchId) throw bad('Branch ID is required', 'BRANCH_REQUIRED');
     const loginUsername = b.loginUsername ? String(b.loginUsername).trim().toLowerCase() : null;
 
     const branch = await ctx.db.one('SELECT id FROM branches WHERE id = ? AND tenant_id = ?', [branchId, tenantId]);

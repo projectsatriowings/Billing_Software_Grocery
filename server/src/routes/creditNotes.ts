@@ -638,29 +638,100 @@ export function registerCreditNotes(r: Router) {
           ],
         );
 
-        // Stock moves:
-        // - Resellable: Added to available inventory ('MAIN' / branch)
-        // - Damaged: Placed into 'DAMAGED' inventory
-        // - Defective: Placed into 'DEFECTIVE' inventory
-        // Available stock query filters out DAMAGED and DEFECTIVE so non-resellable is never counted as available
+        // Stock moves & Damaged Stock triage:
+        // - Resellable: Inward to sellable stock (location = origInv.location || 'MAIN')
+        // - Damaged / Defective: Does NOT enter sellable stock; automatically quarantined into damaged_stock table!
         if (cl.itemId) {
-          const moveLocation = cl.condition === 'damaged' ? 'DAMAGED' : cl.condition === 'defective' ? 'DEFECTIVE' : (origInv.location || 'MAIN');
-          await q.exec(
-            `INSERT INTO stock_moves (
-              id, tenant_id, branch_id, item_id, location, qty_milli, kind, ref_type, ref_id, user_id, reason, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'return', 'credit_note', ?, ?, ?, NOW())`,
-            [
-              newId('sm'),
-              tenantId,
-              cnBranchId,
-              cl.itemId,
-              moveLocation,
-              cl.returnQtyMilli,
-              cnId,
-              ctx.user!.id,
-              `${cl.reason}${cl.remarks ? ' - ' + cl.remarks : ''} [${cl.condition || 'resellable'}]`,
-            ],
-          );
+          const isDamagedOrDefective = cl.condition === 'damaged' || cl.condition === 'defective' || !cl.restock;
+
+          if (!isDamagedOrDefective) {
+            const moveLocation = origInv.location || 'MAIN';
+            await q.exec(
+              `INSERT INTO stock_moves (
+                id, tenant_id, branch_id, item_id, location, qty_milli, kind, ref_type, ref_id, user_id, reason, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, 'return', 'credit_note', ?, ?, ?, NOW())`,
+              [
+                newId('sm'),
+                tenantId,
+                cnBranchId,
+                cl.itemId,
+                moveLocation,
+                cl.returnQtyMilli,
+                cnId,
+                ctx.user!.id,
+                `${cl.reason}${cl.remarks ? ' - ' + cl.remarks : ''} [resellable]`,
+              ],
+            );
+          } else {
+            const seriesRow = await q.one<any>(
+              `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
+               VALUES (?, ?, 'DMG', 2)
+               ON CONFLICT (tenant_id, branch_id, series) DO UPDATE SET next_no = number_series.next_no + 1
+               RETURNING (next_no - 1) AS assigned_no`,
+              [tenantId, cnBranchId],
+            );
+            const dmgSeqNo = Number(seriesRow?.assignedNo ?? seriesRow?.assigned_no ?? 1);
+            const damageNumber = `DMG-${1000 + dmgSeqNo}`;
+            const damageId = newId('dmg');
+
+            const itemDetails = await q.one<any>(
+              `SELECT id, name, sku, barcode, category, unit, price_minor, cost_minor, preferred_supplier_id, custom
+               FROM items WHERE id = ? AND tenant_id = ?`,
+              [cl.itemId, tenantId],
+            );
+            let customObj: Record<string, any> = {};
+            try {
+              customObj = typeof itemDetails?.custom === 'string'
+                ? JSON.parse(itemDetails.custom || '{}')
+                : (itemDetails?.custom || {});
+            } catch {
+              customObj = {};
+            }
+
+            const classification = cl.condition === 'defective' ? 'DEFECTIVE' : 'DAMAGED';
+
+            await q.exec(
+              `INSERT INTO damaged_stock (
+                id, tenant_id, branch_id, damage_number, item_id, item_name,
+                category, sku, barcode, qty_milli, unit, cost_price_minor, selling_price_minor,
+                size, colour, design, fabric_type, supplier_id,
+                damage_date, damage_reason, custom_reason, notes,
+                status, classification, reported_by, created_at, updated_at
+              ) VALUES (
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                CURRENT_DATE, ?, ?, ?,
+                ?, ?, ?, now(), now()
+              )`,
+              [
+                damageId,
+                tenantId,
+                cnBranchId,
+                damageNumber,
+                cl.itemId,
+                itemDetails?.name || cl.name || 'Textile Product',
+                itemDetails?.category || null,
+                itemDetails?.sku || null,
+                itemDetails?.barcode || null,
+                cl.returnQtyMilli,
+                itemDetails?.unit || cl.unit || 'pcs',
+                costMinor || Number(itemDetails?.costMinor ?? itemDetails?.cost_minor ?? 0),
+                cl.priceMinor || Number(itemDetails?.priceMinor ?? itemDetails?.price_minor ?? 0),
+                customObj.size || null,
+                customObj.colour || null,
+                customObj.design || null,
+                customObj.fabricType || null,
+                itemDetails?.preferredSupplierId ?? itemDetails?.preferred_supplier_id ?? null,
+                cl.reason || 'Customer Return (Damaged)',
+                cl.remarks || null,
+                `Customer Return from Credit Note ${assignedNumber} (Orig Invoice: ${origInv.number})`,
+                classification,
+                classification,
+                ctx.user!.id,
+              ],
+            );
+          }
         }
       }
 

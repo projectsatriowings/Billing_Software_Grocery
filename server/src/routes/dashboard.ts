@@ -1,6 +1,7 @@
 import { requireFeature, requireUser } from '../auth.ts';
 import { bad, type Router } from '../http.ts';
 import { computeShiftFinancials } from './shifts.ts';
+import { isMultiBranchEnabled } from '../branchScope.ts';
 
 /** Helper to format YYYY-MM-DD in shop timezone */
 function getShopDateYMD(date: Date, timezone: string): string {
@@ -133,13 +134,18 @@ export function registerDashboard(r: Router) {
       ''
     ).trim();
 
-    const isSuperAdmin = userRole === 'owner' || (userRole as string) === 'admin' || String(userRole).toUpperCase() === 'SUPER_ADMIN';
+    const multiBranch = await isMultiBranchEnabled(ctx);
+    const isSuperAdmin =
+      !multiBranch ||
+      userRole === 'owner' ||
+      (userRole as string) === 'admin' ||
+      String(userRole).toUpperCase() === 'SUPER_ADMIN';
 
     // 1. Fetch authorized branches and timezone concurrently
     let branchWhereClause = 'WHERE b.tenant_id = ?';
     const branchQueryParams: unknown[] = [tenantId];
 
-    if (!isSuperAdmin) {
+    if (multiBranch && !isSuperAdmin) {
       const userBranchId = ctx.user!.branchId;
       if (!userBranchId) {
         throw bad("Your account isn't linked to a branch. Contact your admin.", 'NO_BRANCH');
@@ -164,7 +170,7 @@ export function registerDashboard(r: Router) {
 
     const tz = tenantRow?.timezone || 'Asia/Kolkata';
 
-    if (!isSuperAdmin && branchRows.length === 0) {
+    if (multiBranch && !isSuperAdmin && branchRows.length === 0) {
       throw bad("Your account isn't linked to a branch. Contact your admin.", 'NO_BRANCH');
     }
 
@@ -175,7 +181,7 @@ export function registerDashboard(r: Router) {
         : '';
 
     // Enforce role permission for 'all'
-    if (!isSuperAdmin && requestedBranchParam.toLowerCase() === 'all') {
+    if (multiBranch && !isSuperAdmin && requestedBranchParam.toLowerCase() === 'all') {
       throw bad('Unauthorized branch access. Only super admins can view overall data across all branches.', 'FORBIDDEN');
     }
 
@@ -192,7 +198,16 @@ export function registerDashboard(r: Router) {
     let isAllBranches = false;
     let activeBranch: any = null;
 
-    if (isSuperAdmin) {
+    if (!multiBranch) {
+      isAllBranches = true;
+      const allCounters = Array.from(new Set(branchRows.flatMap((b: any) => parseCounters(b.counters))));
+      activeBranch = {
+        id: 'all',
+        code: 'all',
+        name: branchRows[0]?.name || 'Main Store',
+        counters: allCounters.length > 0 ? allCounters : ['COUNTER-1'],
+      };
+    } else if (isSuperAdmin) {
       if (requestedBranchParam.toLowerCase() === 'all') {
         isAllBranches = true;
         const allCounters = Array.from(new Set(branchRows.flatMap((b: any) => parseCounters(b.counters))));
@@ -410,6 +425,7 @@ export function registerDashboard(r: Router) {
       compWholesaleSalesRes,
       wholesaleTopItemsRows,
       wholesalePaymentRows,
+      todayWholesaleCogsRes,
     ] = await Promise.all([
       // 1. Today sales (Retail Only)
       ctx.db.one<any>(
@@ -771,26 +787,25 @@ export function registerDashboard(r: Router) {
         [tenantId, todayYMD, tz, todayYMD, ...invBranchParams],
       ),
 
-      // 13. Wholesale Today Sales Analysis (B2B Tax Invoices only)
+      // 13. Wholesale Today Sales Analysis (Strictly isolated wholesale_invoices table)
       ctx.db.one<any>(
         `SELECT
-          COUNT(DISTINCT CASE WHEN i.kind = 'sale' THEN i.id END)::int AS invoices_count,
-          COALESCE(SUM(CASE WHEN i.kind = 'sale' THEN i.total_minor ELSE 0 END), 0)::bigint AS gross_sales,
-          COALESCE(SUM(CASE WHEN i.kind = 'credit_note' THEN i.total_minor ELSE 0 END), 0)::bigint AS returns_total,
-          COALESCE(SUM(CASE WHEN i.kind = 'sale' THEN i.total_minor WHEN i.kind = 'credit_note' THEN -i.total_minor ELSE 0 END), 0)::bigint AS total_sales,
-          COALESCE(SUM(CASE WHEN i.kind = 'sale' THEN i.taxable_minor WHEN i.kind = 'credit_note' THEN -i.taxable_minor ELSE 0 END), 0)::bigint AS taxable_amount,
-          COALESCE(SUM(CASE WHEN i.kind = 'sale' THEN i.cgst_minor WHEN i.kind = 'credit_note' THEN -i.cgst_minor ELSE 0 END), 0)::bigint AS cgst_amount,
-          COALESCE(SUM(CASE WHEN i.kind = 'sale' THEN i.sgst_minor WHEN i.kind = 'credit_note' THEN -i.sgst_minor ELSE 0 END), 0)::bigint AS sgst_amount,
-          COALESCE(SUM(CASE WHEN i.kind = 'sale' THEN i.igst_minor WHEN i.kind = 'credit_note' THEN -i.igst_minor ELSE 0 END), 0)::bigint AS igst_amount,
-          COALESCE(SUM(CASE WHEN i.kind = 'sale' THEN i.balance_minor ELSE 0 END), 0)::bigint AS outstanding_credit,
-          COALESCE(SUM(CASE WHEN i.kind = 'sale' THEN i.paid_minor ELSE 0 END), 0)::bigint AS paid_amount
-         FROM invoices i
-         WHERE i.tenant_id = ?
-           AND (i.bdate = ? OR (i.created_at AT TIME ZONE ?)::date = ?::date)
-           AND i.status = 'posted'
-           AND i.kind IN ('sale', 'credit_note')
-           AND ${WHOLESALE_CONDITION}
-           ${invBranchClause}`,
+          COUNT(DISTINCT CASE WHEN wi.kind = 'sale' THEN wi.id END)::int AS invoices_count,
+          COALESCE(SUM(CASE WHEN wi.kind = 'sale' THEN wi.total_minor ELSE 0 END), 0)::bigint AS gross_sales,
+          COALESCE(SUM(CASE WHEN wi.kind = 'credit_note' THEN wi.total_minor ELSE 0 END), 0)::bigint AS returns_total,
+          COALESCE(SUM(CASE WHEN wi.kind = 'sale' THEN wi.total_minor WHEN wi.kind = 'credit_note' THEN -wi.total_minor ELSE 0 END), 0)::bigint AS total_sales,
+          COALESCE(SUM(CASE WHEN wi.kind = 'sale' THEN wi.taxable_minor WHEN wi.kind = 'credit_note' THEN -wi.taxable_minor ELSE 0 END), 0)::bigint AS taxable_amount,
+          COALESCE(SUM(CASE WHEN wi.kind = 'sale' THEN wi.cgst_minor WHEN wi.kind = 'credit_note' THEN -wi.cgst_minor ELSE 0 END), 0)::bigint AS cgst_amount,
+          COALESCE(SUM(CASE WHEN wi.kind = 'sale' THEN wi.sgst_minor WHEN wi.kind = 'credit_note' THEN -wi.sgst_minor ELSE 0 END), 0)::bigint AS sgst_amount,
+          COALESCE(SUM(CASE WHEN wi.kind = 'sale' THEN wi.igst_minor WHEN wi.kind = 'credit_note' THEN -wi.igst_minor ELSE 0 END), 0)::bigint AS igst_amount,
+          COALESCE(SUM(CASE WHEN wi.kind = 'sale' THEN wi.balance_minor ELSE 0 END), 0)::bigint AS outstanding_credit,
+          COALESCE(SUM(CASE WHEN wi.kind = 'sale' THEN wi.paid_minor ELSE 0 END), 0)::bigint AS paid_amount
+         FROM wholesale_invoices wi
+         WHERE wi.tenant_id = ?
+           AND (wi.bdate = ? OR (wi.created_at AT TIME ZONE ?)::date = ?::date)
+           AND wi.status = 'posted'
+           AND wi.kind IN ('sale', 'credit_note')
+           ${invBranchClause.replace(/i\.branch_id/g, 'wi.branch_id')}`,
         [tenantId, todayYMD, tz, todayYMD, ...invBranchParams],
       ),
 
@@ -799,92 +814,111 @@ export function registerDashboard(r: Router) {
         `SELECT
           COALESCE(SUM(
             CASE
-              WHEN i.kind = 'sale' THEN il.qty_milli / 1000
-              WHEN i.kind = 'credit_note' THEN -(il.qty_milli / 1000)
+              WHEN wi.kind = 'sale' THEN wil.qty_milli / 1000
+              WHEN wi.kind = 'credit_note' THEN -(wil.qty_milli / 1000)
               ELSE 0
             END
           ), 0)::bigint AS total_units,
-          COUNT(DISTINCT il.item_id)::int AS distinct_products
-         FROM invoice_lines il
-         JOIN invoices i ON i.id = il.invoice_id
-         WHERE i.tenant_id = ?
-           AND (i.bdate = ? OR (i.created_at AT TIME ZONE ?)::date = ?::date)
-           AND i.status = 'posted'
-           AND i.kind IN ('sale', 'credit_note')
-           AND ${WHOLESALE_CONDITION}
-           ${invBranchClause}`,
+          COUNT(DISTINCT wil.item_id)::int AS distinct_products
+         FROM wholesale_invoice_lines wil
+         JOIN wholesale_invoices wi ON wi.id = wil.wholesale_invoice_id
+         WHERE wi.tenant_id = ?
+           AND (wi.bdate = ? OR (wi.created_at AT TIME ZONE ?)::date = ?::date)
+           AND wi.status = 'posted'
+           AND wi.kind IN ('sale', 'credit_note')
+           ${invBranchClause.replace(/i\.branch_id/g, 'wi.branch_id')}`,
         [tenantId, todayYMD, tz, todayYMD, ...invBranchParams],
       ),
 
       // 15. Wholesale Comparison Sales (yesterday)
       ctx.db.one<any>(
         `SELECT
-          COUNT(DISTINCT CASE WHEN i.kind = 'sale' THEN i.id END)::int AS invoices_count,
-          COALESCE(SUM(CASE WHEN i.kind = 'sale' THEN i.total_minor WHEN i.kind = 'credit_note' THEN -i.total_minor ELSE 0 END), 0)::bigint AS total_sales
-         FROM invoices i
-         WHERE i.tenant_id = ?
-           AND (i.bdate = ? OR (i.created_at AT TIME ZONE ?)::date = ?::date)
-           AND i.status = 'posted'
-           AND i.kind IN ('sale', 'credit_note')
-           AND i.created_at <= ?
-           AND ${WHOLESALE_CONDITION}
-           ${invBranchClause}`,
+          COUNT(DISTINCT CASE WHEN wi.kind = 'sale' THEN wi.id END)::int AS invoices_count,
+          COALESCE(SUM(CASE WHEN wi.kind = 'sale' THEN wi.total_minor WHEN wi.kind = 'credit_note' THEN -wi.total_minor ELSE 0 END), 0)::bigint AS total_sales
+         FROM wholesale_invoices wi
+         WHERE wi.tenant_id = ?
+           AND (wi.bdate = ? OR (wi.created_at AT TIME ZONE ?)::date = ?::date)
+           AND wi.status = 'posted'
+           AND wi.kind IN ('sale', 'credit_note')
+           AND wi.created_at <= ?
+           ${invBranchClause.replace(/i\.branch_id/g, 'wi.branch_id')}`,
         [tenantId, compDateYMD, tz, compDateYMD, compCutoff.toISOString(), ...invBranchParams],
       ),
 
       // 16. Wholesale Top 5 Items
       ctx.db.query<any>(
         `SELECT
-          COALESCE(it.id, il.item_id) AS item_id,
-          COALESCE(it.name, il.name, 'Wholesale Product') AS name,
-          COALESCE(it.unit, il.unit, 'pcs') AS unit,
+          COALESCE(it.id, wil.item_id) AS item_id,
+          COALESCE(it.name, wil.name, 'Wholesale Product') AS name,
+          COALESCE(it.unit, wil.unit, 'pcs') AS unit,
           COALESCE(SUM(
             CASE
-              WHEN i.kind = 'sale' THEN il.qty_milli
-              WHEN i.kind = 'credit_note' THEN -il.qty_milli
+              WHEN wi.kind = 'sale' THEN wil.qty_milli
+              WHEN wi.kind = 'credit_note' THEN -wil.qty_milli
               ELSE 0
             END
           ), 0)::bigint AS qty_milli,
           COALESCE(SUM(
             CASE
-              WHEN i.kind = 'sale' THEN il.total_minor
-              WHEN i.kind = 'credit_note' THEN -il.total_minor
+              WHEN wi.kind = 'sale' THEN wil.total_minor
+              WHEN wi.kind = 'credit_note' THEN -wil.total_minor
               ELSE 0
             END
           ), 0)::bigint AS sales_minor
-         FROM invoice_lines il
-         JOIN invoices i ON i.id = il.invoice_id
-         LEFT JOIN items it ON it.id = il.item_id AND it.tenant_id = il.tenant_id
-         WHERE i.tenant_id = ?
-           AND (i.bdate = ? OR (i.created_at AT TIME ZONE ?)::date = ?::date)
-           AND i.status = 'posted'
-           AND i.kind IN ('sale', 'credit_note')
-           AND ${WHOLESALE_CONDITION}
-           ${invBranchClause}
-         GROUP BY COALESCE(it.id, il.item_id), COALESCE(it.name, il.name, 'Wholesale Product'), COALESCE(it.unit, il.unit, 'pcs')
-         HAVING SUM(CASE WHEN i.kind = 'sale' THEN il.total_minor WHEN i.kind = 'credit_note' THEN -il.total_minor ELSE 0 END) > 0
+         FROM wholesale_invoice_lines wil
+         JOIN wholesale_invoices wi ON wi.id = wil.wholesale_invoice_id
+         LEFT JOIN items it ON it.id = wil.item_id AND it.tenant_id = wil.tenant_id
+         WHERE wi.tenant_id = ?
+           AND (wi.bdate = ? OR (wi.created_at AT TIME ZONE ?)::date = ?::date)
+           AND wi.status = 'posted'
+           AND wi.kind IN ('sale', 'credit_note')
+           ${invBranchClause.replace(/i\.branch_id/g, 'wi.branch_id')}
+         GROUP BY COALESCE(it.id, wil.item_id), COALESCE(it.name, wil.name, 'Wholesale Product'), COALESCE(it.unit, wil.unit, 'pcs')
+         HAVING SUM(CASE WHEN wi.kind = 'sale' THEN wil.total_minor WHEN wi.kind = 'credit_note' THEN -wil.total_minor ELSE 0 END) > 0
          ORDER BY sales_minor DESC
          LIMIT 5`,
         [tenantId, todayYMD, tz, todayYMD, ...invBranchParams],
       ),
 
-      // 17. Wholesale Payment modes breakdown
+      // 17. Wholesale Payment modes breakdown (wholesale_payments table)
       ctx.db.query<any>(
         `SELECT
-          LOWER(COALESCE(p.mode, p.method, 'bank')) AS mode,
-          COALESCE(SUM(p.amount_minor), 0)::bigint AS total_minor
-         FROM payments p
-         JOIN invoices i ON i.id = p.invoice_id
-         WHERE p.tenant_id = ?
-           AND (p.status IS NULL OR p.status = 'posted')
-           AND COALESCE(p.kind, 'receipt') = 'receipt'
-           AND (i.bdate = ? OR (i.created_at AT TIME ZONE ?)::date = ?::date)
-           AND i.status = 'posted'
-           AND ${WHOLESALE_CONDITION}
-           ${payBranchClause}
-         GROUP BY LOWER(COALESCE(p.mode, p.method, 'bank'))`,
+          LOWER(COALESCE(wp.method, 'bank')) AS mode,
+          COALESCE(SUM(wp.amount_minor), 0)::bigint AS total_minor
+         FROM wholesale_payments wp
+         JOIN wholesale_invoices wi ON wi.id = wp.wholesale_invoice_id
+         WHERE wp.tenant_id = ?
+           AND wp.status = 'posted'
+           AND wp.kind = 'receipt'
+           AND (wp.bdate = ? OR (wp.payment_date AT TIME ZONE ?)::date = ?::date)
+           AND wi.status = 'posted'
+           ${payBranchClause.replace(/p\.branch_id/g, 'wp.branch_id')}
+         GROUP BY LOWER(COALESCE(wp.method, 'bank'))`,
         [tenantId, todayYMD, tz, todayYMD, ...payBranchParams],
       ),
+
+      // 18. Wholesale COGS & Profit Today (using actual line cost snapshot with catalog fallback)
+      isOwnerOrManager
+        ? ctx.db.one<any>(
+            `SELECT
+              COALESCE(SUM(
+                CASE
+                  WHEN wi.kind = 'sale' THEN ROUND((wil.qty_milli::numeric * COALESCE(NULLIF(wil.cost_minor, 0), it.cost_minor, 0)::numeric) / 1000.0)::bigint
+                  WHEN wi.kind = 'credit_note' THEN -ROUND((wil.qty_milli::numeric * COALESCE(NULLIF(wil.cost_minor, 0), it.cost_minor, 0)::numeric) / 1000.0)::bigint
+                  ELSE 0
+                END
+              ), 0)::bigint AS cogs
+             FROM wholesale_invoice_lines wil
+             JOIN wholesale_invoices wi ON wi.id = wil.wholesale_invoice_id
+             LEFT JOIN items it ON it.id = wil.item_id AND it.tenant_id = wil.tenant_id
+             WHERE wi.tenant_id = ?
+               AND (wi.bdate = ? OR (wi.created_at AT TIME ZONE ?)::date = ?::date)
+               AND wi.status = 'posted'
+               AND wi.kind IN ('sale', 'credit_note')
+               ${invBranchClause.replace(/i\.branch_id/g, 'wi.branch_id')}`,
+            [tenantId, todayYMD, tz, todayYMD, ...invBranchParams],
+          )
+        : Promise.resolve(null),
     ]);
 
     // Active shift resolution
@@ -1373,6 +1407,9 @@ export function registerDashboard(r: Router) {
     const wsPaidMinor = Math.max(0, Number(todayWholesaleSalesRes?.paidAmount ?? todayWholesaleSalesRes?.paid_amount ?? 0));
     const wsTotalUnitsSold = Math.max(0, Number(todayWholesaleItemsRes?.totalUnits ?? todayWholesaleItemsRes?.total_units ?? 0));
     const wsDistinctProducts = Number(todayWholesaleItemsRes?.distinctProducts ?? todayWholesaleItemsRes?.distinct_products ?? 0);
+    const wsCogsMinor = isOwnerOrManager && todayWholesaleCogsRes ? Number(todayWholesaleCogsRes?.cogs ?? 0) : 0;
+    const wsProfitMinor = isOwnerOrManager ? Math.max(0, wsTotalSalesMinor - wsCogsMinor) : 0;
+    const wsMarginPct = wsTotalSalesMinor > 0 ? Number(((wsProfitMinor / wsTotalSalesMinor) * 100).toFixed(1)) : 0;
 
     const compWsTotalSalesMinor = Math.max(0, Number(compWholesaleSalesRes?.totalSales ?? compWholesaleSalesRes?.total_sales ?? 0));
     const compWsInvoicesCount = Number(compWholesaleSalesRes?.invoicesCount ?? compWholesaleSalesRes?.invoices_count ?? 0);
@@ -1534,6 +1571,10 @@ export function registerDashboard(r: Router) {
         totalGstMinor: wsTotalGstMinor,
         outstandingCreditMinor: wsOutstandingCreditMinor,
         paidMinor: wsPaidMinor,
+        profitMinor: wsProfitMinor,
+        cogsMinor: wsCogsMinor,
+        marginPct: wsMarginPct,
+        profitVisible: isOwnerOrManager,
         compTotalSalesMinor: compWsTotalSalesMinor,
         compInvoicesCount: compWsInvoicesCount,
         salesChangePct: wsSalesChangePct,

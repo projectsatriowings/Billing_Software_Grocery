@@ -76,7 +76,7 @@ export const PLAN_FEATURES: PlanFeatureMeta[] = [
     label: 'Barcode Management',
     description: 'Generate barcodes, print single labels, bulk barcode printing, and multi-barcode linking',
     category: 'Inventory',
-    recommendedPlan: 'PRO',
+    recommendedPlan: 'STANDARD',
   },
   {
     key: 'photo_to_excel',
@@ -455,7 +455,7 @@ export const DEFAULT_PLAN_FEATURES_BY_CODE: Record<'STANDARD' | 'PRO' | 'PREMIUM
     dashboard: true,
     pos: true,
     items: true,
-    barcode_management: false,
+    barcode_management: true,
     photo_to_excel: false,
     phone_scanner: false,
     pos_camera: false,
@@ -567,6 +567,9 @@ export const MODULE_TO_FEATURE: Record<string, FeatureKey> = {
   'day-closing': 'pos',
   notifications: 'dashboard',
   wholesale: 'wholesale',
+  'wholesale.billing': 'wholesale',
+  'wholesale.invoices': 'wholesale',
+  'wholesale.sales_analysis': 'wholesale',
   items: 'items',
   categories: 'items',
   inventory: 'inventory',
@@ -602,6 +605,8 @@ export const TAB_TO_FEATURE: Record<string, FeatureKey> = {
   shifts: 'pos',
   'recent-bills': 'pos',
   wholesale: 'wholesale',
+  'wholesale-invoices': 'wholesale',
+  'wholesale-sales-analysis': 'wholesale',
   notifications: 'dashboard',
   items: 'items',
   categories: 'items',
@@ -672,11 +677,9 @@ export function checkSubscriptionFeature(
     subscription.effectiveStatus === 'provisioning_failed'
   ) {
     const statusMsg =
-      subscription.effectiveStatus === 'provisioning' || subscription.effectiveStatus === 'payment_verified'
-        ? `Your payment is verified and your dedicated database workspace is currently provisioning. ${meta.label} will unlock momentarily.`
-        : subscription.effectiveStatus === 'provisioning_failed'
+      subscription.effectiveStatus === 'provisioning_failed'
         ? `Your payment is verified, but workspace database provisioning encountered an issue. Please retry provisioning or contact support.`
-        : `Your account is registered with the ${subscription.planName} plan pending payment confirmation (${subscription.paymentStatus}). Paid features including ${meta.label} will unlock once payment is completed and verified.`;
+        : `Your ${subscription.planName} plan is registered and will be activated within a few hours to 1 day. Once activated, ${meta.label} and all included features will unlock automatically.`;
     return {
       allowed: false,
       reason: 'PAYMENT_PENDING',
@@ -702,7 +705,7 @@ export function checkSubscriptionFeature(
     return {
       allowed: false,
       reason: 'EXPIRED',
-      message: `Your ${subscription.planName} subscription expired on ${new Date(subscription.expiryDate).toLocaleDateString('en-IN')}. Renew your plan to continue using ${meta.label}. All your business data is safely preserved.`,
+      message: `Your ${subscription.planName} plan expired on ${new Date(subscription.expiryDate).toLocaleDateString('en-IN')}. Please renew the plan or upgrade to continue using ${meta.label}. All your business data is safely preserved.`,
       featureKey,
       featureLabel: meta.label,
       recommendedPlan: meta.recommendedPlan,

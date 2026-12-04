@@ -1,12 +1,13 @@
 import { requirePerm } from '../auth.ts';
-import { resolveBranchScope } from '../branchScope.ts';
-import { bad, conflict, notFound, forbidden, V, type Router } from '../http.ts';
+import { ensureDefaultBranchId, resolveBranchScope, resolveWriteBranchId } from '../branchScope.ts';
+import { bad, conflict, notFound, forbidden, HtmlResponse, V, type Router } from '../http.ts';
 import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
 import { calcPurchase, planSupplierPayment } from '../../../shared/purchases.ts';
 import { renderPurchaseDoc, type PrintablePurchase } from '../../../shared/bill.ts';
 import { fmtMoney } from '../../../shared/money.ts';
 import { syncItemStockStatus } from '../services/stockStatus.ts';
+import { reconcilePendingTempSalesForInward } from '../services/tempSaleReconcile.ts';
 
 function formatPurchase(r: any, lines: any[] = [], payments: any[] = []) {
   const totalMinor = Number(r.totalMinor ?? r.total_minor ?? 0);
@@ -50,7 +51,13 @@ function formatPurchase(r: any, lines: any[] = [], payments: any[] = []) {
     cgstMinor: Number(r.cgstMinor ?? r.cgst_minor ?? 0),
     sgstMinor: Number(r.sgstMinor ?? r.sgst_minor ?? 0),
     igstMinor: Number(r.igstMinor ?? r.igst_minor ?? 0),
-    itcMinor: Number(r.itcMinor ?? r.itc_minor ?? ((r.cgstMinor ?? r.cgst_minor ?? 0) + (r.sgstMinor ?? r.sgst_minor ?? 0) + (r.igstMinor ?? r.igst_minor ?? 0))),
+    itcMinor: Number(
+      (r.itcMinor !== undefined && r.itcMinor !== null && Number(r.itcMinor) > 0)
+        ? r.itcMinor
+        : (r.itc_minor !== undefined && r.itc_minor !== null && Number(r.itc_minor) > 0)
+          ? r.itc_minor
+          : (Number(r.taxMinor ?? r.tax_minor ?? 0) || (Number(r.cgstMinor ?? r.cgst_minor ?? 0) + Number(r.sgstMinor ?? r.sgst_minor ?? 0) + Number(r.igstMinor ?? r.igst_minor ?? 0))),
+    ),
     otherChargesLabel: r.otherChargesLabel ?? r.other_charges_label ?? null,
     otherChargesMinor: Number(r.otherChargesMinor ?? r.other_charges_minor ?? 0),
     otherChargesGstMinor: Number(r.otherChargesGstMinor ?? r.other_charges_gst_minor ?? 0),
@@ -221,8 +228,7 @@ export function registerPurchases(r: Router) {
     try {
       const b = ctx.body ?? {};
       const tenantId = ctx.user!.tenantId;
-      const scope = await resolveBranchScope(ctx);
-      const branchId = V.optStr(b.branchId ?? b.branch_id, 'branchId') || scope.branchId;
+      const branchId = await resolveWriteBranchId(ctx, V.optStr(b.branchId ?? b.branch_id, 'branchId'));
       if (!branchId) throw bad('Branch is required for purchases', 'BRANCH_REQUIRED');
 
     // Idempotency check
@@ -241,9 +247,9 @@ export function registerPurchases(r: Router) {
       }
     }
 
-    const supplierId = V.str(b.supplierId, 'Supplier', { required: true, max: 60 });
-    const supplierInvoiceNumber = V.str(b.supplierInvoiceNumber || b.billNo, 'Supplier Invoice Number', { required: true, min: 1, max: 60 });
-    const supplierInvoiceDate = V.str(b.supplierInvoiceDate || b.bdate, 'Supplier Invoice Date', { required: true, min: 10, max: 20 });
+    const supplierId = V.optStr(b.supplierId, 'Supplier', 60) || null;
+    const supplierInvoiceNumber = V.str(b.supplierInvoiceNumber || b.billNo || 'DIRECT', 'Supplier Invoice Number', { required: true, min: 1, max: 60 });
+    const supplierInvoiceDate = V.str(b.supplierInvoiceDate || b.bdate || new Date().toISOString().slice(0, 10), 'Supplier Invoice Date', { required: true, min: 10, max: 20 });
     const purchaseDate = V.optStr(b.purchaseDate || b.bdate, 'Purchase Date', 20) || new Date().toISOString().slice(0, 10);
     const note = V.optStr(b.note, 'Note', 500);
     const linesInput = V.arr(b.lines, 'Purchase items', { min: 1 });
@@ -266,32 +272,36 @@ export function registerPurchases(r: Router) {
       throw bad('Purchase date cannot be before the supplier invoice date', 'INVALID_DATE');
     }
 
-    // 1. Verify supplier belongs to this business
-    const supplier = await ctx.db.one<{ id: string; name: string; gstin?: string; state_code?: string; stateCode?: string; address?: string }>(
-      'SELECT id, name, gstin, state_code, address FROM parties WHERE id = ? AND tenant_id = ?',
-      [supplierId, tenantId],
-    );
-    if (!supplier) {
+    // 1. Verify supplier belongs to this business (optional for direct inward)
+    const supplier = supplierId
+      ? await ctx.db.one<{ id: string; name: string; gstin?: string; state_code?: string; stateCode?: string; address?: string }>(
+          'SELECT id, name, gstin, state_code, address FROM parties WHERE id = ? AND tenant_id = ?',
+          [supplierId, tenantId],
+        )
+      : null;
+    if (supplierId && !supplier) {
       throw notFound('Supplier not found in your business');
     }
 
     // 2. Duplicate Check: same supplier + same supplier invoice number already recorded (non-voided)
-    const duplicate = await ctx.db.one<{ id: string; purchase_number?: string; purchaseNumber?: string; bdate?: string; purchase_date?: string; purchaseDate?: string }>(
-      `SELECT id, purchase_number, bdate, purchase_date
-       FROM purchases
-       WHERE tenant_id = ?
-         AND supplier_id = ?
-         AND lower(COALESCE(supplier_invoice_number, bill_no, '')) = lower(?)
-         AND status != 'voided'`,
-      [tenantId, supplierId, supplierInvoiceNumber],
-    );
-    if (duplicate) {
-      const purNum = duplicate.purchaseNumber ?? duplicate.purchase_number ?? duplicate.id;
-      const purDate = duplicate.purchaseDate ?? duplicate.purchase_date ?? duplicate.bdate ?? '';
-      throw bad(
-        `Invoice ${supplierInvoiceNumber} from this supplier is already recorded as ${purNum} on ${purDate}.`,
-        'DUPLICATE_PURCHASE',
+    if (supplierId) {
+      const duplicate = await ctx.db.one<{ id: string; purchase_number?: string; purchaseNumber?: string; bdate?: string; purchase_date?: string; purchaseDate?: string }>(
+        `SELECT id, purchase_number, bdate, purchase_date
+         FROM purchases
+         WHERE tenant_id = ?
+           AND supplier_id = ?
+           AND lower(COALESCE(supplier_invoice_number, bill_no, '')) = lower(?)
+           AND status != 'voided'`,
+        [tenantId, supplierId, supplierInvoiceNumber],
       );
+      if (duplicate) {
+        const purNum = duplicate.purchaseNumber ?? duplicate.purchase_number ?? duplicate.id;
+        const purDate = duplicate.purchaseDate ?? duplicate.purchase_date ?? duplicate.bdate ?? '';
+        throw bad(
+          `Invoice ${supplierInvoiceNumber} from this supplier is already recorded as ${purNum} on ${purDate}.`,
+          'DUPLICATE_PURCHASE',
+        );
+      }
     }
 
     // 3. Verify items and lines
@@ -309,6 +319,7 @@ export function registerPurchases(r: Router) {
       inclusive: boolean;
       batchNo: string | null;
       expiry: string | null;
+      explicitTempSaleIds?: string[];
     }> = [];
 
     for (let i = 0; i < linesInput.length; i++) {
@@ -352,6 +363,9 @@ export function registerPurchases(r: Router) {
         inclusive,
         batchNo,
         expiry,
+        explicitTempSaleIds: Array.isArray(l.explicitTempSaleIds)
+          ? l.explicitTempSaleIds.map((x: unknown) => String(x).trim()).filter(Boolean)
+          : undefined,
       });
     }
 
@@ -362,11 +376,11 @@ export function registerPurchases(r: Router) {
     // 4. Exact Tax & ITC Calculations using shared purchase engine
     const shop = await ctx.db.one<{ state_code?: string; stateCode?: string }>('SELECT state_code FROM tenants WHERE id = ?', [tenantId]);
     const shopState = shop?.stateCode ?? shop?.state_code ?? '33';
-    const supplierState = supplier.stateCode ?? supplier.state_code ?? (supplier.gstin ? supplier.gstin.slice(0, 2) : shopState);
+    const supplierState = supplier ? (supplier.stateCode ?? supplier.state_code ?? (supplier.gstin ? supplier.gstin.slice(0, 2) : shopState)) : shopState;
 
     const calc = calcPurchase({
       lines: formattedLines,
-      supplierGstin: supplier.gstin,
+      supplierGstin: supplier?.gstin,
       supplierState,
       shopState,
       otherChargesLabel,
@@ -387,14 +401,57 @@ export function registerPurchases(r: Router) {
     await ctx.db.tx(async (q) => {
       // 5. Generate collision-free purchase number from number_series (PUR- prefix)
       const seriesRow = await q.one<{ assignedNo?: number; assigned_no?: number }>(
-        `INSERT INTO number_series (tenant_id, series, next_no)
-         VALUES (?, 'PUR', 2)
-         ON CONFLICT (tenant_id, series) DO UPDATE SET next_no = number_series.next_no + 1
+        `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
+         VALUES (?, ?, 'PUR', 2)
+         ON CONFLICT (tenant_id, branch_id, series) DO UPDATE SET next_no = number_series.next_no + 1
          RETURNING (next_no - 1) AS assigned_no`,
-        [tenantId],
+        [tenantId, branchId],
       );
-      const seqNo = Number(seriesRow?.assignedNo ?? seriesRow?.assigned_no ?? 1);
+      let seqNo = Number(seriesRow?.assignedNo ?? seriesRow?.assigned_no ?? 1);
       savedPurchaseNumber = `PUR-${1000 + seqNo}`;
+
+      const existingPur = await q.one(
+        'SELECT id FROM purchases WHERE tenant_id = ? AND (purchase_number = ? OR bill_no = ?)',
+        [tenantId, savedPurchaseNumber, savedPurchaseNumber],
+      );
+      if (existingPur) {
+        const maxPur = await q.one<{ maxNo?: number; max_no?: number }>(
+          `SELECT COALESCE(MAX(NULLIF(regexp_replace(purchase_number, '\\D', '', 'g'), '')::bigint), 0) AS max_no
+           FROM purchases WHERE tenant_id = ? AND purchase_number LIKE 'PUR-%'`,
+          [tenantId],
+        );
+        const maxNo = Number(maxPur?.maxNo ?? maxPur?.max_no ?? 0);
+        const baseOffset = maxNo >= 1000 ? maxNo - 1000 : maxNo;
+        seqNo = Math.max(seqNo, baseOffset) + 1;
+        savedPurchaseNumber = `PUR-${1000 + seqNo}`;
+      }
+
+      while (await q.one('SELECT id FROM purchases WHERE tenant_id = ? AND (purchase_number = ? OR bill_no = ?)', [tenantId, savedPurchaseNumber, savedPurchaseNumber])) {
+        seqNo++;
+        savedPurchaseNumber = `PUR-${1000 + seqNo}`;
+      }
+
+      await q.exec(
+        `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
+         VALUES (?, ?, 'PUR', ?)
+         ON CONFLICT (tenant_id, branch_id, series) DO UPDATE SET next_no = GREATEST(number_series.next_no, ?)`,
+        [tenantId, branchId, seqNo + 2, seqNo + 2],
+      );
+
+      const cleanSupplierInv = supplierInvoiceNumber && supplierInvoiceNumber !== 'DIRECT'
+        ? supplierInvoiceNumber.trim().toUpperCase()
+        : '';
+      const lockedPendingTempSales = cleanSupplierInv
+        ? await q.query<any>(
+            `SELECT * FROM temporary_product_sales
+             WHERE tenant_id = ?
+               AND upper(trim(supplier_invoice_number)) = ?
+               AND reconciliation_status != 'reconciled'
+             ORDER BY created_at ASC
+             FOR UPDATE`,
+            [tenantId, cleanSupplierInv],
+          )
+        : [];
 
       // Insert purchase master
       await q.exec(
@@ -483,27 +540,46 @@ export function registerPurchases(r: Router) {
           ],
         );
 
-        // Stock inward: only for receivedQtyMilli > 0
+        // Stock inward: deduct any pending non-inventory temporary sales linked to this supplier invoice
         if (item.receivedQtyMilli > 0) {
-          await q.exec(
-            `INSERT INTO stock_moves (
-              id, tenant_id, branch_id, item_id, location, qty_milli, kind,
-              ref_type, ref_id, ref_line_id, batch_no, expiry, unit_cost_minor, user_id
-            ) VALUES (?, ?, ?, ?, 'MAIN', ?, 'purchase', 'purchase', ?, ?, ?, ?, ?, ?)`,
-            [
-              newId('sm'),
-              tenantId,
-              branchId,
-              item.itemId,
-              item.receivedQtyMilli,
-              purchaseId,
-              lineId,
-              item.batchNo,
-              item.expiry,
-              item.costMinor,
-              ctx.user!.id,
-            ],
-          );
+          const rec = await reconcilePendingTempSalesForInward(q, {
+            tenantId,
+            purchaseId,
+            pendingTempSales: lockedPendingTempSales,
+            input: {
+              itemId: item.itemId,
+              productName: item.name,
+              importedQtyMilli: item.receivedQtyMilli,
+              explicitTempSaleIds: item.explicitTempSaleIds,
+            },
+          });
+
+          if (rec.effectiveStockMilli > 0) {
+            const notes = rec.totalDeductedMilli > 0
+              ? `Reconciled ${(rec.totalDeductedMilli / 1000).toFixed(3).replace(/\.?0+$/, '')} pre-sold units from Inv #${supplierInvoiceNumber}`
+              : null;
+            await q.exec(
+              `INSERT INTO stock_moves (
+                id, tenant_id, branch_id, item_id, location, qty_milli, kind,
+                ref_type, ref_id, ref_line_id, batch_no, expiry, unit_cost_minor, notes, bdate, user_id
+              ) VALUES (?, ?, ?, ?, 'MAIN', ?, 'purchase', 'purchase', ?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                newId('sm'),
+                tenantId,
+                branchId,
+                item.itemId,
+                rec.effectiveStockMilli,
+                purchaseId,
+                lineId,
+                item.batchNo,
+                item.expiry,
+                item.costMinor,
+                notes,
+                purchaseDate,
+                ctx.user!.id,
+              ],
+            );
+          }
 
           // Update Last purchase price on product master (Section 6.5)
           await q.exec(
@@ -522,24 +598,37 @@ export function registerPurchases(r: Router) {
       // 6. Record Payment at purchase time if paidMinor > 0
       if (paidMinor > 0) {
         const paySeriesRow = await q.one<{ assignedNo?: number; assigned_no?: number }>(
-          `INSERT INTO number_series (tenant_id, series, next_no)
-           VALUES (?, 'PAY', 2)
-           ON CONFLICT (tenant_id, series) DO UPDATE SET next_no = number_series.next_no + 1
+          `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
+           VALUES (?, ?, 'PAY', 2)
+           ON CONFLICT (tenant_id, branch_id, series) DO UPDATE SET next_no = number_series.next_no + 1
            RETURNING (next_no - 1) AS assigned_no`,
-          [tenantId],
+          [tenantId, branchId],
         );
-        const paySeqNo = Number(paySeriesRow?.assignedNo ?? paySeriesRow?.assigned_no ?? 1);
+        let paySeqNo = Number(paySeriesRow?.assignedNo ?? paySeriesRow?.assigned_no ?? 1);
         savedPaymentNumber = `PAY-${1000 + paySeqNo}`;
+
+        while (await q.one('SELECT id FROM payments WHERE tenant_id = ? AND payment_number = ?', [tenantId, savedPaymentNumber])) {
+          paySeqNo++;
+          savedPaymentNumber = `PAY-${1000 + paySeqNo}`;
+        }
+
+        await q.exec(
+          `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
+           VALUES (?, ?, 'PAY', ?)
+           ON CONFLICT (tenant_id, branch_id, series) DO UPDATE SET next_no = GREATEST(number_series.next_no, ?)`,
+          [tenantId, branchId, paySeqNo + 2, paySeqNo + 2],
+        );
 
         const paymentId = newId('pay');
         await q.exec(
           `INSERT INTO payments (
-            id, tenant_id, kind, method, amount_minor, purchase_id, party_id,
+            id, tenant_id, branch_id, kind, method, amount_minor, purchase_id, party_id,
             reference, bdate, payment_date, payment_number, status, created_by
-          ) VALUES (?, ?, 'supplier_payment', ?, ?, ?, ?, ?, ?, now(), ?, 'posted', ?)`,
+          ) VALUES (?, ?, ?, 'supplier_payment', ?, ?, ?, ?, ?, ?, now(), ?, 'posted', ?)`,
           [
             paymentId,
             tenantId,
+            branchId,
             paymentMethod,
             paidMinor,
             purchaseId,
@@ -553,11 +642,12 @@ export function registerPurchases(r: Router) {
 
         await q.exec(
           `INSERT INTO supplier_payment_allocations (
-            id, tenant_id, payment_id, purchase_id, supplier_id, amount_minor, status, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 'posted', now())`,
+            id, tenant_id, branch_id, payment_id, purchase_id, supplier_id, amount_minor, status, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'posted', now())`,
           [
             newId('spa'),
             tenantId,
+            branchId,
             paymentId,
             purchaseId,
             supplierId,
@@ -611,6 +701,7 @@ export function registerPurchases(r: Router) {
   r.post('/api/purchases/pay-supplier', requirePerm('purchases.pay'), async (ctx) => {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
+    const writeBranchId = await resolveWriteBranchId(ctx, V.optStr(b.branchId ?? b.branch_id, 'branchId'));
 
     const supplierId = V.str(b.supplierId, 'Supplier', { required: true });
     const amountMinor = V.int(b.amountMinor, 'Payment amount', { min: 1, required: true });
@@ -661,25 +752,39 @@ export function registerPurchases(r: Router) {
     const paymentId = newId('pay');
 
     await ctx.db.tx(async (q) => {
+      const branchId = writeBranchId || (await ensureDefaultBranchId(q, tenantId));
       // 2. Sequential payment number from series PAY
       const paySeriesRow = await q.one<{ assignedNo?: number; assigned_no?: number }>(
-        `INSERT INTO number_series (tenant_id, series, next_no)
-         VALUES (?, 'PAY', 2)
-         ON CONFLICT (tenant_id, series) DO UPDATE SET next_no = number_series.next_no + 1
+        `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
+         VALUES (?, ?, 'PAY', 2)
+         ON CONFLICT (tenant_id, branch_id, series) DO UPDATE SET next_no = number_series.next_no + 1
          RETURNING (next_no - 1) AS assigned_no`,
-        [tenantId],
+        [tenantId, branchId],
       );
-      const paySeqNo = Number(paySeriesRow?.assignedNo ?? paySeriesRow?.assigned_no ?? 1);
+      let paySeqNo = Number(paySeriesRow?.assignedNo ?? paySeriesRow?.assigned_no ?? 1);
       savedPaymentNumber = `PAY-${1000 + paySeqNo}`;
+
+      while (await q.one('SELECT id FROM payments WHERE tenant_id = ? AND payment_number = ?', [tenantId, savedPaymentNumber])) {
+        paySeqNo++;
+        savedPaymentNumber = `PAY-${1000 + paySeqNo}`;
+      }
+
+      await q.exec(
+        `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
+         VALUES (?, ?, 'PAY', ?)
+         ON CONFLICT (tenant_id, branch_id, series) DO UPDATE SET next_no = GREATEST(number_series.next_no, ?)`,
+        [tenantId, branchId, paySeqNo + 2, paySeqNo + 2],
+      );
 
       await q.exec(
         `INSERT INTO payments (
-          id, tenant_id, kind, method, amount_minor, party_id, reference, note,
+          id, tenant_id, branch_id, kind, method, amount_minor, party_id, reference, note,
           bdate, payment_date, payment_number, status, created_by
-        ) VALUES (?, ?, 'supplier_payment', ?, ?, ?, ?, ?, ?, now(), ?, 'posted', ?)`,
+        ) VALUES (?, ?, ?, 'supplier_payment', ?, ?, ?, ?, ?, ?, now(), ?, 'posted', ?)`,
         [
           paymentId,
           tenantId,
+          branchId,
           paymentMode,
           amountMinor,
           supplierId,
@@ -695,11 +800,12 @@ export function registerPurchases(r: Router) {
       for (const alloc of plan.allocations) {
         await q.exec(
           `INSERT INTO supplier_payment_allocations (
-            id, tenant_id, payment_id, purchase_id, supplier_id, amount_minor, status, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 'posted', now())`,
+            id, tenant_id, branch_id, payment_id, purchase_id, supplier_id, amount_minor, status, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'posted', now())`,
           [
             newId('spa'),
             tenantId,
+            branchId,
             paymentId,
             alloc.purchaseId,
             supplierId,
@@ -942,7 +1048,7 @@ export function registerPurchases(r: Router) {
   // Print Document (Thermal or A4 format)
   r.get('/api/purchases/:id/print', requirePerm('purchases'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
-    const format = (ctx.query.format || 'a4') as 'a4' | 'thermal58' | 'thermal80';
+    const format = String(ctx.query.format || 'a4').toLowerCase();
 
     const purchase = await ctx.db.one(
       `SELECT p.*,
@@ -1010,7 +1116,11 @@ export function registerPurchases(r: Router) {
       cgstMinor: Number(purchase.cgst_minor ?? 0),
       sgstMinor: Number(purchase.sgst_minor ?? 0),
       igstMinor: Number(purchase.igst_minor ?? 0),
-      itcMinor: Number(purchase.itc_minor ?? (Number(purchase.cgst_minor ?? 0) + Number(purchase.sgst_minor ?? 0) + Number(purchase.igst_minor ?? 0))),
+      itcMinor: Number(
+        (purchase.itc_minor && Number(purchase.itc_minor) > 0)
+          ? purchase.itc_minor
+          : (Number(purchase.tax_minor || 0) || (Number(purchase.cgst_minor || 0) + Number(purchase.sgst_minor || 0) + Number(purchase.igst_minor || 0))),
+      ),
       otherChargesLabel: purchase.other_charges_label,
       otherChargesMinor: Number(purchase.other_charges_minor ?? 0),
       otherChargesGstMinor: Number(purchase.other_charges_gst_minor ?? 0),
@@ -1026,7 +1136,8 @@ export function registerPurchases(r: Router) {
       isIntraState,
     };
 
-    const paper = format === 'thermal58' ? 'thermal58' : (format === 'thermal80' ? 'thermal80' : 'a4');
+    const paper = format === 'thermal58' ? 'thermal58' : (format === 'thermal' || format === 'thermal80' ? 'thermal80' : 'a4');
+    const autoPrint = ctx.query.autoprint === 'true' || ctx.query.autoPrint === 'true' || ctx.query.print === 'true';
     const html = renderPurchaseDoc(printable, {
       paper,
       showHsn: true,
@@ -1039,9 +1150,8 @@ export function registerPurchases(r: Router) {
       terms: '',
       copies: 1,
       language: 'en',
-    });
+    }, { autoPrint });
 
-    ctx.res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return html;
+    return new HtmlResponse(html);
   });
 }

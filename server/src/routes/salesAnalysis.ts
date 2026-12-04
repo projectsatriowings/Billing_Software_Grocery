@@ -114,9 +114,12 @@ export function registerSalesAnalysis(r: Router) {
       compPeriodLabel = 'same period last month';
     }
 
-    // Helper to build SQL WHERE clauses based on filters
+    // Helper to build SQL WHERE clauses based on filters (strictly retail invoices only)
     const buildFilterClauses = (alias: string) => {
-      const clauses: string[] = [];
+      const clauses: string[] = [
+        `COALESCE(${alias}.invoice_type, 'retail') != 'wholesale'`,
+        `${alias}.number NOT LIKE 'WH-%'`,
+      ];
       const params: any[] = [];
 
       if (!scope.isSuperAdminAll && scope.branchId) {
@@ -862,14 +865,16 @@ export function registerSalesAnalysis(r: Router) {
         };
       });
 
-      // Summary Strip: Voided bills, discounts given, bills on credit
+      // Summary Strip: Voided bills, discounts given, bills on credit (retail only)
       const voidedRes = await ctx.db.one<any>(
         `SELECT
           COUNT(DISTINCT id)::int AS void_count,
           COALESCE(SUM(total_minor), 0)::bigint AS void_total
          FROM invoices
          WHERE tenant_id = ? AND bdate >= ? AND bdate <= ?
-           AND status = 'cancelled'`,
+           AND status = 'cancelled'
+           AND COALESCE(invoice_type, 'retail') != 'wholesale'
+           AND number NOT LIKE 'WH-%'`,
         [tenantId, fromYMD, toYMD],
       );
 
@@ -877,7 +882,9 @@ export function registerSalesAnalysis(r: Router) {
         `SELECT COALESCE(SUM(discount_minor), 0)::bigint AS total_discount
          FROM invoices
          WHERE tenant_id = ? AND bdate >= ? AND bdate <= ?
-           AND status = 'posted' AND kind = 'sale'`,
+           AND status = 'posted' AND kind = 'sale'
+           AND COALESCE(invoice_type, 'retail') != 'wholesale'
+           AND number NOT LIKE 'WH-%'`,
         [tenantId, fromYMD, toYMD],
       );
 
@@ -887,7 +894,9 @@ export function registerSalesAnalysis(r: Router) {
           COALESCE(SUM(balance_minor), 0)::bigint AS credit_total
          FROM invoices
          WHERE tenant_id = ? AND bdate >= ? AND bdate <= ?
-           AND status = 'posted' AND kind = 'sale' AND balance_minor > 0`,
+           AND status = 'posted' AND kind = 'sale' AND balance_minor > 0
+           AND COALESCE(invoice_type, 'retail') != 'wholesale'
+           AND number NOT LIKE 'WH-%'`,
         [tenantId, fromYMD, toYMD],
       );
 
@@ -1105,7 +1114,7 @@ export function registerSalesAnalysis(r: Router) {
     const now = new Date();
     const todayYMD = toKolkataYMD(now);
 
-    const branchFilterSql = branchId ? 'AND i.branch_id = ?' : '';
+    const branchFilterSql = (branchId ? 'AND i.branch_id = ? ' : '') + "AND COALESCE(i.invoice_type, 'retail') != 'wholesale' AND i.number NOT LIKE 'WH-%'";
     const branchParams = branchId ? [branchId] : [];
 
     const todaySales = await ctx.db.one<any>(

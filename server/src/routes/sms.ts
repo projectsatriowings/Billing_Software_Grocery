@@ -1,7 +1,7 @@
 import { requirePerm, requireUser } from '../auth.ts';
 import { bad, forbidden, notFound, V, type Router } from '../http.ts';
 import { audit } from '../audit.ts';
-import { resolveBranchScope } from '../branchScope.ts';
+import { resolveBranchScope, resolveWriteBranchId } from '../branchScope.ts';
 import {
   getTrialStatus,
   activateTrial,
@@ -162,8 +162,7 @@ export function registerSms(r: Router) {
       throw forbidden('Only Super Admin and Store Managers can send test SMS.');
     }
 
-    const scope = await resolveBranchScope(ctx);
-    const branchId = scope.branchId || (await ctx.db.one<{ id: string }>('SELECT id FROM branches WHERE tenant_id = ? ORDER BY code = \'MAIN\' DESC LIMIT 1', [ctx.user!.tenantId]))?.id;
+    const branchId = await resolveWriteBranchId(ctx, ctx.body?.branchId ?? ctx.body?.branch_id);
     if (!branchId) {
       throw bad('No branch found for tenant.');
     }

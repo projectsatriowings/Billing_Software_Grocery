@@ -2246,7 +2246,7 @@ body.theme-super-admin .sidebar-nav-item.plan-locked:hover:not(.active),
   justify-content: space-between;
   gap: 1rem;
   padding-bottom: 0.95rem;
-  margin-bottom: 1.15rem;
+  margin-bottom: 1.8rem;
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
 }
@@ -3910,6 +3910,22 @@ body.theme-super-admin .app-sidebar.icon-only .sidebar-action-row-btn.active:hov
   background: #ffffff !important;
   border: 1px solid #e2e8f0 !important;
   box-shadow: 0 25px 60px -15px rgba(15, 23, 42, 0.4) !important;
+}
+
+.product-edit-split-grid > * {
+  min-width: 0;
+}
+
+.product-edit-rectangle-modal .form-group {
+  min-width: 0;
+}
+
+.product-edit-rectangle-modal .form-input,
+.product-edit-rectangle-modal select.form-input {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 @media (max-width: 820px) {

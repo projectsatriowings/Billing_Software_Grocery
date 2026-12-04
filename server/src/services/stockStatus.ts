@@ -93,7 +93,7 @@ export async function syncItemStockStatus(
            AND (sm.location IS NULL OR UPPER(sm.location) NOT IN ('DAMAGED', 'DEFECTIVE'))
        ), 0)::bigint AS stock_milli
      FROM items i
-     WHERE i.tenant_id = ? AND i.id = ANY(?)`,
+     WHERE i.tenant_id = ? AND i.id IN (${ids.map(() => '?').join(', ')})`,
     [
       targetBranchId,
       targetBranchId,
@@ -101,17 +101,17 @@ export async function syncItemStockStatus(
       targetBranchCode || targetBranchId || '',
       targetBranchId,
       tenantId,
-      ids,
+      ...ids,
     ],
   );
 
   const results: StockSyncResult[] = [];
 
-  for (const item of items) {
-    const trackStock = Boolean(item.track_stock);
+  for (const item of items as any[]) {
+    const trackStock = Boolean(item.trackStock ?? item.track_stock);
     const currentActive = Boolean(item.active);
-    const currentReason = (item.deactivation_reason as DeactivationReason) || null;
-    const stockMilli = Number(item.stock_milli || 0);
+    const currentReason = ((item.deactivationReason ?? item.deactivation_reason) as DeactivationReason) || null;
+    const stockMilli = Number(item.stockMilli ?? item.stock_milli ?? 0);
 
     if (!trackStock) {
       results.push({

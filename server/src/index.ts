@@ -15,6 +15,9 @@ process.on('uncaughtException', (err: any) => {
     return;
   }
   console.error(JSON.stringify({ level: 'error', msg: 'Uncaught exception', error: err?.stack || err?.message || String(err) }));
+  if (err?.code === 'EADDRINUSE') {
+    process.exit(1);
+  }
 });
 
 process.on('unhandledRejection', (reason: any) => {
@@ -52,18 +55,32 @@ async function main() {
     console.warn(JSON.stringify({ level: 'warn', msg: 'https server could not start, continuing with http only', error: String(err?.message ?? err) }));
   }
 
+  let stopping = false;
   const stop = () => {
-    if (httpsServer) httpsServer.close();
-    server.close(() => { closeAllDatabasePools().finally(() => process.exit(0)); });
+    if (stopping) return;
+    stopping = true;
+    const forceTimer = setTimeout(() => {
+      closeAllDatabasePools().finally(() => process.exit(0));
+    }, 1000);
+    forceTimer.unref?.();
+
+    try {
+      httpsServer?.closeAllConnections?.();
+      httpsServer?.close();
+    } catch {}
+    try {
+      server.closeAllConnections?.();
+      server.close(() => {
+        clearTimeout(forceTimer);
+        closeAllDatabasePools().finally(() => process.exit(0));
+      });
+    } catch {
+      clearTimeout(forceTimer);
+      closeAllDatabasePools().finally(() => process.exit(0));
+    }
   };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
-  process.on('unhandledRejection', (reason: any) => {
-    console.warn(JSON.stringify({ level: 'warn', msg: 'unhandled rejection intercepted', error: String(reason?.message ?? reason) }));
-  });
-  process.on('uncaughtException', (err: any) => {
-    console.error(JSON.stringify({ level: 'error', msg: 'uncaught exception intercepted', error: String(err?.message ?? err) }));
-  });
 }
 
 main().catch((e) => {

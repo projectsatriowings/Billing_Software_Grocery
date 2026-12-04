@@ -2532,6 +2532,429 @@ export const MIGRATIONS: Migration[] = [
        WHERE upper(code) IN ('STANDARD', 'PRO', 'PREMIUM')`,
     ],
   },
+  {
+    version: 90,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS wholesale_invoices (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id),
+        branch_id TEXT REFERENCES branches(id),
+        client_id TEXT NOT NULL,
+        number TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'sale' CHECK (kind IN ('sale', 'credit_note')),
+        status TEXT NOT NULL DEFAULT 'posted' CHECK (status IN ('posted', 'cancelled', 'voided')),
+        bdate TEXT NOT NULL,
+        wholesale_customer_id TEXT REFERENCES wholesale_customers(id),
+        customer_name TEXT,
+        customer_phone TEXT,
+        customer_gstin TEXT,
+        place_state TEXT,
+        intra BOOLEAN NOT NULL DEFAULT TRUE,
+        billing_address TEXT,
+        shipping_address TEXT,
+        contact_person TEXT,
+        subtotal_minor BIGINT NOT NULL DEFAULT 0,
+        line_discount_minor BIGINT NOT NULL DEFAULT 0,
+        bill_discount_minor BIGINT NOT NULL DEFAULT 0,
+        discount_minor BIGINT NOT NULL DEFAULT 0,
+        taxable_minor BIGINT NOT NULL DEFAULT 0,
+        cgst_minor BIGINT NOT NULL DEFAULT 0,
+        sgst_minor BIGINT NOT NULL DEFAULT 0,
+        igst_minor BIGINT NOT NULL DEFAULT 0,
+        round_off_minor BIGINT NOT NULL DEFAULT 0,
+        total_minor BIGINT NOT NULL DEFAULT 0,
+        cogs_minor BIGINT NOT NULL DEFAULT 0,
+        profit_minor BIGINT NOT NULL DEFAULT 0,
+        paid_minor BIGINT NOT NULL DEFAULT 0,
+        balance_minor BIGINT NOT NULL DEFAULT 0,
+        payment_status TEXT NOT NULL DEFAULT 'unpaid' CHECK (payment_status IN ('paid', 'partial', 'unpaid')),
+        payment_terms TEXT,
+        linked_invoice_id TEXT REFERENCES wholesale_invoices(id),
+        refund_amount_minor BIGINT NOT NULL DEFAULT 0,
+        refund_mode TEXT,
+        refund_reference TEXT,
+        void_reason TEXT,
+        voided_by TEXT REFERENCES users(id),
+        voided_at TIMESTAMPTZ,
+        share_token TEXT NOT NULL,
+        whatsapp_send_count INTEGER NOT NULL DEFAULT 0,
+        whatsapp_last_sent_at TIMESTAMPTZ,
+        whatsapp_last_sent_to TEXT,
+        whatsapp_last_language TEXT,
+        whatsapp_last_sent_by TEXT REFERENCES users(id),
+        profile_snapshot JSONB DEFAULT NULL,
+        calc JSONB NOT NULL DEFAULT '{}'::jsonb,
+        custom JSONB NOT NULL DEFAULT '{}'::jsonb,
+        note TEXT,
+        location TEXT NOT NULL DEFAULT 'MAIN',
+        created_by TEXT REFERENCES users(id),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS wholesale_invoices_client_uq ON wholesale_invoices (tenant_id, client_id)`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS wholesale_invoices_number_uq ON wholesale_invoices (tenant_id, number)`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS wholesale_invoices_token_uq ON wholesale_invoices (tenant_id, share_token)`,
+      `CREATE INDEX IF NOT EXISTS wholesale_invoices_date_idx ON wholesale_invoices (tenant_id, bdate)`,
+      `CREATE INDEX IF NOT EXISTS wholesale_invoices_cust_idx ON wholesale_invoices (tenant_id, wholesale_customer_id)`,
+      `CREATE INDEX IF NOT EXISTS wholesale_invoices_status_idx ON wholesale_invoices (tenant_id, status, kind)`,
+      `CREATE TABLE IF NOT EXISTS wholesale_invoice_lines (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id),
+        branch_id TEXT REFERENCES branches(id),
+        wholesale_invoice_id TEXT NOT NULL REFERENCES wholesale_invoices(id),
+        pos INTEGER NOT NULL,
+        item_id TEXT REFERENCES items(id),
+        name TEXT NOT NULL,
+        hsn TEXT,
+        unit TEXT,
+        qty_milli BIGINT NOT NULL,
+        cost_minor BIGINT NOT NULL DEFAULT 0,
+        price_minor BIGINT NOT NULL,
+        discount_minor BIGINT NOT NULL DEFAULT 0,
+        tax_rate_bp INTEGER NOT NULL DEFAULT 0,
+        inclusive BOOLEAN NOT NULL DEFAULT FALSE,
+        taxable_minor BIGINT NOT NULL DEFAULT 0,
+        cgst_minor BIGINT NOT NULL DEFAULT 0,
+        sgst_minor BIGINT NOT NULL DEFAULT 0,
+        igst_minor BIGINT NOT NULL DEFAULT 0,
+        total_minor BIGINT NOT NULL DEFAULT 0,
+        profit_minor BIGINT NOT NULL DEFAULT 0,
+        orig_line_id TEXT,
+        reason TEXT,
+        restock BOOLEAN NOT NULL DEFAULT TRUE
+      )`,
+      `CREATE INDEX IF NOT EXISTS wholesale_invoice_lines_inv_idx ON wholesale_invoice_lines (wholesale_invoice_id)`,
+      `CREATE INDEX IF NOT EXISTS wholesale_invoice_lines_item_idx ON wholesale_invoice_lines (tenant_id, item_id)`,
+      `CREATE TABLE IF NOT EXISTS wholesale_payments (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id),
+        branch_id TEXT REFERENCES branches(id),
+        wholesale_invoice_id TEXT REFERENCES wholesale_invoices(id),
+        wholesale_customer_id TEXT REFERENCES wholesale_customers(id),
+        payment_number TEXT,
+        kind TEXT NOT NULL DEFAULT 'receipt' CHECK (kind IN ('receipt', 'refund')),
+        method TEXT NOT NULL CHECK (method IN ('cash', 'upi', 'cheque', 'bank', 'card')),
+        amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
+        reference TEXT,
+        note TEXT,
+        is_initial BOOLEAN NOT NULL DEFAULT FALSE,
+        bdate TEXT NOT NULL,
+        payment_date TIMESTAMPTZ NOT NULL DEFAULT now(),
+        status TEXT NOT NULL DEFAULT 'posted' CHECK (status IN ('posted', 'reversed')),
+        reversed_by TEXT REFERENCES users(id),
+        reversed_at TIMESTAMPTZ,
+        reversal_reason TEXT,
+        created_by TEXT REFERENCES users(id),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `CREATE INDEX IF NOT EXISTS wholesale_payments_inv_idx ON wholesale_payments (wholesale_invoice_id)`,
+      `CREATE INDEX IF NOT EXISTS wholesale_payments_cust_idx ON wholesale_payments (tenant_id, wholesale_customer_id)`,
+      `CREATE INDEX IF NOT EXISTS wholesale_payments_date_idx ON wholesale_payments (tenant_id, bdate)`,
+      // Migrate any previously recorded wholesale rows out of retail invoices/payments into dedicated wholesale tables
+      `INSERT INTO wholesale_invoices (
+        id, tenant_id, branch_id, client_id, number, kind, status, bdate,
+        wholesale_customer_id, customer_name, customer_phone, customer_gstin, place_state, intra,
+        billing_address, shipping_address, contact_person,
+        subtotal_minor, discount_minor, bill_discount_minor, line_discount_minor,
+        taxable_minor, cgst_minor, sgst_minor, igst_minor, round_off_minor, total_minor,
+        paid_minor, balance_minor, payment_status, payment_terms,
+        linked_invoice_id, refund_amount_minor, refund_mode, refund_reference,
+        void_reason, voided_by, voided_at, share_token,
+        whatsapp_send_count, whatsapp_last_sent_at, whatsapp_last_sent_to, whatsapp_last_language, whatsapp_last_sent_by,
+        profile_snapshot, calc, custom, note, location, created_by, created_at
+      )
+      SELECT
+        i.id, i.tenant_id, i.branch_id, i.client_id, i.number, i.kind, i.status, i.bdate,
+        CASE WHEN i.wholesale_customer_id IS NOT NULL THEN i.wholesale_customer_id
+             WHEN i.party_id IN (SELECT id FROM wholesale_customers) THEN i.party_id
+             ELSE NULL END,
+        i.customer_name, i.customer_phone, i.customer_gstin, i.place_state, COALESCE(i.intra, TRUE),
+        COALESCE(i.custom->>'billingAddress', NULL),
+        COALESCE(i.custom->>'shippingAddress', i.custom->>'billingAddress', NULL),
+        COALESCE(i.custom->>'contactPerson', NULL),
+        COALESCE(i.subtotal_minor, 0), COALESCE(i.discount_minor, 0), COALESCE(i.discount_minor, 0), 0,
+        COALESCE(i.taxable_minor, 0), COALESCE(i.cgst_minor, 0), COALESCE(i.sgst_minor, 0), COALESCE(i.igst_minor, 0),
+        COALESCE(i.round_off_minor, 0), COALESCE(i.total_minor, 0),
+        COALESCE(i.paid_minor, 0), COALESCE(i.balance_minor, 0),
+        CASE WHEN COALESCE(i.balance_minor, 0) = 0 THEN 'paid'
+             WHEN COALESCE(i.paid_minor, 0) > 0 THEN 'partial'
+             ELSE 'unpaid' END,
+        COALESCE(i.custom->>'paymentTerms', 'Due on Receipt'),
+        NULL,
+        COALESCE(i.refund_amount_minor, 0), i.refund_mode, i.refund_reference,
+        i.void_reason, i.voided_by, i.voided_at, i.share_token,
+        COALESCE(i.whatsapp_send_count, 0), i.whatsapp_last_sent_at, i.whatsapp_last_sent_to, i.whatsapp_last_language, i.whatsapp_last_sent_by,
+        i.profile_snapshot, COALESCE(i.calc, '{}'::jsonb), COALESCE(i.custom, '{}'::jsonb), i.note,
+        COALESCE(i.location, 'MAIN'), i.created_by, COALESCE(i.created_at, now())
+      FROM invoices i
+      WHERE i.invoice_type = 'wholesale' OR i.number LIKE 'WH-%' OR i.counter = 'WHOLESALE'
+      ON CONFLICT (id) DO NOTHING`,
+      `UPDATE wholesale_invoices wi
+       SET linked_invoice_id = i.linked_invoice_id
+       FROM invoices i
+       WHERE wi.id = i.id AND i.linked_invoice_id IS NOT NULL
+         AND EXISTS (SELECT 1 FROM wholesale_invoices wi2 WHERE wi2.id = i.linked_invoice_id)`,
+      `INSERT INTO wholesale_invoice_lines (
+        id, tenant_id, branch_id, wholesale_invoice_id, pos, item_id, name, hsn, unit,
+        qty_milli, cost_minor, price_minor, discount_minor, tax_rate_bp, inclusive,
+        taxable_minor, cgst_minor, sgst_minor, igst_minor, total_minor, profit_minor,
+        orig_line_id, reason, restock
+      )
+      SELECT
+        il.id, il.tenant_id, il.branch_id, il.invoice_id, il.pos, il.item_id, il.name, il.hsn, il.unit,
+        il.qty_milli, COALESCE(it.cost_minor, 0), il.price_minor, COALESCE(il.discount_minor, 0),
+        COALESCE(il.tax_rate_bp, 0), COALESCE(il.inclusive, FALSE),
+        COALESCE(il.taxable_minor, 0), COALESCE(il.cgst_minor, 0), COALESCE(il.sgst_minor, 0), COALESCE(il.igst_minor, 0),
+        COALESCE(il.total_minor, 0),
+        COALESCE(il.total_minor, 0) - ROUND((il.qty_milli::numeric * COALESCE(it.cost_minor, 0)::numeric) / 1000.0)::bigint,
+        il.orig_line_id, il.reason, COALESCE(il.restock, TRUE)
+      FROM invoice_lines il
+      JOIN wholesale_invoices wi ON wi.id = il.invoice_id
+      LEFT JOIN items it ON it.id = il.item_id AND it.tenant_id = il.tenant_id
+      ON CONFLICT (id) DO NOTHING`,
+      `UPDATE wholesale_invoices wi
+       SET cogs_minor = COALESCE(agg.cogs, 0),
+           profit_minor = wi.total_minor - COALESCE(agg.cogs, 0),
+           line_discount_minor = COALESCE(agg.line_disc, 0)
+       FROM (
+         SELECT wholesale_invoice_id,
+                SUM(ROUND((qty_milli::numeric * cost_minor::numeric) / 1000.0)::bigint)::bigint AS cogs,
+                SUM(discount_minor)::bigint AS line_disc
+         FROM wholesale_invoice_lines
+         GROUP BY wholesale_invoice_id
+       ) agg
+       WHERE wi.id = agg.wholesale_invoice_id AND wi.cogs_minor = 0`,
+      `INSERT INTO wholesale_payments (
+        id, tenant_id, branch_id, wholesale_invoice_id, wholesale_customer_id,
+        payment_number, kind, method, amount_minor, reference, note, is_initial,
+        bdate, payment_date, status, reversed_by, reversed_at, reversal_reason, created_by, created_at
+      )
+      SELECT
+        p.id, p.tenant_id, p.branch_id, p.invoice_id,
+        COALESCE(p.wholesale_customer_id, wi.wholesale_customer_id),
+        p.payment_number,
+        CASE WHEN COALESCE(p.kind, 'receipt') = 'refund' THEN 'refund' ELSE 'receipt' END,
+        CASE WHEN LOWER(COALESCE(p.method, p.mode, 'cash')) IN ('cash', 'upi', 'cheque', 'bank', 'card')
+             THEN LOWER(COALESCE(p.method, p.mode, 'cash'))
+             ELSE 'bank' END,
+        p.amount_minor,
+        COALESCE(p.reference, p.reference_no),
+        p.note,
+        TRUE,
+        COALESCE(p.bdate, wi.bdate),
+        COALESCE(p.payment_date, p.created_at, now()),
+        CASE WHEN p.status = 'reversed' THEN 'reversed' ELSE 'posted' END,
+        p.reversed_by, p.reversed_at, p.reversal_reason, p.created_by, COALESCE(p.created_at, now())
+      FROM payments p
+      JOIN wholesale_invoices wi ON wi.id = p.invoice_id
+      ON CONFLICT (id) DO NOTHING`,
+      // Remove migrated wholesale rows from retail tables while keeping shared stock_moves untouched
+      `DO $$
+      DECLARE
+        migrated_ids TEXT[];
+      BEGIN
+        SELECT COALESCE(array_agg(id), ARRAY[]::TEXT[]) INTO migrated_ids FROM wholesale_invoices;
+        IF array_length(migrated_ids, 1) > 0 THEN
+          UPDATE stock_moves SET ref_type = 'wholesale_invoice' WHERE ref_id = ANY(migrated_ids) AND ref_type = 'invoice';
+          UPDATE messages SET invoice_id = NULL WHERE invoice_id = ANY(migrated_ids);
+          UPDATE sms_logs SET invoice_id = NULL WHERE invoice_id = ANY(migrated_ids);
+          UPDATE payment_attempts SET invoice_id = NULL WHERE invoice_id = ANY(migrated_ids);
+          UPDATE day_closing_adjustments SET invoice_id = NULL WHERE invoice_id = ANY(migrated_ids);
+          DELETE FROM payment_allocations WHERE invoice_id = ANY(migrated_ids) OR payment_id IN (SELECT id FROM payments WHERE invoice_id = ANY(migrated_ids));
+          DELETE FROM credit_allocations WHERE invoice_id = ANY(migrated_ids) OR credit_note_id = ANY(migrated_ids);
+          DELETE FROM supplier_payment_allocations WHERE payment_id IN (SELECT id FROM payments WHERE invoice_id = ANY(migrated_ids));
+          DELETE FROM refund_transactions WHERE credit_note_id = ANY(migrated_ids) OR orig_invoice_id = ANY(migrated_ids);
+          DELETE FROM store_credits WHERE credit_note_id = ANY(migrated_ids);
+          DELETE FROM payments WHERE invoice_id = ANY(migrated_ids);
+          DELETE FROM invoice_lines WHERE invoice_id = ANY(migrated_ids);
+          UPDATE invoices SET linked_invoice_id = NULL WHERE linked_invoice_id = ANY(migrated_ids);
+          DELETE FROM invoices WHERE id = ANY(migrated_ids);
+        END IF;
+      END $$`,
+    ],
+  },
+  {
+    version: 91,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS damaged_stock (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id),
+        branch_id TEXT REFERENCES branches(id),
+        damage_number TEXT NOT NULL,
+        damage_date DATE NOT NULL DEFAULT CURRENT_DATE,
+        item_id TEXT NOT NULL REFERENCES items(id),
+        item_name TEXT,
+        category TEXT,
+        sku TEXT,
+        barcode TEXT,
+        qty_milli BIGINT NOT NULL,
+        unit TEXT NOT NULL DEFAULT 'pcs',
+        cost_price_minor BIGINT NOT NULL DEFAULT 0,
+        selling_price_minor BIGINT NOT NULL DEFAULT 0,
+        roll_no TEXT,
+        batch_no TEXT,
+        size TEXT,
+        colour TEXT,
+        design TEXT,
+        fabric_type TEXT,
+        damage_reason TEXT NOT NULL,
+        custom_reason TEXT,
+        notes TEXT,
+        photo_url TEXT,
+        status TEXT NOT NULL DEFAULT 'DAMAGED' CHECK (status IN ('DAMAGED', 'DEFECTIVE', 'RETURN_PENDING', 'SENT_TO_SUPPLIER', 'REPLACEMENT_PENDING', 'SCRAPPED', 'RESOLVED')),
+        classification TEXT NOT NULL DEFAULT 'DAMAGED' CHECK (classification IN ('DAMAGED', 'DEFECTIVE')),
+        supplier_id TEXT REFERENCES parties(id),
+        purchase_id TEXT REFERENCES purchases(id),
+        reported_by TEXT NOT NULL REFERENCES users(id),
+        resolution_notes TEXT,
+        resolved_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `ALTER TABLE damaged_stock ADD COLUMN IF NOT EXISTS item_name TEXT`,
+      `ALTER TABLE damaged_stock ADD COLUMN IF NOT EXISTS category TEXT`,
+      `CREATE INDEX IF NOT EXISTS idx_damaged_stock_tenant ON damaged_stock (tenant_id, branch_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_damaged_stock_item ON damaged_stock (tenant_id, item_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_damaged_stock_supplier ON damaged_stock (tenant_id, supplier_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_damaged_stock_status ON damaged_stock (tenant_id, status)`,
+      `CREATE TABLE IF NOT EXISTS supplier_returns (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id),
+        branch_id TEXT REFERENCES branches(id),
+        return_number TEXT NOT NULL,
+        return_date DATE NOT NULL DEFAULT CURRENT_DATE,
+        supplier_id TEXT NOT NULL REFERENCES parties(id),
+        purchase_id TEXT REFERENCES purchases(id),
+        return_type TEXT NOT NULL DEFAULT 'REPLACEMENT' CHECK (return_type IN ('REPLACEMENT', 'REFUND', 'CREDIT_NOTE', 'SCRAP')),
+        status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'READY_TO_DISPATCH', 'SENT_TO_SUPPLIER', 'PARTIALLY_REPLACED', 'FULLY_REPLACED', 'REFUND_PENDING', 'CREDIT_NOTE_RECEIVED', 'CLOSED', 'REJECTED')),
+        dispatch_ref TEXT,
+        dispatch_date DATE,
+        total_items INTEGER NOT NULL DEFAULT 0,
+        total_qty_milli BIGINT NOT NULL DEFAULT 0,
+        notes TEXT,
+        created_by TEXT NOT NULL REFERENCES users(id),
+        approved_by TEXT REFERENCES users(id),
+        approved_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `ALTER TABLE supplier_returns ADD COLUMN IF NOT EXISTS total_items INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE supplier_returns ADD COLUMN IF NOT EXISTS total_qty_milli BIGINT NOT NULL DEFAULT 0`,
+      `CREATE INDEX IF NOT EXISTS idx_supplier_returns_tenant ON supplier_returns (tenant_id, branch_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_supplier_returns_supplier ON supplier_returns (tenant_id, supplier_id)`,
+      `CREATE TABLE IF NOT EXISTS supplier_return_lines (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id),
+        return_id TEXT NOT NULL REFERENCES supplier_returns(id) ON DELETE CASCADE,
+        damaged_stock_id TEXT REFERENCES damaged_stock(id),
+        item_id TEXT NOT NULL REFERENCES items(id),
+        item_name TEXT NOT NULL,
+        sku TEXT,
+        barcode TEXT,
+        qty_milli BIGINT NOT NULL,
+        unit TEXT NOT NULL DEFAULT 'pcs',
+        unit_cost_minor BIGINT NOT NULL DEFAULT 0,
+        roll_no TEXT,
+        batch_no TEXT,
+        size TEXT,
+        colour TEXT,
+        design TEXT,
+        fabric_type TEXT,
+        return_reason TEXT NOT NULL,
+        replaced_qty_milli BIGINT NOT NULL DEFAULT 0,
+        pending_qty_milli BIGINT NOT NULL,
+        notes TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_supplier_return_lines_return ON supplier_return_lines (return_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_supplier_return_lines_item ON supplier_return_lines (tenant_id, item_id)`,
+      `CREATE TABLE IF NOT EXISTS supplier_replacements (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id),
+        branch_id TEXT REFERENCES branches(id),
+        replacement_number TEXT NOT NULL,
+        return_id TEXT NOT NULL REFERENCES supplier_returns(id),
+        return_line_id TEXT NOT NULL REFERENCES supplier_return_lines(id),
+        supplier_id TEXT NOT NULL REFERENCES parties(id),
+        challan_no TEXT,
+        received_date DATE NOT NULL DEFAULT CURRENT_DATE,
+        original_item_id TEXT NOT NULL REFERENCES items(id),
+        replacement_item_id TEXT NOT NULL REFERENCES items(id),
+        qty_milli BIGINT NOT NULL,
+        unit TEXT NOT NULL DEFAULT 'pcs',
+        condition TEXT NOT NULL DEFAULT 'GOOD' CHECK (condition IN ('GOOD', 'DAMAGED', 'DEFECTIVE', 'SHORT_RECEIVED', 'WRONG_PRODUCT')),
+        batch_no TEXT,
+        roll_no TEXT,
+        size TEXT,
+        colour TEXT,
+        design TEXT,
+        fabric_type TEXT,
+        notes TEXT,
+        received_by TEXT NOT NULL REFERENCES users(id),
+        delivered_qty_milli BIGINT,
+        claimed_qty_milli BIGINT,
+        extra_qty_milli BIGINT NOT NULL DEFAULT 0,
+        extra_classification TEXT NOT NULL DEFAULT 'NONE' CHECK (extra_classification IN ('NONE', 'FREE_REPLACEMENT', 'CLAIM_ADJUSTMENT', 'PAID_PURCHASE', 'UNVERIFIED')),
+        extra_condition TEXT NOT NULL DEFAULT 'GOOD' CHECK (extra_condition IN ('GOOD', 'DAMAGED', 'DEFECTIVE', 'PENDING_INSPECTION')),
+        extra_saleable_qty_milli BIGINT NOT NULL DEFAULT 0,
+        extra_damaged_qty_milli BIGINT NOT NULL DEFAULT 0,
+        extra_unverified_qty_milli BIGINT NOT NULL DEFAULT 0,
+        original_damaged_qty_milli BIGINT NOT NULL DEFAULT 0,
+        total_saleable_qty_milli BIGINT NOT NULL DEFAULT 0,
+        total_damaged_qty_milli BIGINT NOT NULL DEFAULT 0,
+        adjusted_return_id TEXT REFERENCES supplier_returns(id),
+        adjusted_return_line_id TEXT REFERENCES supplier_return_lines(id),
+        purchase_id TEXT REFERENCES purchases(id),
+        extra_cost_minor BIGINT NOT NULL DEFAULT 0,
+        extra_tax_rate_bp INT NOT NULL DEFAULT 0,
+        supplier_invoice_no TEXT,
+        supplier_invoice_date TEXT,
+        supplier_confirmation_status TEXT NOT NULL DEFAULT 'CONFIRMED' CHECK (supplier_confirmation_status IN ('CONFIRMED', 'PENDING_CONFIRMATION', 'RESOLVED')),
+        supplier_confirmation_notes TEXT,
+        approved_by TEXT REFERENCES users(id),
+        approved_at TIMESTAMPTZ,
+        idempotency_key TEXT,
+        reconciled_qty_milli BIGINT NOT NULL DEFAULT 0,
+        import_batch_id TEXT,
+        reconciled_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ DEFAULT now()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_supplier_replacements_tenant ON supplier_replacements (tenant_id, branch_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_supplier_replacements_return ON supplier_replacements (return_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_supplier_replacements_idemp ON supplier_replacements (tenant_id, idempotency_key)`,
+      `CREATE INDEX IF NOT EXISTS idx_supplier_replacements_extra_cls ON supplier_replacements (tenant_id, extra_classification)`,
+      `CREATE INDEX IF NOT EXISTS idx_supplier_replacements_invoice ON supplier_replacements (tenant_id, UPPER(TRIM(supplier_invoice_no)))`,
+      `CREATE TABLE IF NOT EXISTS supplier_replacement_classifications (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id),
+        branch_id TEXT REFERENCES branches(id),
+        replacement_id TEXT NOT NULL REFERENCES supplier_replacements(id),
+        previous_classification TEXT,
+        new_classification TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        notes TEXT,
+        changed_by TEXT NOT NULL REFERENCES users(id),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sup_rep_class_rep ON supplier_replacement_classifications (tenant_id, replacement_id)`,
+      `ALTER TABLE wholesale_invoice_lines ADD COLUMN IF NOT EXISTS item_condition TEXT`,
+    ],
+  },
+  {
+    version: 92,
+    statements: [
+      `UPDATE subscription_plans
+       SET features = COALESCE(features, '{}'::jsonb) || '{"barcode_management": true}'::jsonb
+       WHERE upper(code) IN ('STANDARD', 'PRO', 'PREMIUM')`,
+    ],
+  },
+  {
+    version: 93,
+    statements: [
+      `ALTER TABLE purchases ALTER COLUMN supplier_id DROP NOT NULL`,
+    ],
+  },
 ];
 
 /**

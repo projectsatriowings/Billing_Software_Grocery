@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import type { Invoice, Party, User, Shop } from '../../api.ts';
-import { downloadInvoicePdf, triggerBlobDownload } from '../../api.ts';
+import { downloadInvoicePdf, triggerBlobDownload, withAuthToken } from '../../api.ts';
 import type { Branch } from '../../../../shared/types.ts';
 import {
   ReceiptIcon,
@@ -216,7 +216,7 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
               <span>View</span>
             </button>
             <a
-              href={`/api/credit-notes/${inv.id}/print?paper=thermal80&autoprint=true`}
+              href={withAuthToken(`/api/credit-notes/${inv.id}/print?paper=thermal80&autoprint=true`)}
               target="_blank"
               rel="noreferrer"
               className="bento-act-btn thermal"
@@ -226,7 +226,7 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
               <span>Thermal</span>
             </a>
             <a
-              href={`/api/credit-notes/${inv.id}/print?paper=a4`}
+              href={withAuthToken(`/api/credit-notes/${inv.id}/print?paper=a4`)}
               target="_blank"
               rel="noreferrer"
               className="bento-act-btn a4"
@@ -239,7 +239,7 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
         ) : (inv.invoiceType === 'wholesale' || (inv as any).invoice_type === 'wholesale') ? (
           <>
             <a
-              href={`/api/invoices/${inv.id}/print?paper=wholesale_a4&autoprint=true`}
+              href={withAuthToken(`/api/invoices/${inv.id}/print?paper=wholesale_a4&autoprint=true`)}
               target="_blank"
               rel="noreferrer"
               className="bento-act-btn a4"
@@ -277,7 +277,7 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
         ) : (
           <>
             <a
-              href={`/api/invoices/${inv.id}/print?paper=thermal80&autoprint=true`}
+              href={withAuthToken(`/api/invoices/${inv.id}/print?paper=thermal80&autoprint=true`)}
               target="_blank"
               rel="noreferrer"
               className="bento-act-btn thermal"
@@ -287,7 +287,7 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
               <span>Thermal</span>
             </a>
             <a
-              href={`/api/invoices/${inv.id}/print?paper=thermal80`}
+              href={withAuthToken(`/api/invoices/${inv.id}/print?paper=thermal80`)}
               target="_blank"
               rel="noreferrer"
               className="bento-act-btn view"

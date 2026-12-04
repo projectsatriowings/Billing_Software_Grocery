@@ -5,6 +5,7 @@ import { newId, encryptSecret } from '../security.ts';
 import { audit } from '../audit.ts';
 import { env } from '../env.ts';
 import { terminalEngine } from '../services/terminal/terminalEngine.ts';
+import { isMultiBranchEnabled, resolveWriteBranchId } from '../branchScope.ts';
 import type { CardTerminalRecord, TerminalProvider, TerminalConnectionMode } from '../services/terminal/types.ts';
 import { TERMINAL_PROVIDERS, TERMINAL_CONNECTION_MODES, CARD_NETWORKS } from '../../../shared/types.ts';
 
@@ -42,7 +43,8 @@ export function registerCardTerminals(r: Router): void {
   // 1. List terminals for tenant (optionally filter by branch)
   r.get('/api/terminals', requirePerm('sell'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
-    const branchId = ctx.query.branchId ? String(ctx.query.branchId) : null;
+    const multiBranch = await isMultiBranchEnabled(ctx);
+    const branchId = multiBranch && ctx.query.branchId ? String(ctx.query.branchId) : null;
 
     let sql = `
       SELECT t.*, b.name AS branch_name
@@ -66,7 +68,9 @@ export function registerCardTerminals(r: Router): void {
   // 2. Get active terminal for cashier's branch & counter
   r.get('/api/terminals/active', requirePerm('sell'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
-    const branchId = ctx.query.branchId ? String(ctx.query.branchId) : null;
+    const multiBranch = await isMultiBranchEnabled(ctx);
+    const rawBranchId = ctx.query.branchId ? String(ctx.query.branchId) : null;
+    const branchId = rawBranchId || (!multiBranch ? await resolveWriteBranchId(ctx) : null);
     const counter = ctx.query.counter ? String(ctx.query.counter) : null;
     const terminalId = ctx.query.terminalId ? String(ctx.query.terminalId) : null;
 
@@ -96,7 +100,8 @@ export function registerCardTerminals(r: Router): void {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
 
-    const branchId = V.str(b.branchId, 'Branch ID', { max: 64, required: true });
+    const branchId = await resolveWriteBranchId(ctx, b.branchId ?? b.branch_id);
+    if (!branchId) throw bad('Branch ID is required', 'BRANCH_REQUIRED');
     const name = V.str(b.name, 'Terminal Name', { max: 128, required: true });
     const provider = V.oneOf(b.provider, 'Provider', TERMINAL_PROVIDERS);
     const connectionMode = V.oneOf(b.connectionMode || 'integrated', 'Connection Mode', TERMINAL_CONNECTION_MODES);
@@ -335,7 +340,8 @@ export function registerCardTerminals(r: Router): void {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
 
-    const branchId = V.str(b.branchId, 'Branch ID', { max: 64, required: true });
+    const branchId = await resolveWriteBranchId(ctx, b.branchId ?? b.branch_id);
+    if (!branchId) throw bad('Branch ID is required', 'BRANCH_REQUIRED');
     const amountMinor = Math.floor(Number(b.amountMinor));
     if (isNaN(amountMinor) || amountMinor <= 0) {
       throw bad('amountMinor must be a positive integer in paise.');
