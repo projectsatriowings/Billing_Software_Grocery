@@ -367,10 +367,11 @@ export const SupplierDirectory: React.FC<SupplierDirectoryProps> = ({
   return (
     <div className="supplier-dir-root">
       {/* 1. TOP BENTO KPI CARDS STRIP */}
-      <div className="supplier-kpi-grid">
+      <div className="supplier-kpi-grid" style={{ display: 'flex', flexWrap: 'wrap' }}>
         {/* Total Registered Suppliers */}
         <div
           className={`supplier-kpi-card blue ${filterMode === 'all' ? 'selected' : ''}`}
+          style={{ width: '285px', maxWidth: '100%' }}
           onClick={() => setFilterMode('all')}
           title="Click to view all registered suppliers"
         >
@@ -676,10 +677,10 @@ export const SupplierDirectory: React.FC<SupplierDirectoryProps> = ({
           <table className="supplier-modern-table">
             <thead>
               <tr>
-                <th className="col-sticky-supplier" style={{ width: '32%', minWidth: '210px' }}>SUPPLIER / VENDOR NAME</th>
-                <th style={{ width: '22%', minWidth: '160px' }}>CONTACT</th>
-                <th style={{ width: '20%', minWidth: '150px' }}>GSTIN</th>
-                <th style={{ width: '26%', minWidth: '190px' }}>OUTSTANDING PAYABLE</th>
+                <th className="col-sticky-supplier" style={{ width: '34%', minWidth: '210px' }}>SUPPLIER / VENDOR NAME</th>
+                <th style={{ width: '24%', minWidth: '160px' }}>CONTACT</th>
+                <th style={{ width: '24%', minWidth: '160px' }}>GSTIN</th>
+                <th style={{ width: '18%', minWidth: '110px', textAlign: 'right' }}>ACTION</th>
               </tr>
             </thead>
             <tbody>
@@ -775,30 +776,30 @@ export const SupplierDirectory: React.FC<SupplierDirectoryProps> = ({
                       </div>
                     </td>
 
-                    {/* Outstanding Payable & Aging */}
-                    <td>
-                      <div className="supplier-payable-cell">
-                        {payable > 0 ? (
-                          <div className="payable-amount-box">
-                            <span className="payable-val mono">{formatRupees(payable)}</span>
-                            <div className="payable-meta-row">
-                              <span className="open-bills-count">
-                                {s.openPurchasesCount || 1} open bill{(s.openPurchasesCount || 1) > 1 ? 's' : ''}
-                              </span>
-                              {dueDateStatus && (
-                                <span className={`due-aging-tag ${dueDateStatus.isOverdue ? 'overdue' : 'upcoming'}`}>
-                                  {dueDateStatus.isOverdue ? '⚠️ ' : '⏱️ '}
-                                  {dueDateStatus.label}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="settled-status-pill">
-                            <span className="settled-check">✓</span>
-                            <span>No Dues • Settled</span>
-                          </div>
-                        )}
+                    {/* Action: Edit Supplier */}
+                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      <div className="supplier-actions-row" style={{ justifyContent: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="btn-action-edit mini"
+                          onClick={() => onEditSupplier(s)}
+                          title="Edit supplier details"
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px',
+                            padding: '0.35rem 0.75rem',
+                            borderRadius: '8px',
+                            fontSize: '0.8rem',
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                            <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path>
+                          </svg>
+                          <span>Edit</span>
+                        </button>
                       </div>
                     </td>
                   </tr>
