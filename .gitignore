@@ -27,3 +27,9 @@ win-unpacked/
 *.pdf
 *.apk
 
+# Google Cloud Vision Service Account credentials
+server/config/google-vision-key.json
+backend/config/google-vision-key.json
+**/google-vision-key.json
+
+

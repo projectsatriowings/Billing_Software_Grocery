@@ -33,6 +33,7 @@
     "@capacitor/camera": "^8.2.6",
     "@capacitor/core": "^8.6.2",
     "@capacitor/status-bar": "^8.0.4",
+    "@google-cloud/vision": "^6.2.0",
     "exceljs": "^4.4.0",
     "html5-qrcode": "^2.3.8",
     "jpeg-js": "^0.4.4",
