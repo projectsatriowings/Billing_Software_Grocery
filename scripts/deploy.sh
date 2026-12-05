@@ -27,5 +27,5 @@ done
 
 echo "❌ [Deploy] Server failed health check on port ${PORT}. Recent PM2 status & logs:"
 pm2 status || true
-pm2 logs billing-textile --lines 40 --nostream || true
+pm2 logs grocerybilling --lines 40 --nostream || true
 exit 1
