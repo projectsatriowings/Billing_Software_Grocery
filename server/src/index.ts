@@ -33,6 +33,10 @@ async function main() {
   const app = createApp(masterDb, { secret: env.jwtSecret, ttlSeconds: env.jwtTtlSeconds, staticDir, masterDb });
   const server = http.createServer(app);
   server.keepAliveTimeout = 65_000;
+  server.on('error', (err: any) => {
+    console.error(JSON.stringify({ level: 'error', msg: 'http server error', port: env.port, error: err?.message ?? String(err) }));
+    process.exit(1);
+  });
   server.listen(env.port, () => {
     console.log(JSON.stringify({ level: 'info', msg: 'billing server started', port: env.port, driver: masterDb.driver, serving: staticDir ? 'api + web app' : 'api only' }));
     verifyMailer().catch((err) => console.error('[Mailer] Startup check error:', err));
@@ -48,6 +52,10 @@ async function main() {
     httpsServer = https.createServer({ key: certData.private, cert: certData.cert }, app);
     httpsServer.keepAliveTimeout = 65_000;
     const httpsPort = env.port + 443;
+    httpsServer.on('error', (err: any) => {
+      console.warn(JSON.stringify({ level: 'warn', msg: 'https server could not start, continuing with http only', port: httpsPort, error: String(err?.message ?? err) }));
+      httpsServer = undefined;
+    });
     httpsServer.listen(httpsPort, () => {
       console.log(JSON.stringify({ level: 'info', msg: 'secure mobile scanner https server started', port: httpsPort }));
     });
