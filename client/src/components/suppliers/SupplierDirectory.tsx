@@ -390,70 +390,7 @@ export const SupplierDirectory: React.FC<SupplierDirectoryProps> = ({
           <div className="kpi-sub">Active supply chain partners for {shop?.name || 'Store'}</div>
         </div>
 
-        {/* Total Outstanding Payable */}
-        <div
-          className={`supplier-kpi-card rose ${filterMode === 'has_dues' ? 'selected' : ''}`}
-          onClick={() => setFilterMode('has_dues')}
-          title="Click to view suppliers with pending dues"
-        >
-          <div className="kpi-card-header">
-            <span className="kpi-icon-box rose">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-                <line x1="12" y1="1" x2="12" y2="23"></line>
-                <path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path>
-              </svg>
-            </span>
-            <span className="kpi-tag rose">{kpiStats.hasDuesCount} Vendors Due</span>
-          </div>
-          <div className="kpi-val mono text-rose">{formatRupees(kpiStats.totalPayableMinor)}</div>
-          <div className="kpi-label">Total Outstanding Payable</div>
-          <div className="kpi-sub">{kpiStats.totalOpenBills} unpaid purchase inward bills</div>
-        </div>
-
-        {/* Overdue Bills Alert */}
-        <div
-          className={`supplier-kpi-card amber ${filterMode === 'overdue' ? 'selected' : ''}`}
-          onClick={() => setFilterMode('overdue')}
-          title="Click to view suppliers with overdue bills"
-        >
-          <div className="kpi-card-header">
-            <span className="kpi-icon-box amber">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
-                <line x1="12" y1="9" x2="12" y2="13"></line>
-                <line x1="12" y1="17" x2="12.01" y2="17"></line>
-              </svg>
-            </span>
-            <span className="kpi-tag amber">{kpiStats.overdueCount > 0 ? '⚠️ Action Required' : 'On Track'}</span>
-          </div>
-          <div className="kpi-val mono text-amber">
-            {kpiStats.overdueCount} <span style={{ fontSize: '0.88rem', fontWeight: 600 }}>Vendors</span>
-          </div>
-          <div className="kpi-label">Overdue Bills Alert</div>
-          <div className="kpi-sub">
-            {kpiStats.overdueCount > 0 ? `${formatRupees(kpiStats.overduePayableMinor)} past payment due date` : 'No overdue supplier bills!'}
-          </div>
-        </div>
-
-        {/* Settled / Zero Dues */}
-        <div
-          className={`supplier-kpi-card emerald ${filterMode === 'zero_dues' ? 'selected' : ''}`}
-          onClick={() => setFilterMode('zero_dues')}
-          title="Click to view settled suppliers"
-        >
-          <div className="kpi-card-header">
-            <span className="kpi-icon-box emerald">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-                <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
-                <polyline points="22 4 12 14.01 9 11.01"></polyline>
-              </svg>
-            </span>
-            <span className="kpi-tag emerald">100% Cleared</span>
-          </div>
-          <div className="kpi-val mono text-emerald">{kpiStats.zeroDuesCount}</div>
-          <div className="kpi-label">Settled / No Dues</div>
-          <div className="kpi-sub">Vendors with zero pending balance</div>
-        </div>
+        {/* Total Outstanding Payable, Overdue Bills Alert, Settled / No Dues cards removed per user request */}
       </div>
 
       {/* 2. MAIN CARD & TOOLBAR */}
@@ -483,39 +420,6 @@ export const SupplierDirectory: React.FC<SupplierDirectoryProps> = ({
               </svg>
               <span>Add Supplier</span>
             </button>
-
-            <div className="supplier-sub-actions-row">
-              {canManagePurchases && (
-                <button
-                  type="button"
-                  className="btn-add-bill"
-                  onClick={() => onNewPurchase()}
-                  title="Record a new purchase bill / stock inward from any supplier"
-                >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                    <polyline points="14 2 14 8 20 8"></polyline>
-                    <line x1="12" y1="18" x2="12" y2="12"></line>
-                    <line x1="9" y1="15" x2="15" y2="15"></line>
-                  </svg>
-                  <span>+ Inward Bill</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                className="btn-export-csv"
-                onClick={handleExportCSV}
-                title="Download supplier directory as CSV"
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                  <polyline points="7 10 12 15 17 10"></polyline>
-                  <line x1="12" y1="15" x2="12" y2="3"></line>
-                </svg>
-                <span>Export CSV</span>
-              </button>
-            </div>
           </div>
         </div>
 
@@ -727,39 +631,6 @@ export const SupplierDirectory: React.FC<SupplierDirectoryProps> = ({
 
                 {/* Footer Actions */}
                 <div className="supplier-m-footer" onClick={(e) => e.stopPropagation()}>
-                  <div className="supplier-m-footer-actions">
-                    {canPayPurchases && payable > 0 && (
-                      <button
-                        type="button"
-                        className="btn-action-pay mini"
-                        onClick={() => onPaySupplier(s)}
-                        title="Pay this supplier"
-                      >
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
-                          <rect x="1" y="4" width="22" height="16" rx="2" ry="2"></rect>
-                          <line x1="1" y1="10" x2="23" y2="10"></line>
-                        </svg>
-                        <span>Pay Due</span>
-                      </button>
-                    )}
-
-                    {canManagePurchases && (
-                      <button
-                        type="button"
-                        className="btn-action-inward mini"
-                        onClick={() => onNewPurchase(s.id)}
-                        title="Record inward bill"
-                      >
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
-                          <polyline points="7 10 12 15 17 10"></polyline>
-                          <line x1="12" y1="15" x2="12" y2="3"></line>
-                          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                        </svg>
-                        <span>+ Inward Bill</span>
-                      </button>
-                    )}
-                  </div>
-
                   <span
                     className="supplier-m-view-link"
                     onClick={() => setSelectedSupplier(s)}
@@ -805,11 +676,10 @@ export const SupplierDirectory: React.FC<SupplierDirectoryProps> = ({
           <table className="supplier-modern-table">
             <thead>
               <tr>
-                <th className="col-sticky-supplier" style={{ width: '28%', minWidth: '200px' }}>SUPPLIER / VENDOR NAME</th>
-                <th style={{ width: '18%', minWidth: '150px' }}>CONTACT</th>
-                <th style={{ width: '16%', minWidth: '140px' }}>GSTIN</th>
-                <th style={{ width: '20%', minWidth: '180px' }}>OUTSTANDING PAYABLE</th>
-                <th style={{ width: '18%', minWidth: '220px', textAlign: 'right' }}>ACTIONS</th>
+                <th className="col-sticky-supplier" style={{ width: '32%', minWidth: '210px' }}>SUPPLIER / VENDOR NAME</th>
+                <th style={{ width: '22%', minWidth: '160px' }}>CONTACT</th>
+                <th style={{ width: '20%', minWidth: '150px' }}>GSTIN</th>
+                <th style={{ width: '26%', minWidth: '190px' }}>OUTSTANDING PAYABLE</th>
               </tr>
             </thead>
             <tbody>
@@ -931,71 +801,13 @@ export const SupplierDirectory: React.FC<SupplierDirectoryProps> = ({
                         )}
                       </div>
                     </td>
-
-                    {/* Modern Action Controls */}
-                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                      <div className="supplier-actions-row" onClick={(e) => e.stopPropagation()}>
-                        {/* Primary Settle / Pay Due button (when payable > 0) */}
-                        {canPayPurchases && payable > 0 && (
-                          <button
-                            type="button"
-                            className="btn-action-pay"
-                            onClick={() => onPaySupplier(s)}
-                            title="Pay this supplier oldest-purchase first (FIFO)"
-                          >
-                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
-                              <rect x="1" y="4" width="22" height="16" rx="2" ry="2"></rect>
-                              <line x1="1" y1="10" x2="23" y2="10"></line>
-                            </svg>
-                            <span>Pay Due</span>
-                          </button>
-                        )}
-
-                        {/* Stock Inward Shortcut */}
-                        {canManagePurchases && (
-                          <button
-                            type="button"
-                            className="btn-action-inward"
-                            onClick={() => onNewPurchase(s.id)}
-                            title="Record supplier bill / stock inward for this vendor"
-                          >
-                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
-                              <polyline points="7 10 12 15 17 10"></polyline>
-                              <line x1="12" y1="15" x2="12" y2="3"></line>
-                              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                            </svg>
-                            <span>+ Inward Bill</span>
-                          </button>
-                        )}
-
-                        {/* More Actions Toggle Button */}
-                        <div className="action-menu-wrap">
-                          <button
-                            type="button"
-                            className={`btn-action-more ${actionMenuOpenId === s.id ? 'active' : ''}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleToggleActionMenu(s.id, e.currentTarget);
-                            }}
-                            title="More options"
-                            aria-expanded={actionMenuOpenId === s.id}
-                          >
-                            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
-                              <circle cx="5" cy="12" r="2.2" />
-                              <circle cx="12" cy="12" r="2.2" />
-                              <circle cx="19" cy="12" r="2.2" />
-                            </svg>
-                          </button>
-                        </div>
-                      </div>
-                    </td>
                   </tr>
                 );
               })}
 
               {filteredSuppliers.length === 0 && (
                 <tr>
-                  <td colSpan={5}>
+                  <td colSpan={4}>
                     <div className="supplier-empty-state">
                       <div className="empty-icon-box">
                         <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" strokeWidth="1.8">

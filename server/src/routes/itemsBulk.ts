@@ -3,6 +3,7 @@ import { resolveBranchScope, resolveWriteBranchId } from '../branchScope.ts';
 import { bad, conflict, forbidden, type Router } from '../http.ts';
 import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
+import { validateGstin } from '../../../shared/tax.ts';
 import { generateUniqueShortSku, generateUniqueInternalBarcode, parseImportNumeric } from '../../../shared/bulkImport.ts';
 import { syncItemStockStatus } from '../services/stockStatus.ts';
 import { reconcilePendingTempSalesForInward, normalizeTempProductKey } from '../services/tempSaleReconcile.ts';
@@ -186,7 +187,7 @@ function validateRow(raw: Record<string, unknown>, rowIndex: number): { errors: 
       priceMinor: Math.round(priceRaw!),
       costMinor: costRaw !== null ? Math.round(costRaw) : 0,
       taxRateBp: taxRateBpRaw ?? 500,
-      taxInclusive: false,
+      taxInclusive: Boolean(raw.taxInclusive),
       openingQtyMilli: openingQtyRaw !== null ? Math.round(openingQtyRaw) : 0,
       reorderMilli: reorderRaw !== null ? Math.round(reorderRaw) : null,
       isRestock,
@@ -227,12 +228,25 @@ export function registerItemsBulk(r: Router) {
     if (b.rows.length === 0) throw bad('rows array is empty', 'VALIDATION', { field: 'rows' });
     if (b.rows.length > 500) throw bad('Cannot import more than 500 products at a time', 'VALIDATION', { field: 'rows' });
 
-    // ── Supplier validation (Optional global supplier + invoice/GST/date) ──
-    const supplierId = toStr(b.supplierId || b.partyId);
-    let supplier: { id: string; name: string; type: string; active: boolean; gstin: string | null } | null = null;
+    // ── Supplier validation & auto-resolution from invoice metadata ────────
+    let supplierId = toStr(b.supplierId || b.partyId);
+    const fallbackSupplierName = toStr(b.supplierName);
+    const rawFallbackGstin = toStr(b.supplierGstin)?.toUpperCase() || null;
+    const normalizeGstinSyntax = (raw: string | null): string | null => {
+      if (!raw) return null;
+      let g = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (g.length !== 15) return null;
+      const fixPanL = (s: string) => s.replace(/0/g, 'O').replace(/1/g, 'I').replace(/5/g, 'S').replace(/8/g, 'B');
+      const fixPanD = (s: string) => s.replace(/I/g, '1').replace(/O/g, '0');
+      g = g.slice(0, 2) + fixPanL(g.slice(2, 7)) + fixPanD(g.slice(7, 11)) + fixPanL(g[11]) + g.slice(12);
+      if (g[13] === '2' || g[13] === '0' || g[13] === 'O') g = g.slice(0, 13) + 'Z' + g.slice(14);
+      return /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(g) ? g : null;
+    };
+    const fallbackSupplierGstin = normalizeGstinSyntax(rawFallbackGstin);
+    let supplier: { id: string; name: string; type: string; active: boolean; gstin: string | null; state_code?: string | null; stateCode?: string | null } | null = null;
     if (supplierId) {
-      supplier = await ctx.db.one<{ id: string; name: string; type: string; active: boolean; gstin: string | null }>(
-        `SELECT id, name, type, active, gstin FROM parties WHERE id = ? AND tenant_id = ? AND type = 'supplier'`,
+      supplier = await ctx.db.one<{ id: string; name: string; type: string; active: boolean; gstin: string | null; state_code?: string | null; stateCode?: string | null }>(
+        `SELECT id, name, type, active, gstin, state_code FROM parties WHERE id = ? AND tenant_id = ? AND type = 'supplier'`,
         [supplierId, tenantId],
       ) ?? null;
       if (!supplier) {
@@ -241,15 +255,77 @@ export function registerItemsBulk(r: Router) {
       if (!supplier.active) {
         throw bad(`Supplier "${supplier.name}" is deactivated. Please select an active supplier.`, 'VALIDATION', { field: 'supplierId' });
       }
+      if (!supplier.gstin && fallbackSupplierGstin) {
+        const supState = fallbackSupplierGstin.slice(0, 2);
+        await ctx.db.exec(
+          `UPDATE parties SET gstin = ?, state_code = ? WHERE id = ? AND tenant_id = ?`,
+          [fallbackSupplierGstin, supState, supplier.id, tenantId],
+        );
+        supplier.gstin = fallbackSupplierGstin;
+        supplier.state_code = supState;
+      }
+    } else if (fallbackSupplierName) {
+      const validFallbackGstin = fallbackSupplierGstin && (validateGstin(fallbackSupplierGstin).ok || /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(fallbackSupplierGstin))
+        ? fallbackSupplierGstin
+        : null;
+      if (validFallbackGstin) {
+        supplier = await ctx.db.one<{ id: string; name: string; type: string; active: boolean; gstin: string | null; state_code?: string | null; stateCode?: string | null }>(
+          `SELECT id, name, type, active, gstin, state_code FROM parties WHERE tenant_id = ? AND type = 'supplier' AND UPPER(gstin) = UPPER(?) AND active = true LIMIT 1`,
+          [tenantId, validFallbackGstin],
+        ) ?? null;
+      }
+      if (!supplier) {
+        supplier = await ctx.db.one<{ id: string; name: string; type: string; active: boolean; gstin: string | null; state_code?: string | null; stateCode?: string | null }>(
+          `SELECT id, name, type, active, gstin, state_code FROM parties WHERE tenant_id = ? AND type = 'supplier' AND lower(trim(name)) = lower(trim(?)) AND active = true LIMIT 1`,
+          [tenantId, fallbackSupplierName],
+        ) ?? null;
+      }
+      if (supplier && !supplier.gstin && validFallbackGstin) {
+        const supState = validFallbackGstin.slice(0, 2);
+        await ctx.db.exec(
+          `UPDATE parties SET gstin = ?, state_code = ? WHERE id = ? AND tenant_id = ?`,
+          [validFallbackGstin, supState, supplier.id, tenantId],
+        );
+        supplier.gstin = validFallbackGstin;
+        supplier.state_code = supState;
+      }
+      if (!supplier) {
+        const shopStateRow = await ctx.db.one<{ state_code?: string; stateCode?: string }>('SELECT state_code FROM tenants WHERE id = ?', [tenantId]);
+        const gstStatePrefix = validFallbackGstin ? validFallbackGstin.slice(0, 2) : null;
+        const supStateCode = gstStatePrefix || shopStateRow?.stateCode || shopStateRow?.state_code || '33';
+        const newSupId = newId('p');
+        await ctx.db.exec(
+          `INSERT INTO parties (
+            id, tenant_id, branch_id, type, name, phone, email, gstin, state_code,
+            address, credit_limit_minor, loyalty_points, custom, active
+          ) VALUES (?, ?, ?, 'supplier', ?, NULL, NULL, ?, ?, NULL, 0, 0, '{}'::jsonb, true)`,
+          [newSupId, tenantId, branchId, fallbackSupplierName.slice(0, 120), validFallbackGstin, supStateCode],
+        );
+        supplier = {
+          id: newSupId,
+          name: fallbackSupplierName.slice(0, 120),
+          type: 'supplier',
+          active: true,
+          gstin: validFallbackGstin,
+          state_code: supStateCode,
+        };
+      }
+      supplierId = supplier.id;
     }
 
     const supplierInvoiceNumber = toStr(b.supplierInvoiceNumber)?.toUpperCase() || null;
     const gstAmountMinor = Math.max(0, Math.round(Number(b.gstAmountMinor ?? 0) || 0));
+    const todayStr = new Date().toISOString().slice(0, 10);
     const rawPurchaseDate = toStr(b.purchaseDate);
     const effectivePurchaseDate =
       rawPurchaseDate && /^\d{4}-\d{2}-\d{2}$/.test(rawPurchaseDate)
         ? rawPurchaseDate
-        : new Date().toISOString().slice(0, 10);
+        : todayStr;
+    const rawSupplierInvoiceDate = toStr(b.supplierInvoiceDate);
+    const effectiveSupplierInvoiceDate =
+      rawSupplierInvoiceDate && /^\d{4}-\d{2}-\d{2}$/.test(rawSupplierInvoiceDate)
+        ? (rawSupplierInvoiceDate > todayStr ? todayStr : rawSupplierInvoiceDate)
+        : effectivePurchaseDate;
 
     // ── Idempotency check ───────────────────────────────────────────────────
     const importBatchId = b.importBatchId ? String(b.importBatchId).trim() : null;
@@ -546,15 +622,20 @@ export function registerItemsBulk(r: Router) {
       }
     }
 
-    // ── Step 5: Get warehouse location ────────────────────────────────────────
+    // ── Step 5: Get warehouse location & tenant state code for tax split ───────
     let firstLocation = 'MAIN';
-    const shop = await ctx.db.one<{ locations: unknown }>('SELECT locations FROM tenants WHERE id = ?', [tenantId]);
+    const shop = await ctx.db.one<{ locations: unknown; state_code?: string; stateCode?: string }>('SELECT locations, state_code FROM tenants WHERE id = ?', [tenantId]);
     if (shop?.locations) {
       const locs = typeof shop.locations === 'string' ? JSON.parse(shop.locations) : shop.locations;
       if (Array.isArray(locs) && locs.length > 0 && typeof locs[0] === 'string' && locs[0].trim()) {
         firstLocation = locs[0].trim();
       }
     }
+    const shopState = shop?.stateCode ?? shop?.state_code ?? '33';
+    const supplierState = supplier
+      ? (supplier.stateCode ?? supplier.state_code ?? (supplier.gstin ? supplier.gstin.slice(0, 2) : shopState))
+      : shopState;
+    const isIntraState = !supplier?.gstin || supplierState === shopState;
 
     // Fetch existing SKUs for auto-SKU generator collision avoidance (within current branch)
     const allBranchSkus = new Set(
@@ -709,7 +790,7 @@ export function registerItemsBulk(r: Router) {
       const hasIncomingStock = validRestocks.some((r) => (r.openingQtyMilli ?? 0) > 0) ||
         rowsReadyForInsert.some((r) => (r.openingQtyMilli ?? 0) > 0);
 
-      if (hasIncomingStock && supplierId && supplier) {
+      if (hasIncomingStock && ((supplierId && supplier) || supplierInvoiceNumber)) {
         purchaseId = newId('pur');
         const seriesRow = await q.one<{ assignedNo?: number; assigned_no?: number }>(
           `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
@@ -721,6 +802,9 @@ export function registerItemsBulk(r: Router) {
         const seqNo = Number(seriesRow?.assignedNo ?? seriesRow?.assigned_no ?? 1);
         purchaseNumber = `PUR-${1000 + seqNo}`;
         const purBillRef = supplierInvoiceNumber || importId;
+        const purchaseNote = supplier
+          ? `Bulk import from ${supplier.name} (${purBillRef})`
+          : `Bulk Excel import (${purBillRef})`;
 
         await q.exec(
           `INSERT INTO purchases (
@@ -741,9 +825,9 @@ export function registerItemsBulk(r: Router) {
             ?, ?, ?, now()
           )`,
           [
-            purchaseId, tenantId, branchId, supplierId, purchaseNumber, purBillRef, purBillRef,
-            effectivePurchaseDate, effectivePurchaseDate, effectivePurchaseDate,
-            `Bulk import from ${supplier.name} (${purBillRef})`, ctx.user!.id, importId,
+            purchaseId, tenantId, branchId, supplier ? supplierId : null, purchaseNumber, purBillRef, purBillRef,
+            effectiveSupplierInvoiceDate, effectivePurchaseDate, effectivePurchaseDate,
+            purchaseNote, ctx.user!.id, importId,
           ],
         );
       }
@@ -753,6 +837,7 @@ export function registerItemsBulk(r: Router) {
       let purchaseTax = 0;
       let purchaseCgst = 0;
       let purchaseSgst = 0;
+      let purchaseIgst = 0;
       let purchaseTotal = 0;
       let purchaseLinesCount = 0;
       const insertedPurchaseLines: Array<{ id: string; lineSubtotal: number }> = [];
@@ -767,16 +852,26 @@ export function registerItemsBulk(r: Router) {
             const qtyMilli = row.openingQtyMilli!;
             const costMinor = row.costMinor ?? 0;
             const taxRateBp = row.taxRateBp ?? 500;
-            const lineSubtotal = Math.round((costMinor * qtyMilli) / 1000);
-            let lineTaxable = lineSubtotal;
+            const lineRawTotal = Math.round((costMinor * qtyMilli) / 1000);
+            let lineTaxable = lineRawTotal;
             let lineTax = 0;
+            let lineTotal = lineRawTotal;
+            let lineUnitCostMinor = costMinor;
             if (taxRateBp > 0) {
-              lineTaxable = lineSubtotal;
-              lineTax = Math.round((lineTaxable * taxRateBp) / 10000);
+              if (row.taxInclusive) {
+                lineTotal = lineRawTotal;
+                lineTaxable = Math.round((lineTotal * 10000) / (10000 + taxRateBp));
+                lineTax = Math.max(0, lineTotal - lineTaxable);
+                lineUnitCostMinor = Math.round((costMinor * 10000) / (10000 + taxRateBp));
+              } else {
+                lineTaxable = lineRawTotal;
+                lineTax = Math.round((lineTaxable * taxRateBp) / 10000);
+                lineTotal = lineTaxable + lineTax;
+              }
             }
-            const lineTotal = lineTaxable + lineTax;
-            const lineCgst = Math.round(lineTax / 2);
-            const lineSgst = lineTax - lineCgst;
+            const lineCgst = isIntraState ? Math.round(lineTax / 2) : 0;
+            const lineSgst = isIntraState ? lineTax - lineCgst : 0;
+            const lineIgst = isIntraState ? 0 : lineTax;
 
             let lineId: string | null = null;
             if (purchaseId) {
@@ -787,22 +882,23 @@ export function registerItemsBulk(r: Router) {
                   qty_milli, billed_qty_milli, received_qty_milli,
                   cost_minor, discount_minor, tax_rate_bp,
                   taxable_minor, tax_minor, cgst_minor, sgst_minor, igst_minor, total_minor
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 0, ?)`,
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
                 [
                   lineId, tenantId, branchId, purchaseId, itemId, row.name, row.hsn || null, row.unit || 'pcs',
                   qtyMilli, qtyMilli, qtyMilli,
-                  costMinor, taxRateBp,
-                  lineTaxable, lineTax, lineCgst, lineSgst, lineTotal,
+                  lineUnitCostMinor, taxRateBp,
+                  lineTaxable, lineTax, lineCgst, lineSgst, lineIgst, lineTotal,
                 ],
               );
-              purchaseSubtotal += lineSubtotal;
+              purchaseSubtotal += lineTaxable;
               purchaseTaxable += lineTaxable;
               purchaseTax += lineTax;
               purchaseCgst += lineCgst;
               purchaseSgst += lineSgst;
+              purchaseIgst += lineIgst;
               purchaseTotal += lineTotal;
               purchaseLinesCount++;
-              insertedPurchaseLines.push({ id: lineId, lineSubtotal });
+              insertedPurchaseLines.push({ id: lineId, lineSubtotal: lineTaxable });
             }
 
             const rec = await reconcilePendingTempSalesForInward(q, {
@@ -1102,16 +1198,26 @@ export function registerItemsBulk(r: Router) {
             const qtyMilli = row.openingQtyMilli!;
             const costMinor = row.costMinor ?? 0;
             const taxRateBp = row.taxRateBp ?? 500;
-            const lineSubtotal = Math.round((costMinor * qtyMilli) / 1000);
-            let lineTaxable = lineSubtotal;
+            const lineRawTotal = Math.round((costMinor * qtyMilli) / 1000);
+            let lineTaxable = lineRawTotal;
             let lineTax = 0;
+            let lineTotal = lineRawTotal;
+            let lineUnitCostMinor = costMinor;
             if (taxRateBp > 0) {
-              lineTaxable = lineSubtotal;
-              lineTax = Math.round((lineTaxable * taxRateBp) / 10000);
+              if (row.taxInclusive) {
+                lineTotal = lineRawTotal;
+                lineTaxable = Math.round((lineTotal * 10000) / (10000 + taxRateBp));
+                lineTax = Math.max(0, lineTotal - lineTaxable);
+                lineUnitCostMinor = Math.round((costMinor * 10000) / (10000 + taxRateBp));
+              } else {
+                lineTaxable = lineRawTotal;
+                lineTax = Math.round((lineTaxable * taxRateBp) / 10000);
+                lineTotal = lineTaxable + lineTax;
+              }
             }
-            const lineTotal = lineTaxable + lineTax;
-            const lineCgst = Math.round(lineTax / 2);
-            const lineSgst = lineTax - lineCgst;
+            const lineCgst = isIntraState ? Math.round(lineTax / 2) : 0;
+            const lineSgst = isIntraState ? lineTax - lineCgst : 0;
+            const lineIgst = isIntraState ? 0 : lineTax;
 
             let lineId: string | null = null;
             if (purchaseId) {
@@ -1122,22 +1228,23 @@ export function registerItemsBulk(r: Router) {
                   qty_milli, billed_qty_milli, received_qty_milli,
                   cost_minor, discount_minor, tax_rate_bp,
                   taxable_minor, tax_minor, cgst_minor, sgst_minor, igst_minor, total_minor
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 0, ?)`,
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
                 [
                   lineId, tenantId, branchId, purchaseId, id, row.name, row.hsn || null, row.unit || 'pcs',
                   qtyMilli, qtyMilli, qtyMilli,
-                  costMinor, taxRateBp,
-                  lineTaxable, lineTax, lineCgst, lineSgst, lineTotal,
+                  lineUnitCostMinor, taxRateBp,
+                  lineTaxable, lineTax, lineCgst, lineSgst, lineIgst, lineTotal,
                 ],
               );
-              purchaseSubtotal += lineSubtotal;
+              purchaseSubtotal += lineTaxable;
               purchaseTaxable += lineTaxable;
               purchaseTax += lineTax;
               purchaseCgst += lineCgst;
               purchaseSgst += lineSgst;
+              purchaseIgst += lineIgst;
               purchaseTotal += lineTotal;
               purchaseLinesCount++;
-              insertedPurchaseLines.push({ id: lineId, lineSubtotal });
+              insertedPurchaseLines.push({ id: lineId, lineSubtotal: lineTaxable });
             }
 
             const rec = await reconcilePendingTempSalesForInward(q, {
@@ -1206,13 +1313,15 @@ export function registerItemsBulk(r: Router) {
           let finalTax = purchaseTax;
           let finalCgst = purchaseCgst;
           let finalSgst = purchaseSgst;
+          let finalIgst = purchaseIgst;
           let finalTotal = purchaseTotal;
           let finalItc = purchaseTax;
 
-          if (gstAmountMinor > 0) {
+          if (gstAmountMinor > 0 && (purchaseTax === 0 || Math.abs(gstAmountMinor - purchaseTax) > 5)) {
             finalTax = gstAmountMinor;
-            finalCgst = Math.round(gstAmountMinor / 2);
-            finalSgst = gstAmountMinor - finalCgst;
+            finalCgst = isIntraState ? Math.round(gstAmountMinor / 2) : 0;
+            finalSgst = isIntraState ? gstAmountMinor - finalCgst : 0;
+            finalIgst = isIntraState ? 0 : gstAmountMinor;
             finalItc = gstAmountMinor;
             finalTotal = purchaseTaxable + gstAmountMinor;
 
@@ -1227,13 +1336,14 @@ export function registerItemsBulk(r: Router) {
                     ? Math.round((gstAmountMinor * pl.lineSubtotal) / totalBasis)
                     : Math.round(gstAmountMinor / insertedPurchaseLines.length));
               distributedTax += lineGst;
-              const lCgst = Math.round(lineGst / 2);
-              const lSgst = lineGst - lCgst;
+              const lCgst = isIntraState ? Math.round(lineGst / 2) : 0;
+              const lSgst = isIntraState ? lineGst - lCgst : 0;
+              const lIgst = isIntraState ? 0 : lineGst;
               await q.exec(
                 `UPDATE purchase_lines
-                 SET tax_minor = ?, cgst_minor = ?, sgst_minor = ?, total_minor = taxable_minor + ?
+                 SET tax_minor = ?, cgst_minor = ?, sgst_minor = ?, igst_minor = ?, total_minor = taxable_minor + ?
                  WHERE id = ?`,
-                [lineGst, lCgst, lSgst, lineGst, pl.id],
+                [lineGst, lCgst, lSgst, lIgst, lineGst, pl.id],
               );
             }
           }
@@ -1241,9 +1351,9 @@ export function registerItemsBulk(r: Router) {
           await q.exec(
             `UPDATE purchases
              SET subtotal_minor = ?, taxable_minor = ?, tax_minor = ?,
-                 cgst_minor = ?, sgst_minor = ?, itc_minor = ?, total_minor = ?, balance_minor = ?
+                 cgst_minor = ?, sgst_minor = ?, igst_minor = ?, itc_minor = ?, total_minor = ?, balance_minor = ?
              WHERE id = ?`,
-            [purchaseSubtotal, purchaseTaxable, finalTax, finalCgst, finalSgst, finalItc, finalTotal, finalTotal, purchaseId],
+            [purchaseSubtotal, purchaseTaxable, finalTax, finalCgst, finalSgst, finalIgst, finalItc, finalTotal, finalTotal, purchaseId],
           );
         } else {
           await q.exec('DELETE FROM purchases WHERE id = ?', [purchaseId]);

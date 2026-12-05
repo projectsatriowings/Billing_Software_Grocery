@@ -414,7 +414,17 @@ export function registerSupplierInvoices(r: Router): void {
       throw bad('No products provided for Excel export', 'EMPTY_PRODUCTS');
     }
 
-    const buffer = await generateTemplateExcel(products);
+    const invoiceMeta = b.invoiceMeta && typeof b.invoiceMeta === 'object' ? {
+      supplierName: typeof b.invoiceMeta.supplierName === 'string' ? b.invoiceMeta.supplierName.trim() : null,
+      supplierGstin: typeof b.invoiceMeta.supplierGstin === 'string' ? b.invoiceMeta.supplierGstin.trim().toUpperCase() : null,
+      invoiceNumber: typeof b.invoiceMeta.invoiceNumber === 'string' ? b.invoiceMeta.invoiceNumber.trim() : (typeof b.invoiceNumber === 'string' ? b.invoiceNumber.trim() : null),
+      invoiceDate: typeof b.invoiceMeta.invoiceDate === 'string' ? b.invoiceMeta.invoiceDate.trim() : null,
+      gstAmount: typeof b.invoiceMeta.gstAmount === 'number' && Number.isFinite(b.invoiceMeta.gstAmount) ? b.invoiceMeta.gstAmount : null,
+      subtotalAmount: typeof b.invoiceMeta.subtotalAmount === 'number' && Number.isFinite(b.invoiceMeta.subtotalAmount) ? b.invoiceMeta.subtotalAmount : null,
+      totalAmount: typeof b.invoiceMeta.totalAmount === 'number' && Number.isFinite(b.invoiceMeta.totalAmount) ? b.invoiceMeta.totalAmount : null,
+    } : null;
+
+    const buffer = await generateTemplateExcel(products, invoiceMeta);
 
     const invoiceNum = (b.invoiceNumber || 'INV').replace(/[^\w-]/g, '_');
     const dateStr = new Date().toISOString().slice(0, 10);

@@ -442,30 +442,32 @@ export function parseInvoiceMetadata(rawText: string, sparseText = ''): InvoiceM
   const lines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 
   // 1. GSTIN Extraction & OCR Correction
-  const GSTIN_REGEX = /\b([0-9Z]{2}[A-Z]{5}[0-9I]{4}[A-Z]{1}[1-9A-Z]{1}[Z20O][0-9A-Z]{1})\b/gi;
-  const gstinMatches: string[] = [];
-  let gm: RegExpExecArray | null;
-  while ((gm = GSTIN_REGEX.exec(fullText)) !== null) {
-    let g = gm[1].toUpperCase();
+  const normalizeOcrGstinToken = (raw: string): string => {
+    let g = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (g.length !== 15) return g;
     if (g.startsWith('Z')) g = '2' + g.slice(1);
     if (g[1] === 'O') g = g[0] + '9' + g.slice(2);
+    const fixPanLetter = (s: string) => s.replace(/0/g, 'O').replace(/1/g, 'I').replace(/5/g, 'S').replace(/8/g, 'B');
+    const fixPanDigit = (s: string) => s.replace(/I/g, '1').replace(/O/g, '0');
+    g = g.slice(0, 2) + fixPanLetter(g.slice(2, 7)) + fixPanDigit(g.slice(7, 11)) + fixPanLetter(g[11]) + g.slice(12);
     if (g[13] === '2' || g[13] === '0' || g[13] === 'O') {
       g = g.slice(0, 13) + 'Z' + g.slice(14);
     }
-    const dPart = g.slice(7, 11).replace(/I/g, '1').replace(/O/g, '0');
-    g = g.slice(0, 7) + dPart + g.slice(11);
-    if (!gstinMatches.includes(g)) {
+    return g;
+  };
+  const GSTIN_REGEX = /\b([0-9Z]{2}[A-Z0-9]{5}[0-9I]{4}[A-Z0-9]{1}[1-9A-Z]{1}[Z20O][0-9A-Z]{1})\b/gi;
+  const gstinMatches: string[] = [];
+  let gm: RegExpExecArray | null;
+  while ((gm = GSTIN_REGEX.exec(fullText)) !== null) {
+    const g = normalizeOcrGstinToken(gm[1]);
+    if (/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(g) && !gstinMatches.includes(g)) {
       gstinMatches.push(g);
     }
   }
 
   const labelGstinMatch = fullText.match(/GSTIN\s*[:.-]?\s*([A-Za-z0-9]{15})/i);
   if (labelGstinMatch) {
-    let g = labelGstinMatch[1].toUpperCase();
-    if (g.startsWith('Z')) g = '2' + g.slice(1);
-    if (g[13] === '2' || g[13] === '0' || g[13] === 'O') g = g.slice(0, 13) + 'Z' + g.slice(14);
-    const dPart = g.slice(7, 11).replace(/I/g, '1').replace(/O/g, '0');
-    g = g.slice(0, 7) + dPart + g.slice(11);
+    const g = normalizeOcrGstinToken(labelGstinMatch[1]);
     if (!gstinMatches.includes(g)) {
       gstinMatches.unshift(g);
     }
@@ -1639,8 +1641,21 @@ export function enrichWithCatalog(
   });
 }
 
+export interface TemplateExcelInvoiceMeta {
+  supplierName?: string | null;
+  supplierGstin?: string | null;
+  invoiceNumber?: string | null;
+  invoiceDate?: string | null;
+  gstAmount?: number | null;
+  subtotalAmount?: number | null;
+  totalAmount?: number | null;
+}
+
 // ── ExcelJS Generation: Exact 8-Column Template ──────────────────────────────
-export async function generateTemplateExcel(products: ExtractedProductItem[]): Promise<Buffer> {
+export async function generateTemplateExcel(
+  products: ExtractedProductItem[],
+  invoiceMeta?: TemplateExcelInvoiceMeta | null,
+): Promise<Buffer> {
   const workbook = new ExcelJS.Workbook();
   workbook.creator = 'Adaptive Billing Software';
   workbook.created = new Date();
@@ -1665,6 +1680,7 @@ export async function generateTemplateExcel(products: ExtractedProductItem[]): P
     { header: 'Cost Price', key: 'costPrice', width: 16 },
     { header: 'HSN', key: 'hsn', width: 14 },
     { header: 'GST Rate', key: 'gstRate', width: 14 },
+    { header: 'Price Inclusive', key: 'priceInclusive', width: 16 },
     { header: 'Opening Stock', key: 'openingStock', width: 16 },
   ];
 
@@ -1699,6 +1715,7 @@ export async function generateTemplateExcel(products: ExtractedProductItem[]): P
       costPrice: cpNum !== null && !isNaN(cpNum) ? cpNum : '',
       hsn: p.hsn ? String(p.hsn) : '',
       gstRate: p.gstRate || '5%',
+      priceInclusive: p.priceInclusive === 'No' ? 'No' : 'Yes',
       openingStock: !isNaN(stockNum) ? stockNum : 0,
     });
 
@@ -1710,7 +1727,8 @@ export async function generateTemplateExcel(products: ExtractedProductItem[]): P
     row.getCell(4).alignment = { vertical: 'middle', horizontal: 'right' };
     row.getCell(5).alignment = { vertical: 'middle', horizontal: 'center' };
     row.getCell(6).alignment = { vertical: 'middle', horizontal: 'center' };
-    row.getCell(7).alignment = { vertical: 'middle', horizontal: 'right' };
+    row.getCell(7).alignment = { vertical: 'middle', horizontal: 'center' };
+    row.getCell(8).alignment = { vertical: 'middle', horizontal: 'right' };
 
     if (spNum !== null && !isNaN(spNum)) {
       row.getCell(3).numFmt = '#,##0.00';
@@ -1719,8 +1737,21 @@ export async function generateTemplateExcel(products: ExtractedProductItem[]): P
       row.getCell(4).numFmt = '#,##0.00';
     }
     if (!isNaN(stockNum)) {
-      row.getCell(8).numFmt = '#,##0';
+      row.getCell(8).numFmt = Number.isInteger(stockNum) ? '#,##0' : '#,##0.###';
     }
+  }
+
+  // Embed hidden invoice metadata sheet so uploading this Excel in Bulk Import auto-links Supplier, Invoice & GST to Purchase Management
+  if (invoiceMeta && (invoiceMeta.supplierName || invoiceMeta.invoiceNumber || invoiceMeta.supplierGstin)) {
+    const metaSheet = workbook.addWorksheet('_InvoiceMeta', { state: 'veryHidden' });
+    metaSheet.addRow(['key', 'value']);
+    metaSheet.addRow(['supplierName', invoiceMeta.supplierName || '']);
+    metaSheet.addRow(['supplierGstin', invoiceMeta.supplierGstin || '']);
+    metaSheet.addRow(['invoiceNumber', invoiceMeta.invoiceNumber || '']);
+    metaSheet.addRow(['invoiceDate', invoiceMeta.invoiceDate || '']);
+    metaSheet.addRow(['gstAmount', invoiceMeta.gstAmount != null ? String(invoiceMeta.gstAmount) : '']);
+    metaSheet.addRow(['subtotalAmount', invoiceMeta.subtotalAmount != null ? String(invoiceMeta.subtotalAmount) : '']);
+    metaSheet.addRow(['totalAmount', invoiceMeta.totalAmount != null ? String(invoiceMeta.totalAmount) : '']);
   }
 
   const arrayBuffer = await workbook.xlsx.writeBuffer();

@@ -1595,7 +1595,10 @@ export const bulkImportItems = (
   branchId?: string | null,
   supplierId?: string | null,
   options?: {
+    supplierName?: string | null;
+    supplierGstin?: string | null;
     supplierInvoiceNumber?: string | null;
+    supplierInvoiceDate?: string | null;
     gstAmountMinor?: number | null;
     purchaseDate?: string | null;
   },
@@ -1607,7 +1610,10 @@ export const bulkImportItems = (
       importBatchId,
       branchId: branchId || undefined,
       supplierId: supplierId || undefined,
+      supplierName: options?.supplierName || undefined,
+      supplierGstin: options?.supplierGstin || undefined,
       supplierInvoiceNumber: options?.supplierInvoiceNumber || undefined,
+      supplierInvoiceDate: options?.supplierInvoiceDate || undefined,
       gstAmountMinor: options?.gstAmountMinor ?? undefined,
       purchaseDate: options?.purchaseDate || undefined,
     }),
@@ -3503,6 +3509,15 @@ export function triggerBlobDownload(blob: Blob, fallbackFilename: string = 'Invo
 export const exportSupplierInvoiceExcel = async (payload: {
   products: ExtractedSupplierInvoiceItem[];
   invoiceNumber?: string;
+  invoiceMeta?: {
+    supplierName?: string | null;
+    supplierGstin?: string | null;
+    invoiceNumber?: string | null;
+    invoiceDate?: string | null;
+    gstAmount?: number | null;
+    subtotalAmount?: number | null;
+    totalAmount?: number | null;
+  };
 }): Promise<DownloadableExcelBlob> => {
   const invoiceNum = (payload.invoiceNumber || 'INV').replace(/[^\w-]/g, '_');
   const dateStr = new Date().toISOString().slice(0, 10);

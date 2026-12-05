@@ -9245,11 +9245,16 @@ export function App() {
               <div
                 className="sidebar-brand"
                 onClick={() => {
-                  navigateTo('dashboard');
+                  if (isDeveloperUser) {
+                    setActiveTab('settings');
+                    setActiveSettingsTab('Developer Dashboard');
+                  } else {
+                    navigateTo('dashboard');
+                  }
                   setIsMobileSidebarOpen(false);
                 }}
                 style={{ cursor: 'pointer' }}
-                title={`${shop?.name || 'Adaptive Billing'} · Cloud POS & GST`}
+                title={isDeveloperUser ? 'Developer Portal' : `${shop?.name || 'Adaptive Billing'} · Cloud POS & GST`}
               >
                 <div
                   className="sidebar-brand-icon"
@@ -9328,9 +9333,11 @@ export function App() {
             <nav className="sidebar-nav">
               {isDeveloperUser ? (
                 <>
-                  <div style={{ padding: '0.25rem 0.75rem 0.45rem', fontSize: '0.7rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.07em', color: 'rgba(255,255,255,0.55)' }}>
-                    Configuration
-                  </div>
+                  {!isSidebarCollapsed && (
+                    <div style={{ padding: '0.25rem 0.75rem 0.45rem', fontSize: '0.7rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.07em', color: 'rgba(255,255,255,0.55)' }}>
+                      Configuration
+                    </div>
+                  )}
                   {(
                     [
                       { tab: 'Developer Dashboard', label: 'Developer Dashboard', icon: Rocket },
@@ -10076,6 +10083,11 @@ export function App() {
           onPurchasesClick={() => {
             setActiveTab('purchases');
             loadPurchases();
+          }}
+          activeSettingsTab={activeSettingsTab}
+          onSelectSettingsTab={(subTab) => {
+            setActiveTab('settings');
+            setActiveSettingsTab(subTab);
           }}
         />
 
@@ -16590,26 +16602,6 @@ export function App() {
                                 setPurchasePage(1);
                               }}
                             />
-                            {can(user?.role as any, 'purchases') && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="btn btn-secondary"
-                                  style={{ padding: '0.45rem 0.85rem', fontSize: '0.82rem', display: 'inline-flex', alignItems: 'center', gap: '6px', borderColor: '#c4b5fd', color: '#5b21b6', background: '#f5f3ff' }}
-                                  onClick={() => setShowPurchaseOcrModal(true)}
-                                >
-                                  <ScanLine size={15} /> Scan / Upload Invoice
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-primary"
-                                  style={{ padding: '0.45rem 0.9rem', fontSize: '0.82rem', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                                  onClick={() => openNewPurchaseModal()}
-                                >
-                                  <PlusIcon size={14} /> New Purchase
-                                </button>
-                              </>
-                            )}
                           </div>
                         </div>
 
@@ -20059,7 +20051,8 @@ export function App() {
               loadItems();
               loadCategories();
               loadParties();
-              showToast('Bulk import completed! Products updated.');
+              loadPurchases();
+              showToast('Bulk import completed! Products & Purchase Management updated.');
             }}
           />
         )}
@@ -20071,11 +20064,6 @@ export function App() {
             existingItems={items}
             onClose={() => setShowSupplierInvoiceConverter(false)}
             onSupplierSaved={() => loadParties()}
-            onPurchaseSaved={() => {
-              loadPurchases();
-              loadItems();
-              loadParties();
-            }}
             onOpenBulkImport={() => {
               setShowSupplierInvoiceConverter(false);
               setShowBulkImportModal(true);
@@ -23515,81 +23503,14 @@ export function App() {
                   )}
                 </div>
 
-                <div className="modal-footer" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.85rem 1rem', borderTop: '1px solid #e2e8f0', background: '#f8fafc' }}>
-                  <div style={{ display: 'flex', gap: '0.5rem' }}>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      style={{ background: '#e0e7ff', color: '#4338ca', borderColor: '#c7d2fe', fontWeight: 600 }}
-                      onClick={() => {
-                        const prev = pur;
-                        setSelectedPurchaseDetails(null);
-                        handleRepeatPreviousPurchase(prev);
-                        setShowPurchaseModal(true);
-                      }}
-                      title="Load all items from this bill into a new purchase"
-                    >
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}><RotateCcwIcon size={14} /> Reorder Bill</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() => window.open(withAuthToken(`/api/purchases/${pur.id}/print?format=a4`), '_blank')}
-                    >
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}><PrinterIcon size={14} /> Print A4</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() => window.open(withAuthToken(`/api/purchases/${pur.id}/print?format=thermal`), '_blank')}
-                    >
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}><PrinterIcon size={14} /> Print Thermal</span>
-                    </button>
-                  </div>
-                  <div style={{ display: 'flex', gap: '0.5rem' }}>
-                    {!isVoided && (pur.balanceMinor || 0) > 0 && can(user?.role as any, 'purchases.pay') && (
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        style={{ background: '#10b981', borderColor: '#10b981' }}
-                        onClick={() => {
-                          const sup = parties.find((part) => part.id === pur.supplierId);
-                          if (sup) {
-                            handleOpenPaySupplier(sup);
-                          } else {
-                            handleOpenPaySupplier({
-                              id: pur.supplierId,
-                              name: pur.supplierName || 'Supplier',
-                              phone: pur.supplierPhone,
-                              payableMinor: pur.balanceMinor,
-                              openPurchasesCount: 1,
-                              type: 'supplier',
-                              creditLimitMinor: 0,
-                            });
-                          }
-                        }}
-                      >
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}><CreditCardIcon size={14} /> Pay Supplier</span>
-                      </button>
-                    )}
-                    {!isVoided && can(user?.role as any, 'purchases.void') && (
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        style={{ color: '#ef4444' }}
-                        onClick={() => handleOpenVoidPurchase(pur)}
-                      >
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}><Trash2Icon size={14} /> Void Purchase</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() => setSelectedPurchaseDetails(null)}
-                    >
-                      Close
-                    </button>
-                  </div>
+                <div className="modal-footer" style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', padding: '0.85rem 1rem', borderTop: '1px solid #e2e8f0', background: '#f8fafc' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setSelectedPurchaseDetails(null)}
+                  >
+                    Close
+                  </button>
                 </div>
               </div>
             </div>

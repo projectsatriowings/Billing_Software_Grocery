@@ -23,7 +23,6 @@ interface Props {
   onClose: () => void;
   onOpenBulkImport?: () => void;
   onSupplierSaved?: (party?: Party) => void;
-  onPurchaseSaved?: (purchase?: any) => void;
 }
 
 type WizardStep = 'upload' | 'extracting' | 'review' | 'download';
@@ -71,11 +70,10 @@ function toIsoDateInput(raw?: string | null): string {
 
 export function SupplierInvoiceConverterModal({
   suppliers = [],
-  existingItems = [],
+  existingItems: _existingItems = [],
   onClose,
   onOpenBulkImport,
   onSupplierSaved,
-  onPurchaseSaved,
 }: Props) {
   const [step, setStep] = useState<WizardStep>('upload');
   const [file, setFile] = useState<File | null>(null);
@@ -106,8 +104,6 @@ export function SupplierInvoiceConverterModal({
   const [localSuppliers, setLocalSuppliers] = useState<Party[]>([]);
   const [isSavingSupplier, setIsSavingSupplier] = useState(false);
   const [supplierSaveStatus, setSupplierSaveStatus] = useState<string>('');
-  const [isSavingPurchase, setIsSavingPurchase] = useState(false);
-  const [purchaseSaveMessage, setPurchaseSaveMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Download state
   const [downloadBlob, setDownloadBlob] = useState<Blob | null>(null);
@@ -368,7 +364,11 @@ export function SupplierInvoiceConverterModal({
   // Save or match supplier into the `parties` (supplier) table without creating duplicates
   const ensureSupplierSaved = async (showNotice = true): Promise<Party | null> => {
     const cleanName = (metadata.supplierName || '').trim();
-    const cleanGstin = (metadata.supplierGstin || '').trim().toUpperCase();
+    const rawGstin = (metadata.supplierGstin || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const cleanGstin = rawGstin.length === 15
+      ? rawGstin.slice(0, 2) + rawGstin.slice(2, 7).replace(/0/g, 'O').replace(/1/g, 'I') + rawGstin.slice(7, 11).replace(/I/g, '1').replace(/O/g, '0') + rawGstin[11].replace(/0/g, 'O') + rawGstin.slice(12)
+      : rawGstin;
+    const isSyntacticGstin = /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(cleanGstin);
     if (!cleanName || /^unspecified supplier$/i.test(cleanName)) {
       if (showNotice) {
         alert('Please enter a Supplier Name before saving.');
@@ -384,11 +384,11 @@ export function SupplierInvoiceConverterModal({
     );
     if (existing) {
       let resolvedParty = existing;
-      if (/^[0-9A-Z]{15}$/.test(cleanGstin) && (!existing.gstin || !existing.gstin.trim())) {
+      if (isSyntacticGstin && (!existing.gstin || !existing.gstin.trim())) {
         try {
           const patched = await api<{ party: Party }>(`/api/parties/${existing.id}`, {
             method: 'PATCH',
-            body: JSON.stringify({ gstin: cleanGstin }),
+            body: JSON.stringify({ gstin: cleanGstin, allowUnverifiedGstin: true }),
           });
           if (patched?.party) {
             resolvedParty = patched.party;
@@ -413,15 +413,35 @@ export function SupplierInvoiceConverterModal({
         type: 'supplier',
         name: cleanName,
       };
-      if (/^[0-9A-Z]{15}$/.test(cleanGstin)) {
+      if (isSyntacticGstin) {
         payload.gstin = cleanGstin;
+        payload.allowUnverifiedGstin = true;
       }
-      const res = await api<{ party: Party }>('/api/parties', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
+      let res: { party: Party } | null = null;
+      try {
+        res = await api<{ party: Party }>('/api/parties', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+      } catch (firstErr: any) {
+        if (payload.gstin && (firstErr?.status === 400 || /gstin|check character|valid/i.test(firstErr?.message || ''))) {
+          const fallbackPayload: Record<string, any> = { type: 'supplier', name: cleanName };
+          if (/^\d{2}/.test(cleanGstin)) {
+            fallbackPayload.stateCode = cleanGstin.slice(0, 2);
+          }
+          res = await api<{ party: Party }>('/api/parties', {
+            method: 'POST',
+            body: JSON.stringify(fallbackPayload),
+          });
+        } else if (firstErr?.status === 409 && firstErr?.details?.existingId) {
+          const existingParty = await api<{ party: Party }>(`/api/parties/${firstErr.details.existingId}`);
+          res = existingParty;
+        } else {
+          throw firstErr;
+        }
+      }
       if (res?.party) {
-        setLocalSuppliers((prev) => [...prev, res.party]);
+        setLocalSuppliers((prev) => [...prev.filter((p) => p.id !== res!.party.id), res!.party]);
         setSelectedSupplierId(res.party.id);
         onSupplierSaved?.(res.party);
         if (showNotice) {
@@ -441,132 +461,6 @@ export function SupplierInvoiceConverterModal({
     }
   };
 
-  // Save Supplier + Items + Purchase Bill into Purchase Management
-  const handleSaveToPurchase = async () => {
-    setPurchaseSaveMessage(null);
-    const validRows = products.filter((p) => p.name.trim());
-    if (validRows.length === 0) {
-      setPurchaseSaveMessage({ type: 'error', text: 'Add at least one product row with a name before saving to Purchase Management.' });
-      return;
-    }
-    const cleanSupplierName = (metadata.supplierName || '').trim();
-    if (!cleanSupplierName) {
-      setPurchaseSaveMessage({ type: 'error', text: 'Please enter a Supplier Name before saving to Purchase Management.' });
-      return;
-    }
-    const cleanInvoiceNumber = (metadata.invoiceNumber || '').trim();
-    if (!cleanInvoiceNumber) {
-      setPurchaseSaveMessage({ type: 'error', text: 'Please enter the Supplier Invoice Number before saving to Purchase Management.' });
-      return;
-    }
-
-    setIsSavingPurchase(true);
-    try {
-      const savedSupplier = await ensureSupplierSaved(false);
-      if (!savedSupplier) {
-        setPurchaseSaveMessage({ type: 'error', text: 'Could not save or resolve supplier. Please check the Supplier Name and GSTIN.' });
-        return;
-      }
-
-      const todayIso = new Date().toISOString().slice(0, 10);
-      const parsedInvIso = toIsoDateInput(metadata.invoiceDate);
-      const supplierInvoiceDate = parsedInvIso && parsedInvIso <= todayIso ? parsedInvIso : todayIso;
-
-      const knownItems: Item[] = [...existingItems];
-      const purchaseLines: Array<{
-        itemId: string;
-        receivedQtyMilli: number;
-        billedQtyMilli: number;
-        costMinor: number;
-        discountMinor: number;
-        taxRateBp: number;
-        inclusive: boolean;
-      }> = [];
-
-      for (const row of validRows) {
-        const cleanItemName = row.name.trim().slice(0, 120);
-        const qtyRaw = parseImportNumeric(row.openingStock);
-        const qty = qtyRaw !== null && qtyRaw > 0 ? qtyRaw : 1;
-        const unitCostRaw = parseImportNumeric(row.costPrice);
-        const unitCost = unitCostRaw !== null && unitCostRaw >= 0 ? unitCostRaw : 0;
-        const gstRaw = parseImportNumeric((row.gstRate || '').replace('%', ''));
-        const gstPct = gstRaw !== null && gstRaw >= 0 ? gstRaw : 0;
-        const spRaw = parseImportNumeric(row.sellingPrice);
-        const sellingPrice = spRaw !== null && spRaw > 0 ? spRaw : 0;
-
-        const costMinor = Math.max(0, Math.round(unitCost * 100));
-        const priceMinor = sellingPrice > 0 ? Math.round(sellingPrice * 100) : costMinor;
-        const taxRateBp = Math.max(0, Math.min(10000, Math.round(gstPct * 100)));
-        const qtyMilli = Math.max(1, Math.round(qty * 1000));
-
-        let targetItem = knownItems.find(
-          (it) => it.name.trim().toLowerCase() === cleanItemName.toLowerCase(),
-        );
-        if (!targetItem) {
-          const itemPayload: Record<string, any> = {
-            name: cleanItemName,
-            unit: (row.uom || 'pcs').trim().toLowerCase() || 'pcs',
-            priceMinor,
-            costMinor,
-            taxRateBp,
-            preferredSupplierId: savedSupplier.id,
-            openingQtyMilli: 0,
-          };
-          if (row.hsn && row.hsn.trim()) {
-            itemPayload.hsn = row.hsn.trim().slice(0, 20);
-          }
-          const created = await api<{ item: Item }>('/api/items', {
-            method: 'POST',
-            body: JSON.stringify(itemPayload),
-          });
-          if (!created?.item?.id) {
-            throw new Error(`Failed to create catalog item "${cleanItemName}"`);
-          }
-          targetItem = created.item;
-          knownItems.push(targetItem);
-        }
-
-        purchaseLines.push({
-          itemId: targetItem.id,
-          receivedQtyMilli: qtyMilli,
-          billedQtyMilli: qtyMilli,
-          costMinor,
-          discountMinor: 0,
-          taxRateBp,
-          inclusive: row.priceInclusive === 'Yes',
-        });
-      }
-
-      const res = await api<{ purchase?: { id?: string; purchaseNumber?: string } }>('/api/purchases', {
-        method: 'POST',
-        body: JSON.stringify({
-          supplierId: savedSupplier.id,
-          supplierInvoiceNumber: cleanInvoiceNumber,
-          supplierInvoiceDate,
-          purchaseDate: todayIso,
-          paymentMethod: 'bank',
-          paidMinor: 0,
-          lines: purchaseLines,
-          note: 'Saved from Supplier Invoice OCR',
-        }),
-      });
-
-      const purLabel = res?.purchase?.purchaseNumber || cleanInvoiceNumber;
-      setPurchaseSaveMessage({
-        type: 'success',
-        text: `Saved to Purchase Management (${purLabel}) with supplier "${savedSupplier.name}" and ${purchaseLines.length} item${purchaseLines.length > 1 ? 's' : ''}.`,
-      });
-      onPurchaseSaved?.(res?.purchase);
-    } catch (err: any) {
-      setPurchaseSaveMessage({
-        type: 'error',
-        text: err?.message || 'Failed to save purchase into Purchase Management.',
-      });
-    } finally {
-      setIsSavingPurchase(false);
-    }
-  };
-
   // Generate Excel and Proceed to Download Step
   const handleGenerateExcel = async () => {
     if (products.length === 0) {
@@ -581,9 +475,32 @@ export function SupplierInvoiceConverterModal({
       if (metadata.supplierName.trim()) {
         await ensureSupplierSaved(false).catch(() => null);
       }
+      const computedLineGst = products.reduce((sum, p) => {
+        const cp = parseImportNumeric(p.costPrice) || 0;
+        const qty = parseImportNumeric(p.openingStock) || 0;
+        const gstPct = parseImportNumeric((p.gstRate || '').replace('%', '')) || 0;
+        if (cp <= 0 || qty <= 0 || gstPct <= 0) return sum;
+        const lineTotal = cp * qty;
+        if (p.priceInclusive === 'Yes') {
+          return sum + (lineTotal - lineTotal / (1 + gstPct / 100));
+        }
+        return sum + (lineTotal * gstPct) / 100;
+      }, 0);
+      const summaryGst = (metadata.cgstAmount ?? 0) + (metadata.sgstAmount ?? 0) + (metadata.igstAmount ?? 0);
+      const effectiveGst = summaryGst > 0 ? summaryGst : Math.round(computedLineGst * 100) / 100;
+      const isoInvDate = toIsoDateInput(metadata.invoiceDate) || (metadata.invoiceDate || '').trim();
       const blob = await exportSupplierInvoiceExcel({
         products,
         invoiceNumber: metadata.invoiceNumber || 'INV',
+        invoiceMeta: {
+          supplierName: metadata.supplierName.trim() || null,
+          supplierGstin: (metadata.supplierGstin || '').trim().toUpperCase() || null,
+          invoiceNumber: (metadata.invoiceNumber || '').trim() || null,
+          invoiceDate: isoInvDate || null,
+          gstAmount: effectiveGst > 0 ? Math.round(effectiveGst * 100) / 100 : null,
+          subtotalAmount: metadata.subtotalAmount ?? null,
+          totalAmount: metadata.totalAmount ?? Math.round(totalExtractedCost * 100) / 100,
+        },
       });
       const resolvedFilename = blob.filename || downloadFilename;
       setDownloadFilename(resolvedFilename);
@@ -1074,7 +991,6 @@ export function SupplierInvoiceConverterModal({
                       value={metadata.invoiceNumber || ''}
                       onChange={(e) => {
                         setMetadata((prev) => ({ ...prev, invoiceNumber: e.target.value }));
-                        setPurchaseSaveMessage(null);
                       }}
                       placeholder="Invoice No."
                       style={{
@@ -1099,7 +1015,6 @@ export function SupplierInvoiceConverterModal({
                       value={toIsoDateInput(metadata.invoiceDate)}
                       onChange={(e) => {
                         setMetadata((prev) => ({ ...prev, invoiceDate: e.target.value }));
-                        setPurchaseSaveMessage(null);
                       }}
                       style={{
                         padding: '0.3rem 0.45rem',
@@ -1181,32 +1096,6 @@ export function SupplierInvoiceConverterModal({
                   >
                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
                     <span>Add Row</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    id="save-invoice-to-purchase-btn"
-                    onClick={handleSaveToPurchase}
-                    disabled={isSavingPurchase || products.length === 0}
-                    title="Save supplier, items, and purchase entry into Purchase Management"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '0.45rem',
-                      padding: '0.45rem 1.05rem',
-                      borderRadius: '8px',
-                      background: products.length === 0 ? '#94a3b8' : 'linear-gradient(135deg, #4f46e5 0%, #4338ca 100%)',
-                      color: '#ffffff',
-                      border: 'none',
-                      fontWeight: 700,
-                      fontSize: '0.86rem',
-                      cursor: products.length === 0 || isSavingPurchase ? 'not-allowed' : 'pointer',
-                      boxShadow: products.length === 0 ? 'none' : '0 2px 8px rgba(79, 70, 229, 0.28)',
-                      opacity: products.length === 0 || isSavingPurchase ? 0.75 : 1,
-                    }}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
-                    <span>{isSavingPurchase ? 'Saving Purchase...' : 'Save to Purchases'}</span>
                   </button>
 
                   <button
@@ -1301,32 +1190,6 @@ export function SupplierInvoiceConverterModal({
                       ✕
                     </button>
                   </div>
-                </div>
-              )}
-
-              {/* Purchase Management Save Status Banner */}
-              {purchaseSaveMessage && (
-                <div style={{
-                  padding: '0.65rem 1.5rem',
-                  background: purchaseSaveMessage.type === 'success' ? '#f0fdf4' : '#fef2f2',
-                  borderBottom: `1px solid ${purchaseSaveMessage.type === 'success' ? '#bbf7d0' : '#fecaca'}`,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '0.75rem',
-                  fontSize: '0.84rem',
-                  color: purchaseSaveMessage.type === 'success' ? '#166534' : '#b91c1c',
-                  fontWeight: 600,
-                }}>
-                  <span>{purchaseSaveMessage.type === 'success' ? '✓ ' : '⚠ '}{purchaseSaveMessage.text}</span>
-                  <button
-                    type="button"
-                    onClick={() => setPurchaseSaveMessage(null)}
-                    style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', fontSize: '0.95rem', padding: '0 0.25rem' }}
-                    title="Dismiss"
-                  >
-                    ✕
-                  </button>
                 </div>
               )}
 

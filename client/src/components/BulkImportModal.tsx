@@ -571,6 +571,82 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
     );
   }, [suppliersList, supplierSearchText]);
 
+  const resolveOrCreateSupplierParty = useCallback(
+    async (supNameRaw: string, supGstinRaw?: string): Promise<Party | null> => {
+      const cleanSupName = (supNameRaw || '').trim();
+      const rawG = (supGstinRaw || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const cleanSupGstin = rawG.length === 15
+        ? rawG.slice(0, 2) + rawG.slice(2, 7).replace(/0/g, 'O').replace(/1/g, 'I') + rawG.slice(7, 11).replace(/I/g, '1').replace(/O/g, '0') + rawG[11].replace(/0/g, 'O') + rawG.slice(12)
+        : rawG;
+      const isSyntacticGstin = /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(cleanSupGstin);
+      if (!cleanSupName) return null;
+
+      const normStr = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const existing = suppliersList.find(
+        (s) =>
+          (cleanSupGstin.length === 15 && (s.gstin || '').trim().toUpperCase() === cleanSupGstin) ||
+          normStr(s.name) === normStr(cleanSupName),
+      );
+      if (existing) {
+        let resolvedExisting = existing;
+        if (isSyntacticGstin && (!existing.gstin || !existing.gstin.trim())) {
+          try {
+            const patched = await api<{ party?: Party }>(`/api/parties/${existing.id}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ gstin: cleanSupGstin, allowUnverifiedGstin: true }),
+            });
+            if (patched?.party) {
+              resolvedExisting = patched.party;
+              setSuppliersList((prev) => [...prev.filter((x) => x.id !== patched.party!.id), patched.party!]);
+            }
+          } catch {
+            // Non-blocking
+          }
+        }
+        setSelectedSupplierId(resolvedExisting.id);
+        return resolvedExisting;
+      }
+
+      try {
+        const supPayload: Record<string, any> = { type: 'supplier', name: cleanSupName };
+        if (isSyntacticGstin) {
+          supPayload.gstin = cleanSupGstin;
+          supPayload.allowUnverifiedGstin = true;
+        }
+        let createdRes: { party?: Party } | null = null;
+        try {
+          createdRes = await api<{ party?: Party }>('/api/parties', {
+            method: 'POST',
+            body: JSON.stringify(supPayload),
+          });
+        } catch (firstErr: any) {
+          if (supPayload.gstin && (firstErr?.status === 400 || /gstin|check character|valid/i.test(firstErr?.message || ''))) {
+            const fallbackPayload: Record<string, any> = { type: 'supplier', name: cleanSupName };
+            if (/^\d{2}/.test(cleanSupGstin)) fallbackPayload.stateCode = cleanSupGstin.slice(0, 2);
+            createdRes = await api<{ party?: Party }>('/api/parties', {
+              method: 'POST',
+              body: JSON.stringify(fallbackPayload),
+            });
+          } else if (firstErr?.status === 409 && firstErr?.details?.existingId) {
+            createdRes = await api<{ party?: Party }>(`/api/parties/${firstErr.details.existingId}`);
+          } else {
+            throw firstErr;
+          }
+        }
+        if (createdRes?.party?.id) {
+          const p = createdRes.party;
+          setSuppliersList((prev) => [...prev.filter((x) => x.id !== p.id), p]);
+          setSelectedSupplierId(p.id);
+          return p;
+        }
+      } catch {
+        // Server-side bulk-import endpoint also resolves/creates supplierName safely
+      }
+      return null;
+    },
+    [suppliersList],
+  );
+
   // Determine active branch scope for collision avoidance and barcode isolation
   const activeBranchId = useMemo(() => {
     if (branchId && branchId.toLowerCase() !== 'all') return branchId;
@@ -598,11 +674,19 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
   // Global preference: reorder level (default 20)
   const [globalReorderLevel, setGlobalReorderLevel] = useState<string>('20');
 
-  // Optional Supplier Invoice #, GST Amount & Purchase Date controls
+  // Optional Supplier Invoice #, Invoice Date, GST Amount & Purchase Date controls
   const [supplierInvoiceNumber, setSupplierInvoiceNumber] = useState<string>('');
+  const [supplierInvoiceDate, setSupplierInvoiceDate] = useState<string>('');
   const [gstAmountInput, setGstAmountInput] = useState<string>('0.00');
   const [globalPurchaseDate, setGlobalPurchaseDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [appliedPurchaseDate, setAppliedPurchaseDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [excelInvoiceMeta, setExcelInvoiceMeta] = useState<{
+    supplierName?: string;
+    supplierGstin?: string;
+    invoiceNumber?: string;
+    invoiceDate?: string;
+    gstAmount?: number | null;
+  } | null>(null);
   const [pendingTempSales, setPendingTempSales] = useState<PendingTemporarySale[]>([]);
   const [matchedReplacements, setMatchedReplacements] = useState<any[]>([]);
 
@@ -1262,7 +1346,7 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
         (u) => u.code.toLowerCase() === unitRaw.toLowerCase() || u.label.toLowerCase().includes(unitRaw.toLowerCase())
       );
       const unit = unitMatch ? unitMatch.code : (unitRaw || 'pcs');
-      const taxInclusive = false;
+      const taxInclusive = /^(?:yes|true|1|y|incl|inclusive)$/i.test(incl.trim());
 
       // Classify against existing catalog (passing selling and cost prices for comparison)
       const matchResult = matchProductToCatalog(name, unit, catalogCandidates, {
@@ -1430,6 +1514,42 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
           const firstSheet = wb.SheetNames[0];
           const ws = wb.Sheets[firstSheet];
           const lines = XLSX.utils.sheet_to_json<string[]>(ws, { header: 1, defval: '', raw: false });
+
+          // Auto-read hidden _InvoiceMeta sheet embedded by Convert Supplier Invoice to Excel
+          if (wb.SheetNames.includes('_InvoiceMeta')) {
+            const metaSheet = wb.Sheets['_InvoiceMeta'];
+            const metaRows = XLSX.utils.sheet_to_json<string[]>(metaSheet, { header: 1, defval: '', raw: false });
+            const metaMap: Record<string, string> = {};
+            for (const row of metaRows.slice(1)) {
+              const k = String(row[0] || '').trim();
+              const v = String(row[1] || '').trim();
+              if (k && v) metaMap[k] = v;
+            }
+            const metaSupName = metaMap.supplierName || '';
+            const metaSupGstin = (metaMap.supplierGstin || '').toUpperCase();
+            const metaInvNo = metaMap.invoiceNumber || '';
+            const metaInvDate = /^\d{4}-\d{2}-\d{2}$/.test(metaMap.invoiceDate || '') ? metaMap.invoiceDate : '';
+            const metaGst = parseFloat(metaMap.gstAmount || '');
+
+            setExcelInvoiceMeta({
+              supplierName: metaSupName || undefined,
+              supplierGstin: metaSupGstin || undefined,
+              invoiceNumber: metaInvNo || undefined,
+              invoiceDate: metaInvDate || undefined,
+              gstAmount: Number.isFinite(metaGst) ? metaGst : null,
+            });
+            if (metaInvNo) setSupplierInvoiceNumber(metaInvNo.toUpperCase());
+            if (metaInvDate) setSupplierInvoiceDate(metaInvDate);
+            if (Number.isFinite(metaGst) && metaGst > 0) setGstAmountInput(metaGst.toFixed(2));
+
+            // Match or auto-create supplier in `parties` table right on Excel load
+            if (metaSupName) {
+              void resolveOrCreateSupplierParty(metaSupName, metaSupGstin);
+            }
+          } else {
+            setExcelInvoiceMeta(null);
+          }
+
           ingestSupplierData(lines, 'Uploaded Excel');
         } catch (err: any) {
           setParseError(`Failed to parse Excel file: ${err.message || 'Corrupted file'}`);
@@ -1450,7 +1570,7 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
       };
       reader.readAsText(file, 'utf-8');
     }
-  }, [catalogCandidates, existingSkusSet, activeCategories, globalUpdatePrices]);
+  }, [catalogCandidates, existingSkusSet, activeCategories, globalUpdatePrices, resolveOrCreateSupplierParty]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -2176,7 +2296,7 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
           priceMinor: price,
           costMinor: cost,
           taxRateBp,
-          taxInclusive: false,
+          taxInclusive: Boolean(r.taxInclusive),
           openingQtyMilli: stock,
           reorderMilli,
           isRestock,
@@ -2188,15 +2308,28 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
         };
       });
 
+      // Ensure supplier from converted invoice Excel exists in `parties` before recording Purchase
+      let effectiveSupplierId = selectedSupplierId || null;
+      if (!effectiveSupplierId && excelInvoiceMeta?.supplierName) {
+        const resolved = await resolveOrCreateSupplierParty(
+          excelInvoiceMeta.supplierName,
+          excelInvoiceMeta.supplierGstin,
+        );
+        if (resolved?.id) effectiveSupplierId = resolved.id;
+      }
+
       const parsedGst = parseFloat(gstAmountInput);
       const gstAmountMinor = Number.isFinite(parsedGst) && parsedGst > 0 ? Math.round(parsedGst * 100) : 0;
       const res = await bulkImportItems(
         payloadRows,
         importBatchId.current,
         activeBranchId,
-        selectedSupplierId || null,
+        effectiveSupplierId,
         {
+          supplierName: selectedSupplier?.name || excelInvoiceMeta?.supplierName || null,
+          supplierGstin: selectedSupplier?.gstin || excelInvoiceMeta?.supplierGstin || null,
           supplierInvoiceNumber: supplierInvoiceNumber.trim().toUpperCase() || null,
+          supplierInvoiceDate: supplierInvoiceDate && /^\d{4}-\d{2}-\d{2}$/.test(supplierInvoiceDate) ? supplierInvoiceDate : null,
           gstAmountMinor,
           purchaseDate: appliedPurchaseDate || globalPurchaseDate || null,
         },
@@ -3231,8 +3364,8 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                         >
                           <TruckIcon size={14} color={selectedSupplier ? '#059669' : '#64748b'} />
                           <span style={{ maxWidth: '175px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {selectedSupplier ? (
-                              <span>Supplier: <strong>{selectedSupplier.name}</strong></span>
+                            {(selectedSupplier || excelInvoiceMeta?.supplierName) ? (
+                              <span>Supplier: <strong>{selectedSupplier?.name || excelInvoiceMeta?.supplierName}</strong></span>
                             ) : (
                               <span>Supplier: <strong>None (Optional)</strong></span>
                             )}
@@ -3432,6 +3565,31 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                           }}
                         />
                       </div>
+
+                      {/* ── Invoice Meta Badge (when imported from Image-to-Excel converter) ── */}
+                      {excelInvoiceMeta && (excelInvoiceMeta.supplierName || excelInvoiceMeta.invoiceNumber) && (
+                        <div
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.4rem',
+                            background: '#eef2ff',
+                            border: '1.5px solid #c7d2fe',
+                            color: '#3730a3',
+                            padding: '0.26rem 0.6rem',
+                            borderRadius: '8px',
+                            fontSize: '0.75rem',
+                            fontWeight: 700,
+                          }}
+                          title="Auto-loaded from converted invoice Excel; will be saved to Purchase Management on import"
+                        >
+                          <span>
+                            Purchase Auto-Save: {excelInvoiceMeta.supplierName || 'Direct'}
+                            {excelInvoiceMeta.invoiceNumber ? ` · Inv #${excelInvoiceMeta.invoiceNumber}` : ''}
+                            {excelInvoiceMeta.invoiceDate ? ` · ${excelInvoiceMeta.invoiceDate}` : ''}
+                          </span>
+                        </div>
+                      )}
 
                       {/* ── GST Amount (₹) Control ── */}
                       <div
@@ -4989,10 +5147,12 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                       <TruckIcon size={16} color="#d97706" />
                     </div>
                     <div style={{ fontSize: '1.05rem', fontWeight: 800, color: '#b45309', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {selectedSupplier?.name || 'None (Optional)'}
+                      {selectedSupplier?.name || excelInvoiceMeta?.supplierName || 'None (Optional)'}
                     </div>
                     <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                      {selectedSupplier?.gstin ? `GST: ${selectedSupplier.gstin}` : (selectedSupplier ? 'Linked Supplier' : 'Direct Stock Import')}
+                      {selectedSupplier?.gstin
+                        ? `GST: ${selectedSupplier.gstin}`
+                        : (selectedSupplier || excelInvoiceMeta?.supplierName ? 'Linked Supplier' : 'Direct Stock Import')}
                     </div>
                   </div>
                 </div>
@@ -5006,8 +5166,8 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                   <ul style={{ margin: 0, paddingLeft: '1.25rem', fontSize: '0.85rem', color: 'var(--text-muted)', lineHeight: 1.8 }}>
                     <li>
                       All <strong style={{ color: 'var(--primary)' }}>{eligibleRows.length} imported product rows</strong> and inward stock movements ({appliedPurchaseDate || globalPurchaseDate})
-                      {selectedSupplier ? (
-                        <> will be linked to supplier <strong style={{ color: '#b45309' }}>{selectedSupplier.name}</strong>{supplierInvoiceNumber.trim() ? ` (Inv #${supplierInvoiceNumber.trim().toUpperCase()})` : ''}.</>
+                      {(selectedSupplier || excelInvoiceMeta?.supplierName) ? (
+                        <> will be linked to supplier <strong style={{ color: '#b45309' }}>{selectedSupplier?.name || excelInvoiceMeta?.supplierName}</strong>{supplierInvoiceNumber.trim() ? ` (Inv #${supplierInvoiceNumber.trim().toUpperCase()})` : ''}.</>
                       ) : (
                         <> will be imported directly into inventory{supplierInvoiceNumber.trim() ? ` (Inv #${supplierInvoiceNumber.trim().toUpperCase()})` : ''}.</>
                       )}
