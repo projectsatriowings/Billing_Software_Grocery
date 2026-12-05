@@ -78,6 +78,8 @@ export const env = {
   developerPassword: process.env.DEVELOPER_PASSWORD || 'Password123!',
   /** Public base URL used in WhatsApp links. Falls back to the request host. */
   publicUrl: (process.env.PUBLIC_URL ?? '').replace(/\/$/, ''),
+  /** Path to Google Cloud Vision Service Account JSON key (relative to server root or absolute). */
+  googleApplicationCredentials: process.env.GOOGLE_APPLICATION_CREDENTIALS ?? '',
   staticDir: process.env.STATIC_DIR ?? 'client/dist',
   whatsapp: {
     // Optional: WhatsApp Business Cloud API. Without these the app uses click-to-chat links.

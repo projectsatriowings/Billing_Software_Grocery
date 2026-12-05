@@ -8,12 +8,14 @@ import {
   parseInvoiceMetadata,
   detectTableColumns,
   parseLineItems,
+  parsePurchaseInvoiceOcr,
   enrichWithCatalog,
   generateTemplateExcel,
   isValidProductRow,
   type ColumnMapping,
   type ExtractedProductItem,
 } from '../services/supplierInvoiceParser.ts';
+import { extractTextWithGoogleVision } from '../services/googleVisionOcrService.ts';
 import { parseImportNumeric } from '../../../shared/bulkImport.ts';
 
 export function registerSupplierInvoices(r: Router): void {
@@ -53,8 +55,49 @@ export function registerSupplierInvoices(r: Router): void {
       );
     }
 
-    // Extract text and tables
-    const { text, pages, isOcr, tableData, sparseText } = await extractTextFromInvoice(buffer, fileName, mimeType);
+    const isPlainTextUpload = Boolean(mimeType?.startsWith('text/') || fileName.toLowerCase().endsWith('.txt'));
+    let text = '';
+    let pages = 1;
+    let isOcr = false;
+    let tableData: string[][] | undefined;
+    let sparseText: string | undefined;
+    let visionResult: Awaited<ReturnType<typeof extractTextWithGoogleVision>> | null = null;
+
+    if (!isPlainTextUpload) {
+      try {
+        visionResult = await extractTextWithGoogleVision({
+          buffer,
+          fileName,
+          mimeType,
+          languageHints: ['en'],
+          cacheScope: tenantId,
+          maxPdfPages: 15,
+        });
+        text = visionResult.rawText;
+        sparseText = visionResult.layoutLines.join('\n');
+        pages = visionResult.pages;
+        isOcr = true;
+      } catch (visionErr: any) {
+        // Fallback to local engine only if Google Vision is not configured on the server
+        if (visionErr?.code === 'OCR_NOT_CONFIGURED' || visionErr?.code === 'OCR_INVALID_CREDENTIALS') {
+          const localRes = await extractTextFromInvoice(buffer, fileName, mimeType);
+          text = localRes.text;
+          pages = localRes.pages;
+          isOcr = localRes.isOcr;
+          tableData = localRes.tableData;
+          sparseText = localRes.sparseText;
+        } else {
+          throw visionErr;
+        }
+      }
+    } else {
+      const localRes = await extractTextFromInvoice(buffer, fileName, mimeType);
+      text = localRes.text;
+      pages = localRes.pages;
+      isOcr = localRes.isOcr;
+      tableData = localRes.tableData;
+      sparseText = localRes.sparseText;
+    }
 
     if (!text || text.trim().length === 0) {
       throw bad(
@@ -65,6 +108,28 @@ export function registerSupplierInvoices(r: Router): void {
 
     // Parse metadata (Supplier name, GSTIN, Inv No, Date, Total)
     const metadata = parseInvoiceMetadata(text, sparseText);
+    const supplierRows = visionResult
+      ? await ctx.db.query<{ id: string; name: string; phone?: string | null; email?: string | null; gstin?: string | null; address?: string | null; stateCode?: string | null }>(
+        `SELECT id, name, phone, email, gstin, address, state_code as "stateCode"
+           FROM parties
+           WHERE tenant_id = ? AND type = 'supplier' AND active = true`,
+        [tenantId],
+      )
+      : [];
+    const visionParsed = visionResult ? parsePurchaseInvoiceOcr(visionResult, supplierRows, []) : null;
+    if (visionParsed) {
+      if (visionParsed.supplier.name) metadata.supplierName = visionParsed.supplier.name;
+      if (visionParsed.supplier.gstin) metadata.supplierGstin = visionParsed.supplier.gstin;
+      if (visionParsed.invoice.invoiceNumber) metadata.invoiceNumber = visionParsed.invoice.invoiceNumber;
+      if (visionParsed.invoice.invoiceDate || visionParsed.invoice.rawInvoiceDate) {
+        metadata.invoiceDate = visionParsed.invoice.invoiceDate || visionParsed.invoice.rawInvoiceDate;
+      }
+      if (visionParsed.summary.grandTotal !== null) metadata.totalAmount = visionParsed.summary.grandTotal;
+      if (visionParsed.summary.subtotal !== null) metadata.subtotalAmount = visionParsed.summary.subtotal;
+      if (visionParsed.summary.cgstAmount !== null) metadata.cgstAmount = visionParsed.summary.cgstAmount;
+      if (visionParsed.summary.sgstAmount !== null) metadata.sgstAmount = visionParsed.summary.sgstAmount;
+      if (visionParsed.summary.igstAmount !== null) metadata.igstAmount = visionParsed.summary.igstAmount;
+    }
 
     // If no saved mapping by supplierId, attempt match by extracted GSTIN or Name
     if (!savedMapping && metadata.supplierGstin) {
@@ -80,7 +145,9 @@ export function registerSupplierInvoices(r: Router): void {
       );
     }
 
-    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const lines = (visionResult?.layoutLines?.length ? visionResult.layoutLines : text.split(/\r?\n/))
+      .map((l) => l.trim())
+      .filter(Boolean);
 
     // Detect columns and map headers
     const initialMapping: ColumnMapping = savedMapping?.mapping
@@ -89,14 +156,43 @@ export function registerSupplierInvoices(r: Router): void {
 
     const { headers, columnMap, dataLines } = detectTableColumns(lines, initialMapping);
 
-    // Parse product items (supports both tableData from PDF and text lines)
-    let rawProducts = parseLineItems(dataLines, columnMap, headers, sparseText, tableData);
-
-    // If line parsing yielded 0 items but we have tableData from PDF, attempt tableData mapping
-    if (rawProducts.length === 0 && tableData && tableData.length > 1) {
-      const tableLines = tableData.map((row) => row.join('\t'));
-      const colDet = detectTableColumns(tableLines, initialMapping);
-      rawProducts = parseLineItems(colDet.dataLines, colDet.columnMap, colDet.headers, sparseText, tableData);
+    // Parse product items: use multi-layout Vision parser when no custom saved mapping overrides it
+    let rawProducts: ExtractedProductItem[] = [];
+    if (!savedMapping && visionParsed && visionParsed.items.length > 0) {
+      rawProducts = visionParsed.items.map((item, idx) => {
+        const qty = item.quantity !== null && item.quantity > 0 ? item.quantity : 1;
+        const gstPct = item.gstRate !== null ? item.gstRate : 0;
+        const unitCostIncl =
+          item.totalAmount !== null && item.totalAmount > 0 && qty > 0
+            ? (item.totalAmount / qty).toFixed(2)
+            : item.purchasePrice !== null
+              ? (item.purchasePrice * (1 + gstPct / 100)).toFixed(2)
+              : '';
+        return {
+          id: item.rowId || `inv-item-${idx + 1}`,
+          name: [item.productName, item.description, item.sizeVariant].filter(Boolean).join(' ').replace(/\s+-\s+/g, ' - ').trim(),
+          uom: item.unit || 'pcs',
+          sellingPrice: item.sellingPrice !== null ? item.sellingPrice.toFixed(2) : '',
+          costPrice: unitCostIncl,
+          hsn: item.hsn || '',
+          gstRate: `${gstPct}%`,
+          priceInclusive: 'Yes',
+          openingStock: Number.isInteger(qty) ? String(qty) : String(qty),
+          rawRate: item.purchasePrice !== null ? String(item.purchasePrice) : '',
+          rawQty: item.quantity !== null ? String(item.quantity) : '',
+          rawDiscount: item.discountAmount !== null ? String(item.discountAmount) : '',
+          rawTotal: item.totalAmount !== null ? String(item.totalAmount) : '',
+          confidence: item.uncertainFields.filter((f) => f !== 'matchedItemId').length === 0 ? 'high' : 'medium',
+          flags: item.uncertainFields.includes('purchasePrice') ? ['Cost Price uncertain'] : [],
+        };
+      });
+    } else {
+      rawProducts = parseLineItems(dataLines, columnMap, headers, sparseText, tableData);
+      if (rawProducts.length === 0 && tableData && tableData.length > 1) {
+        const tableLines = tableData.map((row) => row.join('\t'));
+        const colDet = detectTableColumns(tableLines, initialMapping);
+        rawProducts = parseLineItems(colDet.dataLines, colDet.columnMap, colDet.headers, sparseText, tableData);
+      }
     }
 
     rawProducts = rawProducts.filter(isValidProductRow);
@@ -318,7 +414,17 @@ export function registerSupplierInvoices(r: Router): void {
       throw bad('No products provided for Excel export', 'EMPTY_PRODUCTS');
     }
 
-    const buffer = await generateTemplateExcel(products);
+    const invoiceMeta = b.invoiceMeta && typeof b.invoiceMeta === 'object' ? {
+      supplierName: typeof b.invoiceMeta.supplierName === 'string' ? b.invoiceMeta.supplierName.trim() : null,
+      supplierGstin: typeof b.invoiceMeta.supplierGstin === 'string' ? b.invoiceMeta.supplierGstin.trim().toUpperCase() : null,
+      invoiceNumber: typeof b.invoiceMeta.invoiceNumber === 'string' ? b.invoiceMeta.invoiceNumber.trim() : (typeof b.invoiceNumber === 'string' ? b.invoiceNumber.trim() : null),
+      invoiceDate: typeof b.invoiceMeta.invoiceDate === 'string' ? b.invoiceMeta.invoiceDate.trim() : null,
+      gstAmount: typeof b.invoiceMeta.gstAmount === 'number' && Number.isFinite(b.invoiceMeta.gstAmount) ? b.invoiceMeta.gstAmount : null,
+      subtotalAmount: typeof b.invoiceMeta.subtotalAmount === 'number' && Number.isFinite(b.invoiceMeta.subtotalAmount) ? b.invoiceMeta.subtotalAmount : null,
+      totalAmount: typeof b.invoiceMeta.totalAmount === 'number' && Number.isFinite(b.invoiceMeta.totalAmount) ? b.invoiceMeta.totalAmount : null,
+    } : null;
+
+    const buffer = await generateTemplateExcel(products, invoiceMeta);
 
     const invoiceNum = (b.invoiceNumber || 'INV').replace(/[^\w-]/g, '_');
     const dateStr = new Date().toISOString().slice(0, 10);

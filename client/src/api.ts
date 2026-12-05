@@ -1595,7 +1595,10 @@ export const bulkImportItems = (
   branchId?: string | null,
   supplierId?: string | null,
   options?: {
+    supplierName?: string | null;
+    supplierGstin?: string | null;
     supplierInvoiceNumber?: string | null;
+    supplierInvoiceDate?: string | null;
     gstAmountMinor?: number | null;
     purchaseDate?: string | null;
   },
@@ -1607,7 +1610,10 @@ export const bulkImportItems = (
       importBatchId,
       branchId: branchId || undefined,
       supplierId: supplierId || undefined,
+      supplierName: options?.supplierName || undefined,
+      supplierGstin: options?.supplierGstin || undefined,
       supplierInvoiceNumber: options?.supplierInvoiceNumber || undefined,
+      supplierInvoiceDate: options?.supplierInvoiceDate || undefined,
       gstAmountMinor: options?.gstAmountMinor ?? undefined,
       purchaseDate: options?.purchaseDate || undefined,
     }),
@@ -3353,6 +3359,83 @@ export const extractSupplierInvoice = (payload: {
     body: JSON.stringify(payload),
   });
 
+export interface PurchaseOcrSupplierInfo {
+  name: string;
+  gstin: string;
+  phone: string;
+  email: string;
+  address: string;
+  matchedSupplierId: string | null;
+  matchedSupplierName: string | null;
+  matchConfidence: 'exact' | 'probable' | 'none';
+  uncertainFields: string[];
+}
+
+export interface PurchaseOcrInvoiceInfo {
+  invoiceNumber: string;
+  invoiceDate: string;
+  rawInvoiceDate: string;
+  uncertainFields: string[];
+}
+
+export interface PurchaseOcrProductItem {
+  rowId: string;
+  productName: string;
+  description: string;
+  sizeVariant: string;
+  quantity: number | null;
+  unit: string;
+  purchasePrice: number | null;
+  sellingPrice: number | null;
+  discountAmount: number | null;
+  gstRate: number | null;
+  hsn: string;
+  totalAmount: number | null;
+  matchedItemId: string | null;
+  matchedItemName: string | null;
+  matchedItemUnit: string | null;
+  matchedSellingPrice: number | null;
+  matchedTaxRateBp: number | null;
+  matchConfidence: 'exact' | 'probable' | 'none';
+  rawLine: string;
+  uncertainFields: string[];
+}
+
+export interface PurchaseOcrSummary {
+  subtotal: number | null;
+  discount: number | null;
+  gstAmount: number | null;
+  cgstAmount: number | null;
+  sgstAmount: number | null;
+  igstAmount: number | null;
+  otherCharges: number | null;
+  grandTotal: number | null;
+  calculatedItemsTotal: number;
+  discrepancyWarning: string | null;
+  uncertainFields: string[];
+}
+
+export interface PurchaseInvoiceOcrResult {
+  supplier: PurchaseOcrSupplierInfo;
+  invoice: PurchaseOcrInvoiceInfo;
+  items: PurchaseOcrProductItem[];
+  summary: PurchaseOcrSummary;
+  rawText: string;
+  pages: number;
+  confidence: number | null;
+  warnings: string[];
+}
+
+export const scanPurchaseInvoiceOcr = (payload: {
+  fileName: string;
+  fileData: string;
+  mimeType?: string;
+}) =>
+  api<{ ok: boolean; ocr: PurchaseInvoiceOcrResult }>('/api/purchases/ocr-extract', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
 export const reparseSupplierInvoice = (payload: {
   dataLines: string[];
   headers: string[];
@@ -3426,6 +3509,15 @@ export function triggerBlobDownload(blob: Blob, fallbackFilename: string = 'Invo
 export const exportSupplierInvoiceExcel = async (payload: {
   products: ExtractedSupplierInvoiceItem[];
   invoiceNumber?: string;
+  invoiceMeta?: {
+    supplierName?: string | null;
+    supplierGstin?: string | null;
+    invoiceNumber?: string | null;
+    invoiceDate?: string | null;
+    gstAmount?: number | null;
+    subtotalAmount?: number | null;
+    totalAmount?: number | null;
+  };
 }): Promise<DownloadableExcelBlob> => {
   const invoiceNum = (payload.invoiceNumber || 'INV').replace(/[^\w-]/g, '_');
   const dateStr = new Date().toISOString().slice(0, 10);

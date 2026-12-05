@@ -29,6 +29,12 @@ import {
   CreditCard,
   ShoppingBag,
   Crown,
+  Rocket,
+  UserPlus,
+  Hourglass,
+  CheckCircle2,
+  History,
+  Database,
 } from 'lucide-react';
 import type { User, Shop, Party } from '../../api';
 import { Tooltip } from '../common/Tooltip';
@@ -48,6 +54,8 @@ export interface ResponsiveNavbarProps {
   onOpenSettings: () => void;
   onInventoryClick: () => void;
   onPurchasesClick: () => void;
+  activeSettingsTab?: string;
+  onSelectSettingsTab?: (subTab: string) => void;
 }
 
 interface MobileNavItem {
@@ -86,10 +94,13 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
   onOpenSettings,
   onInventoryClick,
   onPurchasesClick,
+  activeSettingsTab = '',
+  onSelectSettingsTab,
 }) => {
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
 
+  const isDeveloper = Boolean(user && user.role === 'developer');
   const isCashier = user?.role === 'cashier';
   const isSuperAdmin = Boolean(
     user && (user.role === 'owner' || user.role === 'admin' || String(user.role).toUpperCase() === 'SUPER_ADMIN' || String(user.role).toLowerCase() === 'superadmin' || String(user.role).toLowerCase() === 'admin' || String(user.role).toLowerCase() === 'owner')
@@ -97,7 +108,7 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
   const isManager = Boolean(
     user && (user.role === 'manager' || user.role === 'store_manager' || String(user.role).toLowerCase() === 'storemanager' || String(user.role).toLowerCase() === 'manager' || String(user.role).toLowerCase() === 'store_manager')
   );
-  const hideBottomNav = isSuperAdmin || isManager;
+  const hideBottomNav = isSuperAdmin || isManager || isDeveloper;
 
   // Close more menu on Escape key
   useEffect(() => {
@@ -119,6 +130,11 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
   const checkLocked = (moduleKey?: string) => (moduleKey && isModuleLocked ? isModuleLocked(moduleKey) : false);
 
   const handleSelectTab = (tab: string, moduleKey?: string) => {
+    if (isDeveloper) {
+      setShowMoreMenu(false);
+      onSelectSettingsTab?.(tab);
+      return;
+    }
     if (checkLocked(moduleKey)) return;
     setShowMoreMenu(false);
     if (tab === 'purchases') {
@@ -276,6 +292,20 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
 
   // Determine Tablet Primary Navigation Items (Vertical Icon Sidebar)
   const tabletPrimaryItems: TabletNavItem[] = (() => {
+    if (isDeveloper) {
+      return [
+        { id: 'Developer Dashboard', label: 'Developer Dashboard', fullLabel: 'Developer Dashboard', icon: (active: boolean) => <Rocket size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'New Customers', label: 'New Customers', fullLabel: 'New Customers', icon: (active: boolean) => <UserPlus size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Trial Customers', label: 'Trial Customers', fullLabel: 'Trial Customers', icon: (active: boolean) => <Hourglass size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Active Customers', label: 'Active Customers', fullLabel: 'Active Customers', icon: (active: boolean) => <CheckCircle2 size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Plan Management', label: 'Plan Management', fullLabel: 'Plan Management', icon: (active: boolean) => <Crown size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Plan Access Control', label: 'Plan Access Control', fullLabel: 'Plan Access Control', icon: (active: boolean) => <Sliders size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Subscription History', label: 'Subscription History', fullLabel: 'Subscription History', icon: (active: boolean) => <History size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Tenant Databases', label: 'Tenant Databases', fullLabel: 'Tenant Databases', icon: (active: boolean) => <Database size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Module Management', label: 'Module Management', fullLabel: 'Module Management', icon: (active: boolean) => <Layers size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+      ];
+    }
+
     if (isCashier) {
       return [
         { id: 'pos', label: 'POS', fullLabel: 'POS Counter', icon: (active: boolean) => <ShoppingCart size={22} strokeWidth={active ? 2.6 : 2.0} /> },
@@ -314,16 +344,16 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
       {/* =========================================================================
           1. TABLET DEDICATED VERTICAL ICON-ONLY SIDEBAR (768px - 1199px)
          ========================================================================= */}
-      <aside className="responsive-tablet-sidebar" aria-label="Tablet Vertical Navigation">
+      <aside className="responsive-tablet-sidebar" aria-label={isDeveloper ? 'Developer Portal Navigation' : 'Tablet Vertical Navigation'}>
         <div className="tab-sidebar-top">
-          <Tooltip label={shop?.name || 'Home'} position="right">
+          <Tooltip label={isDeveloper ? 'Developer Portal' : (shop?.name || 'Home')} position="right">
             <button
               type="button"
               className="tab-sidebar-brand-btn"
-              onClick={() => handleSelectTab(isCashier ? 'pos' : 'dashboard')}
-              aria-label={shop?.name || 'Home'}
+              onClick={() => handleSelectTab(isDeveloper ? 'Developer Dashboard' : (isCashier ? 'pos' : 'dashboard'))}
+              aria-label={isDeveloper ? 'Developer Portal' : (shop?.name || 'Home')}
             >
-              {shop?.logoUrl ? (
+              {!isDeveloper && shop?.logoUrl ? (
                 <img src={shop.logoUrl} alt="Logo" className="tab-brand-img" />
               ) : (
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
@@ -336,8 +366,10 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
 
         <div className="tab-sidebar-items">
           {tabletPrimaryItems.map((item) => {
-            const locked = checkLocked(item.moduleKey);
-            const isActive = !locked && activeTab === item.id;
+            const locked = isDeveloper ? false : checkLocked(item.moduleKey);
+            const isActive = isDeveloper
+              ? (activeTab === 'settings' && activeSettingsTab === item.id)
+              : (!locked && activeTab === item.id);
             const itemLabel = locked ? 'Upgrade Plan' : (item.fullLabel || item.label);
             return (
               <Tooltip key={item.id} label={itemLabel} position="right">
@@ -375,23 +407,25 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
             );
           })}
 
-          <Tooltip label="More Modules" position="right">
-            <button
-              type="button"
-              className={`tab-icon-item tab-more-icon-item ${showMoreMenu ? 'active' : ''}`}
-              onClick={() => setShowMoreMenu((prev) => !prev)}
-              aria-label="More Modules"
-              aria-expanded={showMoreMenu}
-            >
-              <div className="tab-icon-wrap">
-                <MoreHorizontal size={22} strokeWidth={showMoreMenu ? 2.6 : 2.0} />
-              </div>
-            </button>
-          </Tooltip>
+          {!isDeveloper && (
+            <Tooltip label="More Modules" position="right">
+              <button
+                type="button"
+                className={`tab-icon-item tab-more-icon-item ${showMoreMenu ? 'active' : ''}`}
+                onClick={() => setShowMoreMenu((prev) => !prev)}
+                aria-label="More Modules"
+                aria-expanded={showMoreMenu}
+              >
+                <div className="tab-icon-wrap">
+                  <MoreHorizontal size={22} strokeWidth={showMoreMenu ? 2.6 : 2.0} />
+                </div>
+              </button>
+            </Tooltip>
+          )}
         </div>
 
         <div className="tab-sidebar-bottom">
-          {!isCashier && isModuleVisible('notifications') && (
+          {!isDeveloper && !isCashier && isModuleVisible('notifications') && (
             <Tooltip label={`Notifications (${unreadShiftNotifCount} unread)`} position="right">
               <button
                 type="button"
@@ -407,7 +441,7 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
             </Tooltip>
           )}
 
-          {!isCashier && isModuleVisible('settings') && (
+          {!isDeveloper && !isCashier && isModuleVisible('settings') && (
             <Tooltip label="Store Settings" position="right">
               <button
                 type="button"
@@ -497,7 +531,7 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
       {/* =========================================================================
           3. ACCESSIBLE "MORE" NAVIGATION MENU / SHEET (MOBILE & TABLET)
          ========================================================================= */}
-      {showMoreMenu && (
+      {!isDeveloper && showMoreMenu && (
         <div
           className="responsive-more-overlay"
           onClick={() => setShowMoreMenu(false)}

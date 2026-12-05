@@ -1,6 +1,6 @@
 import { requirePerm } from '../auth.ts';
 import { ensureDefaultBranchId, resolveBranchScope, resolveWriteBranchId } from '../branchScope.ts';
-import { bad, conflict, notFound, forbidden, HtmlResponse, V, type Router } from '../http.ts';
+import { bad, conflict, notFound, forbidden, rateLimit, HtmlResponse, V, type Router } from '../http.ts';
 import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
 import { calcPurchase, planSupplierPayment } from '../../../shared/purchases.ts';
@@ -8,6 +8,12 @@ import { renderPurchaseDoc, type PrintablePurchase } from '../../../shared/bill.
 import { fmtMoney } from '../../../shared/money.ts';
 import { syncItemStockStatus } from '../services/stockStatus.ts';
 import { reconcilePendingTempSalesForInward } from '../services/tempSaleReconcile.ts';
+import { decodeBase64Upload, extractTextWithGoogleVision } from '../services/googleVisionOcrService.ts';
+import {
+  parsePurchaseInvoiceOcr,
+  type PurchaseOcrCatalogItemRef,
+  type PurchaseOcrSupplierRef,
+} from '../services/supplierInvoiceParser.ts';
 
 function formatPurchase(r: any, lines: any[] = [], payments: any[] = []) {
   const totalMinor = Number(r.totalMinor ?? r.total_minor ?? 0);
@@ -231,218 +237,218 @@ export function registerPurchases(r: Router) {
       const branchId = await resolveWriteBranchId(ctx, V.optStr(b.branchId ?? b.branch_id, 'branchId'));
       if (!branchId) throw bad('Branch is required for purchases', 'BRANCH_REQUIRED');
 
-    // Idempotency check
-    const idempotencyKey = V.optStr(b.idempotencyKey, 'Idempotency key', 100);
-    if (idempotencyKey) {
-      const existing = await ctx.db.one(
-        'SELECT * FROM purchases WHERE tenant_id = ? AND idempotency_key = ? AND status != \'voided\'',
-        [tenantId, idempotencyKey],
-      );
-      if (existing) {
-        const lines = await ctx.db.query(
-          'SELECT * FROM purchase_lines WHERE purchase_id = ? AND tenant_id = ? ORDER BY id ASC',
-          [existing.id, tenantId],
+      // Idempotency check
+      const idempotencyKey = V.optStr(b.idempotencyKey, 'Idempotency key', 100);
+      if (idempotencyKey) {
+        const existing = await ctx.db.one(
+          'SELECT * FROM purchases WHERE tenant_id = ? AND idempotency_key = ? AND status != \'voided\'',
+          [tenantId, idempotencyKey],
         );
-        return { idempotent: true, purchase: formatPurchase(existing, lines) };
+        if (existing) {
+          const lines = await ctx.db.query(
+            'SELECT * FROM purchase_lines WHERE purchase_id = ? AND tenant_id = ? ORDER BY id ASC',
+            [existing.id, tenantId],
+          );
+          return { idempotent: true, purchase: formatPurchase(existing, lines) };
+        }
       }
-    }
 
-    const supplierId = V.optStr(b.supplierId, 'Supplier', 60) || null;
-    const supplierInvoiceNumber = V.str(b.supplierInvoiceNumber || b.billNo || 'DIRECT', 'Supplier Invoice Number', { required: true, min: 1, max: 60 });
-    const supplierInvoiceDate = V.str(b.supplierInvoiceDate || b.bdate || new Date().toISOString().slice(0, 10), 'Supplier Invoice Date', { required: true, min: 10, max: 20 });
-    const purchaseDate = V.optStr(b.purchaseDate || b.bdate, 'Purchase Date', 20) || new Date().toISOString().slice(0, 10);
-    const note = V.optStr(b.note, 'Note', 500);
-    const linesInput = V.arr(b.lines, 'Purchase items', { min: 1 });
-    const paidMinor = V.int(b.paidMinor ?? 0, 'Paid amount (paise)', { min: 0 });
-    const paymentMethod = b.paymentMethod ? V.oneOf(b.paymentMethod, 'Payment method', ['cash', 'upi', 'card', 'bank'] as const) : 'cash';
-    const paymentReference = V.optStr(b.paymentReference || b.reference, 'Payment reference', 100);
+      const supplierId = V.optStr(b.supplierId, 'Supplier', 60) || null;
+      const supplierInvoiceNumber = V.str(b.supplierInvoiceNumber || b.billNo || 'DIRECT', 'Supplier Invoice Number', { required: true, min: 1, max: 60 });
+      const supplierInvoiceDate = V.str(b.supplierInvoiceDate || b.bdate || new Date().toISOString().slice(0, 10), 'Supplier Invoice Date', { required: true, min: 10, max: 20 });
+      const purchaseDate = V.optStr(b.purchaseDate || b.bdate, 'Purchase Date', 20) || new Date().toISOString().slice(0, 10);
+      const note = V.optStr(b.note, 'Note', 500);
+      const linesInput = V.arr(b.lines, 'Purchase items', { min: 1 });
+      const paidMinor = V.int(b.paidMinor ?? 0, 'Paid amount (paise)', { min: 0 });
+      const paymentMethod = b.paymentMethod ? V.oneOf(b.paymentMethod, 'Payment method', ['cash', 'upi', 'card', 'bank'] as const) : 'cash';
+      const paymentReference = V.optStr(b.paymentReference || b.reference, 'Payment reference', 100);
 
-    const otherChargesLabel = V.optStr(b.otherChargesLabel, 'Other charges label', 100);
-    const otherChargesMinor = V.int(b.otherChargesMinor ?? 0, 'Other charges amount', { min: 0 });
-    const otherChargesGstBp = V.int(b.otherChargesGstBp ?? 0, 'Other charges GST rate', { min: 0, max: 10000 });
-    const attachmentName = V.optStr(b.attachmentName, 'Attachment Name', 255);
-    const attachmentData = typeof b.attachmentData === 'string' ? b.attachmentData : null;
+      const otherChargesLabel = V.optStr(b.otherChargesLabel, 'Other charges label', 100);
+      const otherChargesMinor = V.int(b.otherChargesMinor ?? 0, 'Other charges amount', { min: 0 });
+      const otherChargesGstBp = V.int(b.otherChargesGstBp ?? 0, 'Other charges GST rate', { min: 0, max: 10000 });
+      const attachmentName = V.optStr(b.attachmentName, 'Attachment Name', 255);
+      const attachmentData = typeof b.attachmentData === 'string' ? b.attachmentData : null;
 
-    // Date validations
-    const todayStr = new Date().toISOString().slice(0, 10);
-    if (supplierInvoiceDate > todayStr) {
-      throw bad('Supplier invoice date cannot be in the future', 'INVALID_DATE');
-    }
-    if (purchaseDate < supplierInvoiceDate) {
-      throw bad('Purchase date cannot be before the supplier invoice date', 'INVALID_DATE');
-    }
+      // Date validations
+      const todayStr = new Date().toISOString().slice(0, 10);
+      if (supplierInvoiceDate > todayStr) {
+        throw bad('Supplier invoice date cannot be in the future', 'INVALID_DATE');
+      }
+      if (purchaseDate < supplierInvoiceDate) {
+        throw bad('Purchase date cannot be before the supplier invoice date', 'INVALID_DATE');
+      }
 
-    // 1. Verify supplier belongs to this business (optional for direct inward)
-    const supplier = supplierId
-      ? await ctx.db.one<{ id: string; name: string; gstin?: string; state_code?: string; stateCode?: string; address?: string }>(
+      // 1. Verify supplier belongs to this business (optional for direct inward)
+      const supplier = supplierId
+        ? await ctx.db.one<{ id: string; name: string; gstin?: string; state_code?: string; stateCode?: string; address?: string }>(
           'SELECT id, name, gstin, state_code, address FROM parties WHERE id = ? AND tenant_id = ?',
           [supplierId, tenantId],
         )
-      : null;
-    if (supplierId && !supplier) {
-      throw notFound('Supplier not found in your business');
-    }
+        : null;
+      if (supplierId && !supplier) {
+        throw notFound('Supplier not found in your business');
+      }
 
-    // 2. Duplicate Check: same supplier + same supplier invoice number already recorded (non-voided)
-    if (supplierId) {
-      const duplicate = await ctx.db.one<{ id: string; purchase_number?: string; purchaseNumber?: string; bdate?: string; purchase_date?: string; purchaseDate?: string }>(
-        `SELECT id, purchase_number, bdate, purchase_date
+      // 2. Duplicate Check: same supplier + same supplier invoice number already recorded (non-voided)
+      if (supplierId) {
+        const duplicate = await ctx.db.one<{ id: string; purchase_number?: string; purchaseNumber?: string; bdate?: string; purchase_date?: string; purchaseDate?: string }>(
+          `SELECT id, purchase_number, bdate, purchase_date
          FROM purchases
          WHERE tenant_id = ?
            AND supplier_id = ?
            AND lower(COALESCE(supplier_invoice_number, bill_no, '')) = lower(?)
            AND status != 'voided'`,
-        [tenantId, supplierId, supplierInvoiceNumber],
-      );
-      if (duplicate) {
-        const purNum = duplicate.purchaseNumber ?? duplicate.purchase_number ?? duplicate.id;
-        const purDate = duplicate.purchaseDate ?? duplicate.purchase_date ?? duplicate.bdate ?? '';
-        throw bad(
-          `Invoice ${supplierInvoiceNumber} from this supplier is already recorded as ${purNum} on ${purDate}.`,
-          'DUPLICATE_PURCHASE',
+          [tenantId, supplierId, supplierInvoiceNumber],
         );
-      }
-    }
-
-    // 3. Verify items and lines
-    let totalReceivedUnits = 0;
-    const formattedLines: Array<{
-      itemId: string;
-      name: string;
-      hsn: string | null;
-      unit: string;
-      billedQtyMilli: number;
-      receivedQtyMilli: number;
-      costMinor: number;
-      discountMinor: number;
-      taxRateBp: number;
-      inclusive: boolean;
-      batchNo: string | null;
-      expiry: string | null;
-      explicitTempSaleIds?: string[];
-    }> = [];
-
-    for (let i = 0; i < linesInput.length; i++) {
-      const l = linesInput[i];
-      const itemId = V.str(l.itemId, `Item ${i + 1} product ID`, { required: true });
-      const itemRow = await ctx.db.one<{ id: string; name: string; hsn?: string; unit?: string; track_batch?: boolean; trackBatch?: boolean }>(
-        'SELECT id, name, hsn, unit, track_batch FROM items WHERE id = ? AND tenant_id = ?',
-        [itemId, tenantId],
-      );
-      if (!itemRow) {
-        throw notFound(`Product ID "${itemId}" not found in your business`);
+        if (duplicate) {
+          const purNum = duplicate.purchaseNumber ?? duplicate.purchase_number ?? duplicate.id;
+          const purDate = duplicate.purchaseDate ?? duplicate.purchase_date ?? duplicate.bdate ?? '';
+          throw bad(
+            `Invoice ${supplierInvoiceNumber} from this supplier is already recorded as ${purNum} on ${purDate}.`,
+            'DUPLICATE_PURCHASE',
+          );
+        }
       }
 
-      const billedQtyMilli = V.int(l.billedQtyMilli ?? l.qtyMilli, `Item "${itemRow.name}" billed quantity`, { min: 1, required: true });
-      const receivedQtyMilli = V.int(l.receivedQtyMilli ?? billedQtyMilli, `Item "${itemRow.name}" received quantity`, { min: 0 });
-      totalReceivedUnits += receivedQtyMilli;
+      // 3. Verify items and lines
+      let totalReceivedUnits = 0;
+      const formattedLines: Array<{
+        itemId: string;
+        name: string;
+        hsn: string | null;
+        unit: string;
+        billedQtyMilli: number;
+        receivedQtyMilli: number;
+        costMinor: number;
+        discountMinor: number;
+        taxRateBp: number;
+        inclusive: boolean;
+        batchNo: string | null;
+        expiry: string | null;
+        explicitTempSaleIds?: string[];
+      }> = [];
 
-      const costMinor = V.int(l.costMinor, `Item "${itemRow.name}" purchase rate`, { min: 0, required: true });
-      const discountMinor = V.int(l.discountMinor ?? 0, `Item "${itemRow.name}" discount`, { min: 0 });
-      const taxRateBp = V.int(l.taxRateBp ?? 0, `Item "${itemRow.name}" tax rate`, { min: 0, max: 10000 });
-      const inclusive = V.bool(l.inclusive, false);
-      const batchNo = V.optStr(l.batchNo, 'Batch number', 40);
-      const expiry = V.optStr(l.expiry, 'Expiry date', 20);
+      for (let i = 0; i < linesInput.length; i++) {
+        const l = linesInput[i];
+        const itemId = V.str(l.itemId, `Item ${i + 1} product ID`, { required: true });
+        const itemRow = await ctx.db.one<{ id: string; name: string; hsn?: string; unit?: string; track_batch?: boolean; trackBatch?: boolean }>(
+          'SELECT id, name, hsn, unit, track_batch FROM items WHERE id = ? AND tenant_id = ?',
+          [itemId, tenantId],
+        );
+        if (!itemRow) {
+          throw notFound(`Product ID "${itemId}" not found in your business`);
+        }
 
-      // Batch tracked items validation
-      const isBatchTracked = Boolean(itemRow.trackBatch ?? itemRow.track_batch);
-      if (isBatchTracked && (!batchNo || !expiry)) {
-        throw bad(`Batch and expiry are required for batch-tracked item "${itemRow.name}"`, 'BATCH_REQUIRED');
+        const billedQtyMilli = V.int(l.billedQtyMilli ?? l.qtyMilli, `Item "${itemRow.name}" billed quantity`, { min: 1, required: true });
+        const receivedQtyMilli = V.int(l.receivedQtyMilli ?? billedQtyMilli, `Item "${itemRow.name}" received quantity`, { min: 0 });
+        totalReceivedUnits += receivedQtyMilli;
+
+        const costMinor = V.int(l.costMinor, `Item "${itemRow.name}" purchase rate`, { min: 0, required: true });
+        const discountMinor = V.int(l.discountMinor ?? 0, `Item "${itemRow.name}" discount`, { min: 0 });
+        const taxRateBp = V.int(l.taxRateBp ?? 0, `Item "${itemRow.name}" tax rate`, { min: 0, max: 10000 });
+        const inclusive = V.bool(l.inclusive, false);
+        const batchNo = V.optStr(l.batchNo, 'Batch number', 40);
+        const expiry = V.optStr(l.expiry, 'Expiry date', 20);
+
+        // Batch tracked items validation
+        const isBatchTracked = Boolean(itemRow.trackBatch ?? itemRow.track_batch);
+        if (isBatchTracked && (!batchNo || !expiry)) {
+          throw bad(`Batch and expiry are required for batch-tracked item "${itemRow.name}"`, 'BATCH_REQUIRED');
+        }
+
+        formattedLines.push({
+          itemId,
+          name: itemRow.name,
+          hsn: itemRow.hsn ?? V.optStr(l.hsn, 'HSN', 20),
+          unit: itemRow.unit ?? 'pcs',
+          billedQtyMilli,
+          receivedQtyMilli,
+          costMinor,
+          discountMinor,
+          taxRateBp,
+          inclusive,
+          batchNo,
+          expiry,
+          explicitTempSaleIds: Array.isArray(l.explicitTempSaleIds)
+            ? l.explicitTempSaleIds.map((x: unknown) => String(x).trim()).filter(Boolean)
+            : undefined,
+        });
       }
 
-      formattedLines.push({
-        itemId,
-        name: itemRow.name,
-        hsn: itemRow.hsn ?? V.optStr(l.hsn, 'HSN', 20),
-        unit: itemRow.unit ?? 'pcs',
-        billedQtyMilli,
-        receivedQtyMilli,
-        costMinor,
-        discountMinor,
-        taxRateBp,
-        inclusive,
-        batchNo,
-        expiry,
-        explicitTempSaleIds: Array.isArray(l.explicitTempSaleIds)
-          ? l.explicitTempSaleIds.map((x: unknown) => String(x).trim()).filter(Boolean)
-          : undefined,
+      if (totalReceivedUnits === 0 && linesInput.length > 0) {
+        throw bad('Add at least one item with a quantity received above zero', 'ZERO_RECEIVED_QUANTITY');
+      }
+
+      // 4. Exact Tax & ITC Calculations using shared purchase engine
+      const shop = await ctx.db.one<{ state_code?: string; stateCode?: string }>('SELECT state_code FROM tenants WHERE id = ?', [tenantId]);
+      const shopState = shop?.stateCode ?? shop?.state_code ?? '33';
+      const supplierState = supplier ? (supplier.stateCode ?? supplier.state_code ?? (supplier.gstin ? supplier.gstin.slice(0, 2) : shopState)) : shopState;
+
+      const calc = calcPurchase({
+        lines: formattedLines,
+        supplierGstin: supplier?.gstin,
+        supplierState,
+        shopState,
+        otherChargesLabel,
+        otherChargesMinor,
+        otherChargesGstBp,
       });
-    }
 
-    if (totalReceivedUnits === 0 && linesInput.length > 0) {
-      throw bad('Add at least one item with a quantity received above zero', 'ZERO_RECEIVED_QUANTITY');
-    }
+      if (paidMinor > calc.totalMinor) {
+        throw bad(`Paid amount cannot exceed the purchase total of ${fmtMoney(calc.totalMinor)}`, 'INVALID_PAID_AMOUNT');
+      }
 
-    // 4. Exact Tax & ITC Calculations using shared purchase engine
-    const shop = await ctx.db.one<{ state_code?: string; stateCode?: string }>('SELECT state_code FROM tenants WHERE id = ?', [tenantId]);
-    const shopState = shop?.stateCode ?? shop?.state_code ?? '33';
-    const supplierState = supplier ? (supplier.stateCode ?? supplier.state_code ?? (supplier.gstin ? supplier.gstin.slice(0, 2) : shopState)) : shopState;
+      const purchaseId = newId('pur');
+      const balanceMinor = Math.max(0, calc.totalMinor - paidMinor);
 
-    const calc = calcPurchase({
-      lines: formattedLines,
-      supplierGstin: supplier?.gstin,
-      supplierState,
-      shopState,
-      otherChargesLabel,
-      otherChargesMinor,
-      otherChargesGstBp,
-    });
+      let savedPurchaseNumber = '';
+      let savedPaymentNumber = '';
 
-    if (paidMinor > calc.totalMinor) {
-      throw bad(`Paid amount cannot exceed the purchase total of ${fmtMoney(calc.totalMinor)}`, 'INVALID_PAID_AMOUNT');
-    }
-
-    const purchaseId = newId('pur');
-    const balanceMinor = Math.max(0, calc.totalMinor - paidMinor);
-
-    let savedPurchaseNumber = '';
-    let savedPaymentNumber = '';
-
-    await ctx.db.tx(async (q) => {
-      // 5. Generate collision-free purchase number from number_series (PUR- prefix)
-      const seriesRow = await q.one<{ assignedNo?: number; assigned_no?: number }>(
-        `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
+      await ctx.db.tx(async (q) => {
+        // 5. Generate collision-free purchase number from number_series (PUR- prefix)
+        const seriesRow = await q.one<{ assignedNo?: number; assigned_no?: number }>(
+          `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
          VALUES (?, ?, 'PUR', 2)
          ON CONFLICT (tenant_id, branch_id, series) DO UPDATE SET next_no = number_series.next_no + 1
          RETURNING (next_no - 1) AS assigned_no`,
-        [tenantId, branchId],
-      );
-      let seqNo = Number(seriesRow?.assignedNo ?? seriesRow?.assigned_no ?? 1);
-      savedPurchaseNumber = `PUR-${1000 + seqNo}`;
-
-      const existingPur = await q.one(
-        'SELECT id FROM purchases WHERE tenant_id = ? AND (purchase_number = ? OR bill_no = ?)',
-        [tenantId, savedPurchaseNumber, savedPurchaseNumber],
-      );
-      if (existingPur) {
-        const maxPur = await q.one<{ maxNo?: number; max_no?: number }>(
-          `SELECT COALESCE(MAX(NULLIF(regexp_replace(purchase_number, '\\D', '', 'g'), '')::bigint), 0) AS max_no
-           FROM purchases WHERE tenant_id = ? AND purchase_number LIKE 'PUR-%'`,
-          [tenantId],
+          [tenantId, branchId],
         );
-        const maxNo = Number(maxPur?.maxNo ?? maxPur?.max_no ?? 0);
-        const baseOffset = maxNo >= 1000 ? maxNo - 1000 : maxNo;
-        seqNo = Math.max(seqNo, baseOffset) + 1;
+        let seqNo = Number(seriesRow?.assignedNo ?? seriesRow?.assigned_no ?? 1);
         savedPurchaseNumber = `PUR-${1000 + seqNo}`;
-      }
 
-      while (await q.one('SELECT id FROM purchases WHERE tenant_id = ? AND (purchase_number = ? OR bill_no = ?)', [tenantId, savedPurchaseNumber, savedPurchaseNumber])) {
-        seqNo++;
-        savedPurchaseNumber = `PUR-${1000 + seqNo}`;
-      }
+        const existingPur = await q.one(
+          'SELECT id FROM purchases WHERE tenant_id = ? AND (purchase_number = ? OR bill_no = ?)',
+          [tenantId, savedPurchaseNumber, savedPurchaseNumber],
+        );
+        if (existingPur) {
+          const maxPur = await q.one<{ maxNo?: number; max_no?: number }>(
+            `SELECT COALESCE(MAX(NULLIF(regexp_replace(purchase_number, '\\D', '', 'g'), '')::bigint), 0) AS max_no
+           FROM purchases WHERE tenant_id = ? AND purchase_number LIKE 'PUR-%'`,
+            [tenantId],
+          );
+          const maxNo = Number(maxPur?.maxNo ?? maxPur?.max_no ?? 0);
+          const baseOffset = maxNo >= 1000 ? maxNo - 1000 : maxNo;
+          seqNo = Math.max(seqNo, baseOffset) + 1;
+          savedPurchaseNumber = `PUR-${1000 + seqNo}`;
+        }
 
-      await q.exec(
-        `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
+        while (await q.one('SELECT id FROM purchases WHERE tenant_id = ? AND (purchase_number = ? OR bill_no = ?)', [tenantId, savedPurchaseNumber, savedPurchaseNumber])) {
+          seqNo++;
+          savedPurchaseNumber = `PUR-${1000 + seqNo}`;
+        }
+
+        await q.exec(
+          `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
          VALUES (?, ?, 'PUR', ?)
          ON CONFLICT (tenant_id, branch_id, series) DO UPDATE SET next_no = GREATEST(number_series.next_no, ?)`,
-        [tenantId, branchId, seqNo + 2, seqNo + 2],
-      );
+          [tenantId, branchId, seqNo + 2, seqNo + 2],
+        );
 
-      const cleanSupplierInv = supplierInvoiceNumber && supplierInvoiceNumber !== 'DIRECT'
-        ? supplierInvoiceNumber.trim().toUpperCase()
-        : '';
-      const lockedPendingTempSales = cleanSupplierInv
-        ? await q.query<any>(
+        const cleanSupplierInv = supplierInvoiceNumber && supplierInvoiceNumber !== 'DIRECT'
+          ? supplierInvoiceNumber.trim().toUpperCase()
+          : '';
+        const lockedPendingTempSales = cleanSupplierInv
+          ? await q.query<any>(
             `SELECT * FROM temporary_product_sales
              WHERE tenant_id = ?
                AND upper(trim(supplier_invoice_number)) = ?
@@ -451,11 +457,11 @@ export function registerPurchases(r: Router) {
              FOR UPDATE`,
             [tenantId, cleanSupplierInv],
           )
-        : [];
+          : [];
 
-      // Insert purchase master
-      await q.exec(
-        `INSERT INTO purchases (
+        // Insert purchase master
+        await q.exec(
+          `INSERT INTO purchases (
           id, tenant_id, branch_id, supplier_id, purchase_number, bill_no, supplier_invoice_number,
           supplier_invoice_date, purchase_date, bdate, status,
           subtotal_minor, discount_minor, taxable_minor, tax_minor,
@@ -464,216 +470,216 @@ export function registerPurchases(r: Router) {
           round_off_minor, total_minor, paid_minor, balance_minor,
           payment_method, note, attachment_name, attachment_data, created_by, idempotency_key, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'posted', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now())`,
-        [
-          purchaseId,
-          tenantId,
-          branchId,
-          supplierId,
-          savedPurchaseNumber,
-          supplierInvoiceNumber,
-          supplierInvoiceNumber,
-          supplierInvoiceDate,
-          purchaseDate,
-          purchaseDate,
-          calc.subtotalMinor,
-          calc.discountMinor,
-          calc.taxableMinor,
-          calc.taxMinor,
-          calc.cgstMinor,
-          calc.sgstMinor,
-          calc.igstMinor,
-          calc.itcMinor,
-          calc.otherChargesLabel,
-          calc.otherChargesMinor,
-          calc.otherChargesGstMinor,
-          calc.otherChargesGstBp,
-          calc.roundOffMinor,
-          calc.totalMinor,
-          paidMinor,
-          balanceMinor,
-          paidMinor > 0 ? paymentMethod : null,
-          note,
-          attachmentName || null,
-          attachmentData || null,
-          ctx.user!.id,
-          idempotencyKey || null,
-        ],
-      );
+          [
+            purchaseId,
+            tenantId,
+            branchId,
+            supplierId,
+            savedPurchaseNumber,
+            supplierInvoiceNumber,
+            supplierInvoiceNumber,
+            supplierInvoiceDate,
+            purchaseDate,
+            purchaseDate,
+            calc.subtotalMinor,
+            calc.discountMinor,
+            calc.taxableMinor,
+            calc.taxMinor,
+            calc.cgstMinor,
+            calc.sgstMinor,
+            calc.igstMinor,
+            calc.itcMinor,
+            calc.otherChargesLabel,
+            calc.otherChargesMinor,
+            calc.otherChargesGstMinor,
+            calc.otherChargesGstBp,
+            calc.roundOffMinor,
+            calc.totalMinor,
+            paidMinor,
+            balanceMinor,
+            paidMinor > 0 ? paymentMethod : null,
+            note,
+            attachmentName || null,
+            attachmentData || null,
+            ctx.user!.id,
+            idempotencyKey || null,
+          ],
+        );
 
-      // Insert purchase lines & stock inward moves
-      for (let i = 0; i < formattedLines.length; i++) {
-        const item = formattedLines[i];
-        const cl = calc.lines[i];
-        const lineId = newId('prl');
+        // Insert purchase lines & stock inward moves
+        for (let i = 0; i < formattedLines.length; i++) {
+          const item = formattedLines[i];
+          const cl = calc.lines[i];
+          const lineId = newId('prl');
 
-        await q.exec(
-          `INSERT INTO purchase_lines (
+          await q.exec(
+            `INSERT INTO purchase_lines (
             id, tenant_id, branch_id, purchase_id, item_id, name, hsn, unit,
             qty_milli, billed_qty_milli, received_qty_milli,
             cost_minor, discount_minor, tax_rate_bp,
             taxable_minor, tax_minor, cgst_minor, sgst_minor, igst_minor, total_minor,
             batch_no, expiry
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            lineId,
-            tenantId,
-            branchId,
-            purchaseId,
-            item.itemId,
-            item.name,
-            item.hsn,
-            item.unit,
-            item.receivedQtyMilli,
-            item.billedQtyMilli,
-            item.receivedQtyMilli,
-            item.costMinor,
-            item.discountMinor,
-            item.taxRateBp,
-            cl.taxableMinor,
-            cl.taxMinor,
-            cl.cgstMinor,
-            cl.sgstMinor,
-            cl.igstMinor,
-            cl.totalMinor,
-            item.batchNo,
-            item.expiry,
-          ],
-        );
+            [
+              lineId,
+              tenantId,
+              branchId,
+              purchaseId,
+              item.itemId,
+              item.name,
+              item.hsn,
+              item.unit,
+              item.receivedQtyMilli,
+              item.billedQtyMilli,
+              item.receivedQtyMilli,
+              item.costMinor,
+              item.discountMinor,
+              item.taxRateBp,
+              cl.taxableMinor,
+              cl.taxMinor,
+              cl.cgstMinor,
+              cl.sgstMinor,
+              cl.igstMinor,
+              cl.totalMinor,
+              item.batchNo,
+              item.expiry,
+            ],
+          );
 
-        // Stock inward: deduct any pending non-inventory temporary sales linked to this supplier invoice
-        if (item.receivedQtyMilli > 0) {
-          const rec = await reconcilePendingTempSalesForInward(q, {
-            tenantId,
-            purchaseId,
-            pendingTempSales: lockedPendingTempSales,
-            input: {
-              itemId: item.itemId,
-              productName: item.name,
-              importedQtyMilli: item.receivedQtyMilli,
-              explicitTempSaleIds: item.explicitTempSaleIds,
-            },
-          });
+          // Stock inward: deduct any pending non-inventory temporary sales linked to this supplier invoice
+          if (item.receivedQtyMilli > 0) {
+            const rec = await reconcilePendingTempSalesForInward(q, {
+              tenantId,
+              purchaseId,
+              pendingTempSales: lockedPendingTempSales,
+              input: {
+                itemId: item.itemId,
+                productName: item.name,
+                importedQtyMilli: item.receivedQtyMilli,
+                explicitTempSaleIds: item.explicitTempSaleIds,
+              },
+            });
 
-          if (rec.effectiveStockMilli > 0) {
-            const notes = rec.totalDeductedMilli > 0
-              ? `Reconciled ${(rec.totalDeductedMilli / 1000).toFixed(3).replace(/\.?0+$/, '')} pre-sold units from Inv #${supplierInvoiceNumber}`
-              : null;
-            await q.exec(
-              `INSERT INTO stock_moves (
+            if (rec.effectiveStockMilli > 0) {
+              const notes = rec.totalDeductedMilli > 0
+                ? `Reconciled ${(rec.totalDeductedMilli / 1000).toFixed(3).replace(/\.?0+$/, '')} pre-sold units from Inv #${supplierInvoiceNumber}`
+                : null;
+              await q.exec(
+                `INSERT INTO stock_moves (
                 id, tenant_id, branch_id, item_id, location, qty_milli, kind,
                 ref_type, ref_id, ref_line_id, batch_no, expiry, unit_cost_minor, notes, bdate, user_id
               ) VALUES (?, ?, ?, ?, 'MAIN', ?, 'purchase', 'purchase', ?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
-                newId('sm'),
-                tenantId,
-                branchId,
-                item.itemId,
-                rec.effectiveStockMilli,
-                purchaseId,
-                lineId,
-                item.batchNo,
-                item.expiry,
-                item.costMinor,
-                notes,
-                purchaseDate,
-                ctx.user!.id,
-              ],
+                [
+                  newId('sm'),
+                  tenantId,
+                  branchId,
+                  item.itemId,
+                  rec.effectiveStockMilli,
+                  purchaseId,
+                  lineId,
+                  item.batchNo,
+                  item.expiry,
+                  item.costMinor,
+                  notes,
+                  purchaseDate,
+                  ctx.user!.id,
+                ],
+              );
+            }
+
+            // Update Last purchase price on product master (Section 6.5)
+            await q.exec(
+              'UPDATE items SET cost_minor = ?, updated_at = now() WHERE id = ? AND tenant_id = ?',
+              [item.costMinor, item.itemId, tenantId],
             );
           }
-
-          // Update Last purchase price on product master (Section 6.5)
-          await q.exec(
-            'UPDATE items SET cost_minor = ?, updated_at = now() WHERE id = ? AND tenant_id = ?',
-            [item.costMinor, item.itemId, tenantId],
-          );
         }
-      }
 
-      // Synchronize product active status based on newly received stock (auto-reactivates out-of-stock items)
-      const purchaseItemIds = formattedLines.map((it: any) => it.itemId).filter(Boolean);
-      if (purchaseItemIds.length > 0) {
-        await syncItemStockStatus(q, tenantId, purchaseItemIds, branchId);
-      }
+        // Synchronize product active status based on newly received stock (auto-reactivates out-of-stock items)
+        const purchaseItemIds = formattedLines.map((it: any) => it.itemId).filter(Boolean);
+        if (purchaseItemIds.length > 0) {
+          await syncItemStockStatus(q, tenantId, purchaseItemIds, branchId);
+        }
 
-      // 6. Record Payment at purchase time if paidMinor > 0
-      if (paidMinor > 0) {
-        const paySeriesRow = await q.one<{ assignedNo?: number; assigned_no?: number }>(
-          `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
+        // 6. Record Payment at purchase time if paidMinor > 0
+        if (paidMinor > 0) {
+          const paySeriesRow = await q.one<{ assignedNo?: number; assigned_no?: number }>(
+            `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
            VALUES (?, ?, 'PAY', 2)
            ON CONFLICT (tenant_id, branch_id, series) DO UPDATE SET next_no = number_series.next_no + 1
            RETURNING (next_no - 1) AS assigned_no`,
-          [tenantId, branchId],
-        );
-        let paySeqNo = Number(paySeriesRow?.assignedNo ?? paySeriesRow?.assigned_no ?? 1);
-        savedPaymentNumber = `PAY-${1000 + paySeqNo}`;
-
-        while (await q.one('SELECT id FROM payments WHERE tenant_id = ? AND payment_number = ?', [tenantId, savedPaymentNumber])) {
-          paySeqNo++;
+            [tenantId, branchId],
+          );
+          let paySeqNo = Number(paySeriesRow?.assignedNo ?? paySeriesRow?.assigned_no ?? 1);
           savedPaymentNumber = `PAY-${1000 + paySeqNo}`;
-        }
 
-        await q.exec(
-          `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
+          while (await q.one('SELECT id FROM payments WHERE tenant_id = ? AND payment_number = ?', [tenantId, savedPaymentNumber])) {
+            paySeqNo++;
+            savedPaymentNumber = `PAY-${1000 + paySeqNo}`;
+          }
+
+          await q.exec(
+            `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
            VALUES (?, ?, 'PAY', ?)
            ON CONFLICT (tenant_id, branch_id, series) DO UPDATE SET next_no = GREATEST(number_series.next_no, ?)`,
-          [tenantId, branchId, paySeqNo + 2, paySeqNo + 2],
-        );
+            [tenantId, branchId, paySeqNo + 2, paySeqNo + 2],
+          );
 
-        const paymentId = newId('pay');
-        await q.exec(
-          `INSERT INTO payments (
+          const paymentId = newId('pay');
+          await q.exec(
+            `INSERT INTO payments (
             id, tenant_id, branch_id, kind, method, amount_minor, purchase_id, party_id,
             reference, bdate, payment_date, payment_number, status, created_by
           ) VALUES (?, ?, ?, 'supplier_payment', ?, ?, ?, ?, ?, ?, now(), ?, 'posted', ?)`,
-          [
-            paymentId,
-            tenantId,
-            branchId,
-            paymentMethod,
-            paidMinor,
-            purchaseId,
-            supplierId,
-            paymentReference || (supplierInvoiceNumber ? `Inv #${supplierInvoiceNumber}` : null),
-            purchaseDate,
-            savedPaymentNumber,
-            ctx.user!.id,
-          ],
-        );
+            [
+              paymentId,
+              tenantId,
+              branchId,
+              paymentMethod,
+              paidMinor,
+              purchaseId,
+              supplierId,
+              paymentReference || (supplierInvoiceNumber ? `Inv #${supplierInvoiceNumber}` : null),
+              purchaseDate,
+              savedPaymentNumber,
+              ctx.user!.id,
+            ],
+          );
 
-        await q.exec(
-          `INSERT INTO supplier_payment_allocations (
+          await q.exec(
+            `INSERT INTO supplier_payment_allocations (
             id, tenant_id, branch_id, payment_id, purchase_id, supplier_id, amount_minor, status, created_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'posted', now())`,
-          [
-            newId('spa'),
-            tenantId,
-            branchId,
-            paymentId,
-            purchaseId,
+            [
+              newId('spa'),
+              tenantId,
+              branchId,
+              paymentId,
+              purchaseId,
+              supplierId,
+              paidMinor,
+            ],
+          );
+        }
+
+        await audit(q, ctx, {
+          action: 'purchase.create',
+          entity: 'purchase',
+          entityId: purchaseId,
+          detail: {
+            purchaseNumber: savedPurchaseNumber,
+            supplierInvoiceNumber,
+            totalMinor: calc.totalMinor,
+            itcMinor: calc.itcMinor,
             supplierId,
+            linesCount: formattedLines.length,
             paidMinor,
-          ],
-        );
-      }
-
-      await audit(q, ctx, {
-        action: 'purchase.create',
-        entity: 'purchase',
-        entityId: purchaseId,
-        detail: {
-          purchaseNumber: savedPurchaseNumber,
-          supplierInvoiceNumber,
-          totalMinor: calc.totalMinor,
-          itcMinor: calc.itcMinor,
-          supplierId,
-          linesCount: formattedLines.length,
-          paidMinor,
-        },
+          },
+        });
       });
-    });
 
-    const created = await ctx.db.one(
-      `SELECT p.*,
+      const created = await ctx.db.one(
+        `SELECT p.*,
               part.name AS supplier_name,
               part.phone AS supplier_phone,
               part.gstin AS supplier_gstin,
@@ -681,13 +687,13 @@ export function registerPurchases(r: Router) {
        FROM purchases p
        LEFT JOIN parties part ON p.supplier_id = part.id AND part.tenant_id = p.tenant_id
        WHERE p.id = ? AND p.tenant_id = ?`,
-      [purchaseId, tenantId],
-    );
+        [purchaseId, tenantId],
+      );
 
-    const lines = await ctx.db.query(
-      'SELECT * FROM purchase_lines WHERE purchase_id = ? AND tenant_id = ? ORDER BY id ASC',
-      [purchaseId, tenantId],
-    );
+      const lines = await ctx.db.query(
+        'SELECT * FROM purchase_lines WHERE purchase_id = ? AND tenant_id = ? ORDER BY id ASC',
+        [purchaseId, tenantId],
+      );
 
       return { ok: true, purchase: formatPurchase(created, lines) };
     } catch (err: any) {
@@ -1153,5 +1159,65 @@ export function registerPurchases(r: Router) {
     }, { autoPrint });
 
     return new HtmlResponse(html);
+  });
+
+  // Extract supplier invoice data using Google Cloud Vision DOCUMENT_TEXT_DETECTION OCR
+  // Restricted to authenticated users with 'purchases' permission; never saves to DB automatically.
+  r.post('/api/purchases/ocr-extract', requirePerm('purchases'), async (ctx) => {
+    const tenantId = ctx.user!.tenantId;
+    rateLimit(`purchase_ocr:${tenantId}:${ctx.user!.id}`, 30, 10 * 60 * 1000);
+
+    const b = ctx.body ?? {};
+    const fileName = V.str(b.fileName, 'File name', { required: true, min: 1, max: 255 });
+    const mimeType = V.optStr(b.mimeType, 'MIME type', 100) ?? undefined;
+    const rawFileData = typeof b.fileData === 'string' ? b.fileData : '';
+
+    const buffer = decodeBase64Upload(rawFileData);
+    const ocrResult = await extractTextWithGoogleVision({
+      buffer,
+      fileName,
+      mimeType,
+      languageHints: ['en'],
+      cacheScope: tenantId,
+      maxPdfPages: 15,
+    });
+
+    const [suppliers, catalogItems] = await Promise.all([
+      ctx.db.query<PurchaseOcrSupplierRef>(
+        `SELECT id, name, phone, email, gstin, address, state_code as "stateCode"
+         FROM parties
+         WHERE tenant_id = ? AND type = 'supplier' AND active = true
+         ORDER BY name ASC`,
+        [tenantId],
+      ),
+      ctx.db.query<PurchaseOcrCatalogItemRef>(
+        `SELECT id, name, sku, barcode, hsn, unit,
+                price_minor as "priceMinor", cost_minor as "costMinor",
+                tax_rate_bp as "taxRateBp", track_batch as "trackBatch"
+         FROM items
+         WHERE tenant_id = ? AND active = true
+         ORDER BY name ASC`,
+        [tenantId],
+      ),
+    ]);
+
+    const parsed = parsePurchaseInvoiceOcr(ocrResult, suppliers, catalogItems);
+
+    await audit(ctx.db, ctx, {
+      action: 'ocr_extract_purchase_invoice',
+      entity: 'purchases',
+      entityId: parsed.invoice.invoiceNumber || fileName,
+      detail: {
+        fileName,
+        pages: parsed.pages,
+        itemCount: parsed.items.length,
+        deduplicated: Boolean(ocrResult.deduplicated),
+      },
+    });
+
+    return {
+      ok: true,
+      ocr: parsed,
+    };
   });
 }

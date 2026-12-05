@@ -43,7 +43,7 @@ export function parseImportNumeric(val: unknown): number | null {
   s = s.replace(/^[₹$€£]\s*/, '').replace(/^(?:rs|inr)\.?\s*/i, '').trim();
 
   // Strip thousands / grouping separators: commas, underscores, spaces, non-breaking spaces
-  s = s.replace(/[,_\s\u00A0]/g, '');
+  s = s.replace(/[,_\s\u00A0]/g, '').replace(/\.$/, '');
 
   if (!s) return null;
 

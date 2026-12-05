@@ -360,9 +360,15 @@ export function registerParties(r: Router) {
 
     if (b.gstin !== undefined && b.gstin !== null && String(b.gstin).trim() !== '') {
       const g = String(b.gstin).trim().toUpperCase();
-      const v = validateGstin(g);
-      if (!v.ok) {
-        throw bad(v.reason ?? 'Invalid GSTIN', 'VALIDATION', { field: 'gstin' });
+      if (b.allowUnverifiedGstin === true) {
+        if (!/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(g)) {
+          throw bad('Format should be like 33ABCDE1234F1Z5', 'VALIDATION', { field: 'gstin' });
+        }
+      } else {
+        const v = validateGstin(g);
+        if (!v.ok) {
+          throw bad(v.reason ?? 'Invalid GSTIN', 'VALIDATION', { field: 'gstin' });
+        }
       }
       gstin = g;
       stateCode = g.slice(0, 2);
@@ -460,8 +466,14 @@ export function registerParties(r: Router) {
         }
       } else {
         const g = String(b.gstin).trim().toUpperCase();
-        const v = validateGstin(g);
-        if (!v.ok) throw bad(v.reason ?? 'Invalid GSTIN', 'VALIDATION', { field: 'gstin' });
+        if (b.allowUnverifiedGstin === true) {
+          if (!/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(g)) {
+            throw bad('Format should be like 33ABCDE1234F1Z5', 'VALIDATION', { field: 'gstin' });
+          }
+        } else {
+          const v = validateGstin(g);
+          if (!v.ok) throw bad(v.reason ?? 'Invalid GSTIN', 'VALIDATION', { field: 'gstin' });
+        }
         gstin = g;
         stateCode = g.slice(0, 2);
       }

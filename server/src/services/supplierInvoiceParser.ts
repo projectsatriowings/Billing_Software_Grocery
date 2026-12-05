@@ -271,13 +271,14 @@ export function parseUomAndQty(
   const cleanQty = (qtyRaw || '').trim();
   const cleanUom = (uomRaw || '').trim();
 
-  // Pattern: "1 KGS", "1KGS", "1.50 LTR", "10 PCS", "500 gm"
-  const m = cleanQty.match(/^([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]+)?$/);
+  // Pattern: "1 KGS", "1KGS", "1.50 LTR", "10 PCS", "3.00 Pcs.", "1,000 Pcs", "500 gm"
+  const qtyNoComma = cleanQty.replace(/,/g, '');
+  const m = qtyNoComma.match(/^([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z.]+)?$/);
   if (m) {
     qty = m[1];
-    if (m[2]) uom = m[2];
-  } else if (/^[0-9]+(?:\.[0-9]+)?$/.test(cleanQty.replace(/,/g, ''))) {
-    qty = cleanQty.replace(/,/g, '');
+    if (m[2]) uom = m[2].replace(/\.+$/, '');
+  } else if (/^[0-9]+(?:\.[0-9]+)?$/.test(qtyNoComma)) {
+    qty = qtyNoComma;
   }
 
   // Use cleanUom only if it's not a numeric price
@@ -441,30 +442,32 @@ export function parseInvoiceMetadata(rawText: string, sparseText = ''): InvoiceM
   const lines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 
   // 1. GSTIN Extraction & OCR Correction
-  const GSTIN_REGEX = /\b([0-9Z]{2}[A-Z]{5}[0-9I]{4}[A-Z]{1}[1-9A-Z]{1}[Z20O][0-9A-Z]{1})\b/gi;
-  const gstinMatches: string[] = [];
-  let gm: RegExpExecArray | null;
-  while ((gm = GSTIN_REGEX.exec(fullText)) !== null) {
-    let g = gm[1].toUpperCase();
+  const normalizeOcrGstinToken = (raw: string): string => {
+    let g = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (g.length !== 15) return g;
     if (g.startsWith('Z')) g = '2' + g.slice(1);
     if (g[1] === 'O') g = g[0] + '9' + g.slice(2);
+    const fixPanLetter = (s: string) => s.replace(/0/g, 'O').replace(/1/g, 'I').replace(/5/g, 'S').replace(/8/g, 'B');
+    const fixPanDigit = (s: string) => s.replace(/I/g, '1').replace(/O/g, '0');
+    g = g.slice(0, 2) + fixPanLetter(g.slice(2, 7)) + fixPanDigit(g.slice(7, 11)) + fixPanLetter(g[11]) + g.slice(12);
     if (g[13] === '2' || g[13] === '0' || g[13] === 'O') {
       g = g.slice(0, 13) + 'Z' + g.slice(14);
     }
-    const dPart = g.slice(7, 11).replace(/I/g, '1').replace(/O/g, '0');
-    g = g.slice(0, 7) + dPart + g.slice(11);
-    if (!gstinMatches.includes(g)) {
+    return g;
+  };
+  const GSTIN_REGEX = /\b([0-9Z]{2}[A-Z0-9]{5}[0-9I]{4}[A-Z0-9]{1}[1-9A-Z]{1}[Z20O][0-9A-Z]{1})\b/gi;
+  const gstinMatches: string[] = [];
+  let gm: RegExpExecArray | null;
+  while ((gm = GSTIN_REGEX.exec(fullText)) !== null) {
+    const g = normalizeOcrGstinToken(gm[1]);
+    if (/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(g) && !gstinMatches.includes(g)) {
       gstinMatches.push(g);
     }
   }
 
   const labelGstinMatch = fullText.match(/GSTIN\s*[:.-]?\s*([A-Za-z0-9]{15})/i);
   if (labelGstinMatch) {
-    let g = labelGstinMatch[1].toUpperCase();
-    if (g.startsWith('Z')) g = '2' + g.slice(1);
-    if (g[13] === '2' || g[13] === '0' || g[13] === 'O') g = g.slice(0, 13) + 'Z' + g.slice(14);
-    const dPart = g.slice(7, 11).replace(/I/g, '1').replace(/O/g, '0');
-    g = g.slice(0, 7) + dPart + g.slice(11);
+    const g = normalizeOcrGstinToken(labelGstinMatch[1]);
     if (!gstinMatches.includes(g)) {
       gstinMatches.unshift(g);
     }
@@ -1289,7 +1292,7 @@ export function parseLineItems(
     const tableHeaderIdx = tableData.findIndex((row) => {
       const joined = row.join(' ').toLowerCase();
       return (joined.includes('description') || joined.includes('product') || joined.includes('item') || joined.includes('particulars')) &&
-             (joined.includes('qty') || joined.includes('quantity') || joined.includes('rate') || joined.includes('hsn') || joined.includes('amount'));
+        (joined.includes('qty') || joined.includes('quantity') || joined.includes('rate') || joined.includes('hsn') || joined.includes('amount'));
     });
 
     if (tableHeaderIdx >= 0) {
@@ -1440,8 +1443,8 @@ export function parseLineItems(
     const numericTokens = cleanTokens.filter((t, i) => i > 0 && /^-?[0-9]+(?:\.[0-9]+)?%?$/.test(t.replace(/,/g, '')));
 
     const isNewItemRow = (startsWithSno && (hsnToken || numericTokens.length >= 2)) ||
-                         (hsnToken && numericTokens.length >= 2) ||
-                         (numericTokens.length >= 2 && cleanTokens.length >= 3);
+      (hsnToken && numericTokens.length >= 2) ||
+      (numericTokens.length >= 2 && cleanTokens.length >= 3);
 
     if (isNewItemRow) {
       if (currentItem) {
@@ -1638,8 +1641,21 @@ export function enrichWithCatalog(
   });
 }
 
+export interface TemplateExcelInvoiceMeta {
+  supplierName?: string | null;
+  supplierGstin?: string | null;
+  invoiceNumber?: string | null;
+  invoiceDate?: string | null;
+  gstAmount?: number | null;
+  subtotalAmount?: number | null;
+  totalAmount?: number | null;
+}
+
 // ── ExcelJS Generation: Exact 8-Column Template ──────────────────────────────
-export async function generateTemplateExcel(products: ExtractedProductItem[]): Promise<Buffer> {
+export async function generateTemplateExcel(
+  products: ExtractedProductItem[],
+  invoiceMeta?: TemplateExcelInvoiceMeta | null,
+): Promise<Buffer> {
   const workbook = new ExcelJS.Workbook();
   workbook.creator = 'Adaptive Billing Software';
   workbook.created = new Date();
@@ -1664,6 +1680,7 @@ export async function generateTemplateExcel(products: ExtractedProductItem[]): P
     { header: 'Cost Price', key: 'costPrice', width: 16 },
     { header: 'HSN', key: 'hsn', width: 14 },
     { header: 'GST Rate', key: 'gstRate', width: 14 },
+    { header: 'Price Inclusive', key: 'priceInclusive', width: 16 },
     { header: 'Opening Stock', key: 'openingStock', width: 16 },
   ];
 
@@ -1698,6 +1715,7 @@ export async function generateTemplateExcel(products: ExtractedProductItem[]): P
       costPrice: cpNum !== null && !isNaN(cpNum) ? cpNum : '',
       hsn: p.hsn ? String(p.hsn) : '',
       gstRate: p.gstRate || '5%',
+      priceInclusive: p.priceInclusive === 'No' ? 'No' : 'Yes',
       openingStock: !isNaN(stockNum) ? stockNum : 0,
     });
 
@@ -1709,7 +1727,8 @@ export async function generateTemplateExcel(products: ExtractedProductItem[]): P
     row.getCell(4).alignment = { vertical: 'middle', horizontal: 'right' };
     row.getCell(5).alignment = { vertical: 'middle', horizontal: 'center' };
     row.getCell(6).alignment = { vertical: 'middle', horizontal: 'center' };
-    row.getCell(7).alignment = { vertical: 'middle', horizontal: 'right' };
+    row.getCell(7).alignment = { vertical: 'middle', horizontal: 'center' };
+    row.getCell(8).alignment = { vertical: 'middle', horizontal: 'right' };
 
     if (spNum !== null && !isNaN(spNum)) {
       row.getCell(3).numFmt = '#,##0.00';
@@ -1718,10 +1737,1500 @@ export async function generateTemplateExcel(products: ExtractedProductItem[]): P
       row.getCell(4).numFmt = '#,##0.00';
     }
     if (!isNaN(stockNum)) {
-      row.getCell(8).numFmt = '#,##0';
+      row.getCell(8).numFmt = Number.isInteger(stockNum) ? '#,##0' : '#,##0.###';
     }
+  }
+
+  // Embed hidden invoice metadata sheet so uploading this Excel in Bulk Import auto-links Supplier, Invoice & GST to Purchase Management
+  if (invoiceMeta && (invoiceMeta.supplierName || invoiceMeta.invoiceNumber || invoiceMeta.supplierGstin)) {
+    const metaSheet = workbook.addWorksheet('_InvoiceMeta', { state: 'veryHidden' });
+    metaSheet.addRow(['key', 'value']);
+    metaSheet.addRow(['supplierName', invoiceMeta.supplierName || '']);
+    metaSheet.addRow(['supplierGstin', invoiceMeta.supplierGstin || '']);
+    metaSheet.addRow(['invoiceNumber', invoiceMeta.invoiceNumber || '']);
+    metaSheet.addRow(['invoiceDate', invoiceMeta.invoiceDate || '']);
+    metaSheet.addRow(['gstAmount', invoiceMeta.gstAmount != null ? String(invoiceMeta.gstAmount) : '']);
+    metaSheet.addRow(['subtotalAmount', invoiceMeta.subtotalAmount != null ? String(invoiceMeta.subtotalAmount) : '']);
+    metaSheet.addRow(['totalAmount', invoiceMeta.totalAmount != null ? String(invoiceMeta.totalAmount) : '']);
   }
 
   const arrayBuffer = await workbook.xlsx.writeBuffer();
   return Buffer.from(arrayBuffer);
 }
+
+// ══════════════════════════════════════════════════════════════════════════════
+// PURCHASE INVOICE OCR PARSING & CATALOG MAPPING LAYER (Google Cloud Vision)
+// ══════════════════════════════════════════════════════════════════════════════
+
+export interface PurchaseOcrSupplierRef {
+  id: string;
+  name: string;
+  phone?: string | null;
+  email?: string | null;
+  gstin?: string | null;
+  address?: string | null;
+  stateCode?: string | null;
+}
+
+export interface PurchaseOcrCatalogItemRef {
+  id: string;
+  name: string;
+  sku?: string | null;
+  barcode?: string | null;
+  hsn?: string | null;
+  unit?: string | null;
+  priceMinor?: number | null;
+  costMinor?: number | null;
+  taxRateBp?: number | null;
+  trackBatch?: boolean | null;
+}
+
+export interface PurchaseOcrSupplierInfo {
+  name: string;
+  gstin: string;
+  phone: string;
+  email: string;
+  address: string;
+  matchedSupplierId: string | null;
+  matchedSupplierName: string | null;
+  matchConfidence: 'exact' | 'probable' | 'none';
+  uncertainFields: string[];
+}
+
+export interface PurchaseOcrInvoiceInfo {
+  invoiceNumber: string;
+  invoiceDate: string;
+  rawInvoiceDate: string;
+  uncertainFields: string[];
+}
+
+export interface PurchaseOcrProductItem {
+  rowId: string;
+  productName: string;
+  description: string;
+  sizeVariant: string;
+  quantity: number | null;
+  unit: string;
+  purchasePrice: number | null;
+  sellingPrice: number | null;
+  discountAmount: number | null;
+  gstRate: number | null;
+  hsn: string;
+  totalAmount: number | null;
+  matchedItemId: string | null;
+  matchedItemName: string | null;
+  matchedItemUnit: string | null;
+  matchedSellingPrice: number | null;
+  matchedTaxRateBp: number | null;
+  matchConfidence: 'exact' | 'probable' | 'none';
+  rawLine: string;
+  uncertainFields: string[];
+}
+
+export interface PurchaseOcrSummary {
+  subtotal: number | null;
+  discount: number | null;
+  gstAmount: number | null;
+  cgstAmount: number | null;
+  sgstAmount: number | null;
+  igstAmount: number | null;
+  otherCharges: number | null;
+  grandTotal: number | null;
+  calculatedItemsTotal: number;
+  discrepancyWarning: string | null;
+  uncertainFields: string[];
+}
+
+export interface PurchaseInvoiceOcrResult {
+  supplier: PurchaseOcrSupplierInfo;
+  invoice: PurchaseOcrInvoiceInfo;
+  items: PurchaseOcrProductItem[];
+  summary: PurchaseOcrSummary;
+  rawText: string;
+  pages: number;
+  confidence: number | null;
+  warnings: string[];
+}
+
+const MONTH_MAP: Record<string, number> = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+};
+
+/**
+ * Normalizes varied supplier invoice date strings (DD/MM/YYYY, DD-MMM-YYYY, YYYY-MM-DD, etc.)
+ * into ISO YYYY-MM-DD without inventing dates when ambiguous or invalid.
+ */
+export function normalizeInvoiceDateToIso(raw: string): string {
+  const s = (raw || '')
+    .replace(/\s+\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?\b/gi, '')
+    .trim();
+  if (!s) return '';
+
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const validParts = (y: number, m: number, d: number): string => {
+    if (y < 1990 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return '';
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return '';
+    return `${y}-${pad2(m)}-${pad2(d)}`;
+  };
+
+  // YYYY-MM-DD or YYYY/MM/DD
+  let m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (m) return validParts(Number(m[1]), Number(m[2]), Number(m[3]));
+
+  // DD-MM-YYYY, DD/MM/YYYY, DD.MM.YYYY, DD-MM-YY
+  m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
+  if (m) {
+    const d = Number(m[1]);
+    const mo = Number(m[2]);
+    let y = Number(m[3]);
+    if (y < 100) y += y >= 70 ? 1900 : 2000;
+    // Prefer Indian DD/MM/YYYY; only flip if day <= 12 and month > 12
+    if (mo > 12 && d <= 12) return validParts(y, d, mo);
+    return validParts(y, mo, d);
+  }
+
+  // DD-MMM-YYYY or DD MMM YYYY or DD-MMM-YY
+  m = s.match(/^(\d{1,2})[\s,.-]+([A-Za-z]{3,9})[\s,.-]+(\d{2,4})$/);
+  if (m) {
+    const d = Number(m[1]);
+    const mo = MONTH_MAP[m[2].toLowerCase()];
+    let y = Number(m[3]);
+    if (y < 100) y += y >= 70 ? 1900 : 2000;
+    if (mo) return validParts(y, mo, d);
+  }
+
+  // MMM DD, YYYY
+  m = s.match(/^([A-Za-z]{3,9})[\s,.-]+(\d{1,2})[\s,.-]+(\d{2,4})$/);
+  if (m) {
+    const mo = MONTH_MAP[m[1].toLowerCase()];
+    const d = Number(m[2]);
+    let y = Number(m[3]);
+    if (y < 100) y += y >= 70 ? 1900 : 2000;
+    if (mo) return validParts(y, mo, d);
+  }
+
+  return '';
+}
+
+/**
+ * Parses Indian/international currency & number strings (e.g. "₹1,25,400.50", "Rs. 450/-") safely.
+ */
+export function parseInvoiceNumberValue(raw: string | undefined | null): number | null {
+  if (!raw) return null;
+  const cleaned = String(raw)
+    .replace(/[₹$€]/g, '')
+    .replace(/^\*+\s*(?=\d)/, '')
+    .replace(/\b(?:rs|inr)\.?\s*/gi, '')
+    .replace(/\/-$/g, '')
+    .replace(/,/g, '')
+    .replace(/\s+/g, '')
+    .trim();
+  if (!cleaned || !/^-?\d+(?:\.\d+)?$/.test(cleaned)) return null;
+  const num = parseFloat(cleaned);
+  return Number.isFinite(num) ? num : null;
+}
+
+const PURCHASE_UOM_CANONICAL_MAP: Record<string, string> = {
+  PCS: 'pcs', PC: 'pcs', PIECE: 'pcs', PIECES: 'pcs', NOS: 'pcs', NO: 'pcs', UNIT: 'pcs', UNITS: 'pcs', EACH: 'pcs', PES: 'pcs', POS: 'pcs',
+  KG: 'kg', KGS: 'kg', KILOGRAM: 'kg', KILOGRAMS: 'kg', KILO: 'kg', KES: 'kg',
+  G: 'g', GM: 'g', GMS: 'g', GRAM: 'g', GRAMS: 'g',
+  L: 'l', LT: 'l', LTR: 'l', LTRS: 'l', LITER: 'l', LITERS: 'l', LITRE: 'l', LITRES: 'l', MW: 'l',
+  ML: 'ml', MILLILITER: 'ml', MILLILITERS: 'ml', MILLILITRE: 'ml', MILLILITRES: 'ml',
+  M: 'm', MT: 'm', MTR: 'm', MTRS: 'm', METER: 'm', METERS: 'm', METRE: 'm', METRES: 'm',
+  BOX: 'box', BOXES: 'box', BX: 'box',
+  PACK: 'pack', PACKS: 'pack', PKT: 'pack', PKTS: 'pack', PACKET: 'pack', PACKETS: 'pack', PAC: 'pack', POUCH: 'pack', POUCHES: 'pack',
+  STRIP: 'strip', STRIPS: 'strip',
+  CARTON: 'carton', CARTONS: 'carton', CTN: 'carton', CTNS: 'carton',
+  SET: 'set', SETS: 'set',
+  BAG: 'bag', BAGS: 'bag',
+  BOTTLE: 'bottle', BOTTLES: 'bottle', BTL: 'bottle', BTLS: 'bottle',
+  PAIR: 'pair', PAIRS: 'pair', PRS: 'pair',
+  DOZ: 'doz', DOZEN: 'doz', DOZENS: 'doz',
+  ROLL: 'roll', ROLLS: 'roll',
+  TIN: 'tin', TINS: 'tin',
+  CAN: 'can', CANS: 'can',
+  JAR: 'jar', JARS: 'jar',
+  TUBE: 'tube', TUBES: 'tube',
+  KM: 'km',
+};
+
+export function normalizePurchaseUom(raw: string, productNameHint = ''): string {
+  const cleaned = (raw || '').replace(/^[.\-,\s]+|[.\-,\s]+$/g, '').trim();
+  if (!cleaned || /^[0-9.,]+$/.test(cleaned)) {
+    const pUpper = productNameHint.toUpperCase();
+    if (/\b(?:KGS?|KILOGRAMS?)\b/i.test(pUpper)) return 'kg';
+    if (/\b(?:LTRS?|LITRES?|LITERS?)\b/i.test(pUpper)) return 'l';
+    if (/\b(?:MTRS?|METRES?|METERS?)\b/i.test(pUpper)) return 'm';
+    if (/\b(?:PKTS?|PACKETS?)\b/i.test(pUpper)) return 'pack';
+    if (/\b(?:BAGS?)\b/i.test(pUpper)) return 'bag';
+    if (/\b(?:BOX(?:ES)?)\b/i.test(pUpper)) return 'box';
+    return 'pcs';
+  }
+  const upper = cleaned.toUpperCase();
+  if (PURCHASE_UOM_CANONICAL_MAP[upper]) {
+    return PURCHASE_UOM_CANONICAL_MAP[upper];
+  }
+  return cleaned.toLowerCase();
+}
+
+function normalizeMatchText(s: string): string {
+  return (s || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizePhoneDigits(s: string | null | undefined): string {
+  const digits = (s || '').replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+}
+
+const SUPPLIER_NOISE_LINE_RX =
+  /^(?:page\s*no\b.*|tax\s*invoice|tax|retail\s*invoice|commercial\s*invoice|proforma\s*invoice|delivery\s*challan|quotation|estimate|invoice\s*number|invoice\s*date|invoice\s*details|invoice|cash\s*memo|bill\s*of\s*supply|original(?:\s*for\s*recipient|\s*copy)?|duplicate(?:\s*for\s*transporter|\s*copy)?|triplicate(?:\s*for\s*supplier|\s*copy)?|billing\s*details|shipping\s*details|customer\s*details?|buyer\s*details?|bill\s*to|ship\s*to|consignee|buyer|cash|credit|due\s*date|delivery\s*date|store\s*location|place\s*of\s*supply|reverse\s*charge|for\s*order\s*call|daily\s*offers.*|email|phone|mob|mobile|tel|fax|website|address|gstin|pan|cin|customer\s*id|date|jai\s*shree\s*ram|jai\s*sri\s*ram|om\s*namah\s*shivay[a]?|shree\s*ganesh(?:ay\s*namah)?|shri\s*ganesh|bismillah|e\s*&?\s*o\.?\s*e\.?)$/i;
+
+const SUPPLIER_ADDRESS_OR_CALLOUT_RX =
+  /(?:^[A-Z0-9]{1,4}\s*\/\s*\d+\b|,\s*$|\b\d{6}\b|,\s*(?:india|usa|uk|delhi|uttar\s*pradesh|rajasthan|karnataka|maharashtra|tamil\s*nadu|gujarat)\b|\b(?:comm\.?|complex|vihar|basant|tardeo|road|rd\.?|street|st\.?|nagar|colony|sector|phase|block|floor|plot|gali|lane|marg|bazar|bazaar|bulidin|building)\b)/i;
+
+const BUSINESS_KEYWORD_RX =
+  /\b(?:enterprises?|traders?|trading|textiles?|silks?|fabrics?|mills?|garments?|fashions?|apparel[s]?|collections?|agenc(?:y|ies)|distributors?|wholesalers?|industries|exports?|imports?|handlooms?|emporium|creations?|stores?|mart|company|co\.?|pvt\.?|ltd\.?|llp|inc\.?|corp\.?|software|solutions?|associates?|brothers|sons|&\s*co)\b/i;
+
+function extractSignatoryName(rawText: string): string {
+  const m = rawText.match(
+    /(?:(?:authorised|authorized)\s*signatory\s*(?:for\s*)?([A-Za-z0-9&.,'()\- ]{3,60})|(?:^|\n)\s*for\s+([A-Za-z0-9&.,'()\- ]{3,60}?)\s*(?:\n\s*(?:authorised|authorized)\s*signatory|signature|$))/im,
+  );
+  const cand = (m?.[1] || m?.[2] || '').replace(/\s+/g, ' ').trim();
+  if (!cand || cand.length < 3 || SUPPLIER_NOISE_LINE_RX.test(cand)) return '';
+  if (/\b(?:order\s*call|recipient|terms|conditions|payment|goods|bank|customer|buyer|signature|demo)\b/i.test(cand)) {
+    return '';
+  }
+  return cand;
+}
+
+function searchSupplierInTextByName(
+  searchBlock: string,
+  suppliers: PurchaseOcrSupplierRef[],
+): PurchaseOcrSupplierRef | null {
+  const normBlock = ` ${normalizeMatchText(searchBlock)} `;
+  if (normBlock.trim().length < 3 || !suppliers.length) return null;
+
+  // Prefer longest matching supplier name to avoid short partial collisions
+  const sorted = [...suppliers].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
+  for (const sup of sorted) {
+    const supNorm = normalizeMatchText(sup.name);
+    if (supNorm.length < 3) continue;
+    if (normBlock.includes(` ${supNorm} `)) {
+      return sup;
+    }
+  }
+  return null;
+}
+
+function resolveSupplierNameFromOcr(
+  rawText: string,
+  layoutLines: string[],
+  fallbackName: string,
+): string {
+  const headerTopCutoff = layoutLines.findIndex((l) =>
+    /^(?:billing\s*details|bill\s*to|ship\s*to|customer\s*details?|buyer\s*details?|consignee\b|sr\.?\s*no|no\.?\s*sr|s\.?\s*no|item\s*#)/i.test(l.trim()),
+  );
+  const topSearchLines = layoutLines.slice(0, headerTopCutoff > 0 ? Math.min(headerTopCutoff, 12) : 9);
+  const signatoryName = extractSignatoryName(rawText);
+  const normSignatory = normalizeMatchText(signatoryName);
+  const taxInvLineIdx = topSearchLines.findIndex((l) => /\b(?:tax[\t ]*invoice|invoice|cash\s*memo)\b/i.test(l));
+  const atBrandMentions = [...rawText.matchAll(/@([A-Za-z][A-Za-z0-9\s&.-]{2,35}?)(?=[-–|\n,.]|$)/g)]
+    .map((m) => normalizeMatchText(m[1]))
+    .filter((m) => m.length >= 3);
+
+  interface ScoredCandidate {
+    name: string;
+    score: number;
+    order: number;
+  }
+
+  const candidates: ScoredCandidate[] = [];
+  let order = 0;
+
+  const isAllCapsWordOnly = (s: string): boolean => {
+    const letters = s.replace(/[^A-Za-z]/g, '');
+    return letters.length >= 2 && letters === letters.toUpperCase() && !/[a-z]/.test(s);
+  };
+
+  for (let lineIdx = 0; lineIdx < topSearchLines.length; lineIdx++) {
+    const line = topSearchLines[lineIdx];
+    const parts = line
+      .split('\t')
+      .map((p) => p.replace(/^\[+\s*|\s*\]+$/g, '').trim())
+      .filter(Boolean);
+
+    const lookaheadText = topSearchLines.slice(lineIdx + 1, lineIdx + 4).join('\n');
+    const nextLine = topSearchLines[lineIdx + 1] || '';
+    const nextIsContactOrAddr =
+      /^(?:email|phone|mob|mobile|tel|address|gstin|pan)\b/i.test(nextLine.trim()) ||
+      /\b\d{6}\b|\+91/i.test(lookaheadText) ||
+      SUPPLIER_ADDRESS_OR_CALLOUT_RX.test(lookaheadText);
+
+    const cleanParts: Array<{ text: string; hadExplicitPrefix: boolean }> = [];
+    for (const rawPart of parts) {
+      const part = rawPart.replace(/^(?:m\/s\.?|sold by|from|supplier|vendor|seller)\s*[:.-]?\s*/i, '').trim();
+      const hadExplicitPrefix = part !== rawPart;
+
+      if (!part || part.length < 2) continue;
+      if (SUPPLIER_NOISE_LINE_RX.test(part)) continue;
+      if (
+        /^(?:email|phone|mob|mobile|tel|fax|website|web|www\.|http|address|gstin|pan|cin|udyam|msme|gst|state|branch|jurisdiction|subject\s*to|deals\s*in|wholesale\s*&?\s*retail|all\s*kinds|authorised\s*dealer|authorized\s*dealer|proprietor|prop\.|invoice|bill|ship|date|due|delivery|store\s*location|place|reverse|supply\s*meant|for\s+order\s+call|daily\s+offers|free\s+home\s+delivery)/i.test(
+          part,
+        )
+      ) {
+        continue;
+      }
+      if (/@/.test(part)) continue;
+      if (SUPPLIER_ADDRESS_OR_CALLOUT_RX.test(part) && !BUSINESS_KEYWORD_RX.test(part) && !hadExplicitPrefix) continue;
+      if (/^[\d\s+\-()./]+$/.test(part)) continue;
+      cleanParts.push({ text: part, hadExplicitPrefix });
+    }
+
+    // If a top banner line was OCR-split into tab-separated brand words (e.g. "FRESH\tEXPRESS"),
+    // evaluate the joined line as a unified candidate first.
+    if (
+      lineIdx <= 2 &&
+      cleanParts.length >= 2 &&
+      cleanParts.length <= 4 &&
+      cleanParts.every((p) => !p.hadExplicitPrefix && p.text.split(/\s+/).length <= 2)
+    ) {
+      const joinedBanner = cleanParts.map((p) => p.text).join(' ').trim();
+      if (joinedBanner.length >= 4 && !SUPPLIER_NOISE_LINE_RX.test(joinedBanner)) {
+        cleanParts.unshift({ text: joinedBanner, hadExplicitPrefix: false });
+      }
+    }
+
+    for (const { text: part, hadExplicitPrefix } of cleanParts) {
+      const wordCount = part.split(/\s+/).length;
+      if (isAllCapsWordOnly(part) && wordCount === 1 && part.replace(/[^A-Z]/g, '').length <= 5 && !BUSINESS_KEYWORD_RX.test(part) && !atBrandMentions.some((m) => m.includes(normalizeMatchText(part)))) {
+        continue; // Skip short all-caps codes/logo tags like TAX, GST, B2B, POS, STORE
+      }
+
+      let score = 0;
+      const normPart = normalizeMatchText(part);
+      if (hadExplicitPrefix) score += 40;
+      if (normSignatory && (normPart === normSignatory || normSignatory.includes(normPart))) score += 60;
+      if (atBrandMentions.some((m) => normPart === m || normPart.includes(m) || m.includes(normPart))) score += 25;
+      if (BUSINESS_KEYWORD_RX.test(part) && (wordCount >= 2 || !/^(?:store|mart|company)$/i.test(part))) score += 25;
+      if (nextIsContactOrAddr) score += 20;
+      if (taxInvLineIdx >= 0 && lineIdx >= taxInvLineIdx) score += 10;
+      if (taxInvLineIdx > 0 && lineIdx < taxInvLineIdx && nextIsContactOrAddr) score += 10;
+      if (wordCount >= 2 && !SUPPLIER_ADDRESS_OR_CALLOUT_RX.test(part)) score += 8;
+      if (isAllCapsWordOnly(part)) {
+        // Do not blindly prefer uppercase slogans unless backed by business/contact/mention cues
+        if (!BUSINESS_KEYWORD_RX.test(part) && !nextIsContactOrAddr && wordCount < 2) score -= 18;
+      } else {
+        score += 12;
+      }
+
+      candidates.push({ name: part, score, order: order++ });
+    }
+  }
+
+  if (signatoryName && !candidates.some((c) => normalizeMatchText(c.name) === normSignatory)) {
+    candidates.push({ name: signatoryName, score: 45, order: order++ });
+  }
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => b.score - a.score || a.order - b.order);
+    return candidates[0].name;
+  }
+
+  const cleanFallback = (fallbackName || '').replace(/^\[+\s*|\s*\]+$/g, '').trim();
+  if (cleanFallback && !SUPPLIER_NOISE_LINE_RX.test(cleanFallback)) {
+    return cleanFallback;
+  }
+  return '';
+}
+
+function matchSupplierFromDirectory(
+  extracted: { name: string; gstin: string; phone: string },
+  suppliers: PurchaseOcrSupplierRef[],
+  supplierHeaderText = '',
+): { matchedSupplierId: string | null; matchedSupplierName: string | null; matchConfidence: 'exact' | 'probable' | 'none' } {
+  if (!suppliers.length) {
+    return { matchedSupplierId: null, matchedSupplierName: null, matchConfidence: 'none' };
+  }
+
+  // 1. Search by known supplier names in the supplier header/signatory text first
+  if (supplierHeaderText) {
+    const byNameInBlock = searchSupplierInTextByName(supplierHeaderText, suppliers);
+    if (byNameInBlock) {
+      return { matchedSupplierId: byNameInBlock.id, matchedSupplierName: byNameInBlock.name, matchConfidence: 'exact' };
+    }
+  }
+
+  const extGstin = (extracted.gstin || '').trim().toUpperCase();
+  if (extGstin.length === 15) {
+    const byGstin = suppliers.find((s) => (s.gstin || '').trim().toUpperCase() === extGstin);
+    if (byGstin) {
+      return { matchedSupplierId: byGstin.id, matchedSupplierName: byGstin.name, matchConfidence: 'exact' };
+    }
+  }
+
+  const extPhone = normalizePhoneDigits(extracted.phone);
+  if (extPhone.length === 10) {
+    const byPhone = suppliers.find((s) => normalizePhoneDigits(s.phone) === extPhone);
+    if (byPhone) {
+      return { matchedSupplierId: byPhone.id, matchedSupplierName: byPhone.name, matchConfidence: 'exact' };
+    }
+  }
+
+  const extNameNorm = normalizeMatchText(extracted.name);
+  if (extNameNorm.length >= 3) {
+    const exactName = suppliers.find((s) => normalizeMatchText(s.name) === extNameNorm);
+    if (exactName) {
+      return { matchedSupplierId: exactName.id, matchedSupplierName: exactName.name, matchConfidence: 'exact' };
+    }
+
+    const extTokens = new Set(extNameNorm.split(' ').filter((t) => t.length >= 2));
+    let bestSupplier: PurchaseOcrSupplierRef | null = null;
+    let bestScore = 0;
+    for (const sup of suppliers) {
+      const supNorm = normalizeMatchText(sup.name);
+      if (!supNorm) continue;
+      if (supNorm.includes(extNameNorm) || extNameNorm.includes(supNorm)) {
+        const lenRatio = Math.min(supNorm.length, extNameNorm.length) / Math.max(supNorm.length, extNameNorm.length);
+        if (lenRatio >= 0.65 && lenRatio > bestScore) {
+          bestScore = lenRatio;
+          bestSupplier = sup;
+          continue;
+        }
+      }
+      const supTokens = new Set(supNorm.split(' ').filter((t) => t.length >= 2));
+      if (!extTokens.size || !supTokens.size) continue;
+      let common = 0;
+      for (const t of extTokens) {
+        if (supTokens.has(t)) common++;
+      }
+      const jaccard = common / Math.max(extTokens.size, supTokens.size);
+      if (jaccard >= 0.6 && jaccard > bestScore) {
+        bestScore = jaccard;
+        bestSupplier = sup;
+      }
+    }
+    if (bestSupplier) {
+      return { matchedSupplierId: bestSupplier.id, matchedSupplierName: bestSupplier.name, matchConfidence: 'probable' };
+    }
+  }
+
+  return { matchedSupplierId: null, matchedSupplierName: null, matchConfidence: 'none' };
+}
+
+function matchCatalogItemForOcrRow(
+  productName: string,
+  sizeVariant: string,
+  hsn: string,
+  catalog: PurchaseOcrCatalogItemRef[],
+): {
+  matchedItemId: string | null;
+  matchedItemName: string | null;
+  matchedItemUnit: string | null;
+  matchedSellingPrice: number | null;
+  matchedTaxRateBp: number | null;
+  matchConfidence: 'exact' | 'probable' | 'none';
+} {
+  const empty = {
+    matchedItemId: null,
+    matchedItemName: null,
+    matchedItemUnit: null,
+    matchedSellingPrice: null,
+    matchedTaxRateBp: null,
+    matchConfidence: 'none' as const,
+  };
+  if (!catalog.length) return empty;
+
+  const combinedQuery = [productName, sizeVariant].filter(Boolean).join(' ').trim();
+  const normCombined = normalizeMatchText(combinedQuery);
+  const normName = normalizeMatchText(productName);
+  const compactCombined = normCombined.replace(/\s+/g, '');
+  const compactName = normName.replace(/\s+/g, '');
+
+  if (!normName && !normCombined) return empty;
+
+  // 1. Exact SKU / barcode / compact name match
+  for (const item of catalog) {
+    const sku = normalizeMatchText(item.sku || '').replace(/\s+/g, '');
+    const bc = normalizeMatchText(item.barcode || '').replace(/\s+/g, '');
+    const itemCompact = normalizeMatchText(item.name).replace(/\s+/g, '');
+    if (
+      (sku && (sku === compactName || sku === compactCombined)) ||
+      (bc && (bc === compactName || bc === compactCombined)) ||
+      (itemCompact && (itemCompact === compactCombined || itemCompact === compactName))
+    ) {
+      return {
+        matchedItemId: item.id,
+        matchedItemName: item.name,
+        matchedItemUnit: item.unit || 'pcs',
+        matchedSellingPrice: item.priceMinor ? Number((item.priceMinor / 100).toFixed(2)) : null,
+        matchedTaxRateBp: item.taxRateBp ?? null,
+        matchConfidence: 'exact',
+      };
+    }
+  }
+
+  // 2. Token similarity (plus HSN / size boost)
+  const queryTokens = new Set(normCombined.split(' ').filter((t) => t.length >= 2 || /^(?:xs|s|m|l|\d+)$/i.test(t)));
+  if (queryTokens.size === 0) return empty;
+
+  let bestItem: PurchaseOcrCatalogItemRef | null = null;
+  let bestScore = 0;
+
+  for (const item of catalog) {
+    const itemNorm = normalizeMatchText(item.name);
+    if (!itemNorm) continue;
+    const itemTokens = new Set(itemNorm.split(' ').filter((t) => t.length >= 2 || /^(?:xs|s|m|l|\d+)$/i.test(t)));
+    if (!itemTokens.size) continue;
+
+    let overlap = 0;
+    for (const qt of queryTokens) {
+      if (itemTokens.has(qt)) overlap++;
+    }
+    if (overlap === 0) continue;
+
+    let score = overlap / Math.max(queryTokens.size, itemTokens.size);
+    if (hsn && item.hsn && item.hsn.trim() === hsn.trim()) {
+      score += 0.12;
+    }
+    if (sizeVariant && itemNorm.split(' ').includes(normalizeMatchText(sizeVariant))) {
+      score += 0.1;
+    }
+    if (score >= 0.62 && score > bestScore) {
+      bestScore = score;
+      bestItem = item;
+    }
+  }
+
+  if (bestItem) {
+    return {
+      matchedItemId: bestItem.id,
+      matchedItemName: bestItem.name,
+      matchedItemUnit: bestItem.unit || 'pcs',
+      matchedSellingPrice: bestItem.priceMinor ? Number((bestItem.priceMinor / 100).toFixed(2)) : null,
+      matchedTaxRateBp: bestItem.taxRateBp ?? null,
+      matchConfidence: 'probable',
+    };
+  }
+
+  return empty;
+}
+
+function matchInlineSizeToken(text: string): string {
+  const m1 = text.match(
+    /(?:^|[\s(\[-])size\s*[:=-]?\s*(XXXL|XXL|3XL|2XL|XL|XS|FREE\s*SIZE|S|M|L|28|30|32|34|36|38|40|42|44)(?=$|[\s)\],])/i,
+  );
+  if (m1) return m1[1].toUpperCase().replace(/\s+/g, ' ');
+  const m2 = text.match(/(?<![\w'])(XXXL|XXL|3XL|2XL|XL|XS|FREE\s*SIZE)(?![\w'])/i);
+  if (m2) return m2[1].toUpperCase().replace(/\s+/g, ' ');
+  const m3 = text.match(/(?<![\w'])(S|M|L)(?![\w'.])/);
+  if (m3) return m3[1];
+  const m4 = text.match(/(?:\(\s*|-\s*)(28|30|32|34|36|38|40|42|44)\s*\)?$/);
+  return m4 ? m4[1] : '';
+}
+
+function extractInlineSizeVariant(text: string): { cleanText: string; sizeVariant: string } {
+  const s = (text || '').trim();
+  if (!s) return { cleanText: '', sizeVariant: '' };
+
+  // Parenthesized or explicit "Size: XL" / "- XXL" at end or inline
+  const explicitMatch = s.match(/(?:\(\s*|\bsize\s*[:=-]\s*|-\s*)(XXXL|XXL|3XL|2XL|XL|XS|FREE\s*SIZE|S|M|L|28|30|32|34|36|38|40|42|44)\s*\)?$/i);
+  if (explicitMatch) {
+    const sizeVariant = explicitMatch[1].toUpperCase().replace(/\s+/g, ' ');
+    const cleanText = s.slice(0, explicitMatch.index).replace(/[-–:\s]+$/, '').trim();
+    return { cleanText: cleanText || s, sizeVariant };
+  }
+  return { cleanText: s, sizeVariant: '' };
+}
+
+function extractSupplierContactDetails(rawText: string, supplierName: string): {
+  phone: string;
+  email: string;
+  address: string;
+} {
+  // Focus on supplier section before Bill To / Buyer / Table header
+  const cutMarkers = [
+    rawText.search(/bill\s*to|buyer|ship\s*to|consignee|customer\s*detail/i),
+    rawText.search(/(?:sl\.?\s*no|s\.?\s*no|particulars|description\s*of\s*goods|item\s*name)/i),
+  ].filter((idx) => idx > 0);
+  const cutoff = cutMarkers.length ? Math.min(...cutMarkers) : Math.min(rawText.length, 900);
+  const headerSnippet = rawText.slice(0, Math.max(250, cutoff));
+
+  // Email
+  const emailMatch = headerSnippet.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+  const email = emailMatch ? emailMatch[0] : '';
+
+  // Phone (prefer labeled Phone/Mob/Tel, else 10-digit Indian mobile)
+  let phone = '';
+  const labeledPhone = headerSnippet.match(/(?:ph(?:one)?|mob(?:ile)?|tel|cell|contact)[\s.:#-]*([+\d][\d\s()-]{7,16}\d)/i);
+  if (labeledPhone && labeledPhone[1]) {
+    const digits = labeledPhone[1].replace(/\D/g, '');
+    if (digits.length >= 8 && digits.length <= 13) {
+      phone = digits.length > 10 ? digits.slice(-10) : digits;
+    }
+  }
+  if (!phone) {
+    const mobileMatch = headerSnippet.match(/(?:\+91[\s-]?)?([6-9]\d{9})\b/);
+    if (mobileMatch) phone = mobileMatch[1];
+  }
+
+  // Address: prefer explicit "Address:" label, else address-like lines in top header
+  const labeledAddr = headerSnippet.match(/(?:^|\n)\s*Address\s*[:.-]\s*([^\n]+)/i);
+  let address = labeledAddr ? labeledAddr[1].trim() : '';
+  if (!address) {
+    const headerLines = headerSnippet
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const addrParts: string[] = [];
+    for (const line of headerLines.slice(0, 10)) {
+      if (supplierName && line.toLowerCase().includes(supplierName.toLowerCase())) continue;
+      if (/^(?:tax\s*invoice|invoice|cash\s*memo|bill\s*of\s*supply|original|duplicate|gstin|pan|cin|state|invoice\s*no|inv\s*no|dated?)/i.test(line)) continue;
+      if (/gstin\s*[:.-]/i.test(line) || /invoice\s*(?:no|date)/i.test(line)) continue;
+      if (email && line.includes(email)) continue;
+      if (phone && line.replace(/\D/g, '').includes(phone) && line.length < 28) continue;
+      if (/\b\d{6}\b|road|street|nagar|layout|floor|market|bazar|bazaar|complex|shop|cross|lane|colony|industrial|phase|sector|dist|taluk/i.test(line)) {
+        addrParts.push(line);
+      }
+    }
+    address = addrParts.slice(0, 3).join(', ');
+  }
+
+  return { phone, email, address };
+}
+
+interface PurchaseColIndices {
+  sno?: number;
+  code?: number;
+  name?: number;
+  description?: number;
+  size?: number;
+  hsn?: number;
+  qty?: number;
+  uom?: number;
+  rate?: number;
+  mrp?: number;
+  discount?: number;
+  gst?: number;
+  total?: number;
+}
+
+function mapHeaderIndices(headers: string[]): PurchaseColIndices {
+  const idx: PurchaseColIndices = {};
+  headers.forEach((h, i) => {
+    const l = h.toLowerCase().trim();
+    if (idx.sno === undefined && /^(?:s\.?\s*no|sl\.?\s*no|sr\.?\s*no|no\.?\s*sr|#)\.?$/.test(l)) idx.sno = i;
+    else if (idx.code === undefined && /^(?:item\s*(?:#|no\.?|code|id)|part\s*(?:#|no\.?|num)|sku|code)$/.test(l)) idx.code = i;
+    else if (idx.size === undefined && /\b(?:size|variant|shade|color|colour|style)\b/.test(l)) idx.size = i;
+    else if (idx.description === undefined && /\b(?:remarks|spec|fabric|detail)\b/.test(l)) idx.description = i;
+    else if (idx.name === undefined && HEADING_SYNONYMS.productName.some((s) => l.includes(s))) idx.name = i;
+    else if (idx.hsn === undefined && HEADING_SYNONYMS.hsn.some((s) => l.includes(s))) idx.hsn = i;
+    else if (idx.qty === undefined && HEADING_SYNONYMS.quantity.some((s) => l.includes(s))) idx.qty = i;
+    else if (idx.mrp === undefined && /\b(?:mrp|selling\s*price|sell\s*price|retail\s*rate|sale\s*rate)\b/.test(l)) idx.mrp = i;
+    else if (idx.rate === undefined && HEADING_SYNONYMS.rate.some((s) => l.includes(s))) idx.rate = i;
+    else if (idx.gst === undefined && HEADING_SYNONYMS.gstRate.some((s) => l.includes(s))) idx.gst = i;
+    else if (idx.uom === undefined && !/\b(?:price|rate|cost|amount|value|tax|gst)\b/i.test(l) && HEADING_SYNONYMS.uom.some((s) => l.includes(s))) idx.uom = i;
+    else if (idx.discount === undefined && HEADING_SYNONYMS.discount.some((s) => l.includes(s))) idx.discount = i;
+    else if (idx.total === undefined && (HEADING_SYNONYMS.total.some((s) => l.includes(s)) || /\bamount\b/.test(l))) idx.total = i;
+  });
+  return idx;
+}
+
+/**
+ * Parses a Google Cloud Vision OCR result into structured, editable Purchase Invoice data
+ * with supplier & catalog matching and explicit field-level uncertainty flags.
+ * Does NOT invent missing names, quantities, or prices and NEVER writes to DB.
+ */
+export function parsePurchaseInvoiceOcr(
+  ocr: { rawText: string; layoutLines: string[]; pages: number; confidence: number | null },
+  suppliers: PurchaseOcrSupplierRef[],
+  catalogItems: PurchaseOcrCatalogItemRef[],
+): PurchaseInvoiceOcrResult {
+  const rawText = ocr.rawText || '';
+  const layoutLines = ocr.layoutLines.length > 0
+    ? ocr.layoutLines
+    : rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+  const joinedLayout = layoutLines.join('\n');
+  const rawMetadata = parseInvoiceMetadata(rawText, '');
+  const layoutMetadata = parseInvoiceMetadata(rawText, joinedLayout);
+  const metadata = {
+    ...layoutMetadata,
+    supplierName: rawMetadata.supplierName || layoutMetadata.supplierName,
+    supplierGstin: rawMetadata.supplierGstin || layoutMetadata.supplierGstin,
+    invoiceNumber: rawMetadata.invoiceNumber || layoutMetadata.invoiceNumber,
+    invoiceDate: rawMetadata.invoiceDate || layoutMetadata.invoiceDate,
+    totalAmount: rawMetadata.totalAmount ?? layoutMetadata.totalAmount,
+    subtotalAmount: rawMetadata.subtotalAmount ?? layoutMetadata.subtotalAmount,
+    cgstAmount: rawMetadata.cgstAmount ?? layoutMetadata.cgstAmount,
+    sgstAmount: rawMetadata.sgstAmount ?? layoutMetadata.sgstAmount,
+    igstAmount: rawMetadata.igstAmount ?? layoutMetadata.igstAmount,
+  };
+
+  // Search supplier header & signatory text by name first, avoiding blind uppercase-banner selection
+  const headerTopCutoff = layoutLines.findIndex((l) =>
+    /^(?:billing\s*details|bill\s*to|ship\s*to|customer\s*details?|buyer\s*details?|consignee\b|sr\.?\s*no|no\.?\s*sr|s\.?\s*no|item\s*#)/i.test(l.trim()),
+  );
+  const topHeaderBlock = layoutLines
+    .slice(0, headerTopCutoff > 0 ? Math.min(headerTopCutoff, 12) : 9)
+    .join('\n');
+  const signatoryName = extractSignatoryName(rawText);
+  const supplierSearchBlock = [topHeaderBlock, signatoryName].filter(Boolean).join('\n');
+
+  metadata.supplierName = resolveSupplierNameFromOcr(rawText, layoutLines, metadata.supplierName);
+
+  // Refine Invoice Number (reject stopwords / GSTIN / PAN / Phone; support stacked table cells & bracketed values)
+  const isInvalidInvoiceNo = (val: string): boolean => {
+    const v = val.replace(/^\[+\s*|\s*\]+$/g, '').trim();
+    if (!v) return true;
+    if (/^(?:gstin|pan|on|the|your|no|num|number|invoice|date|bill|detail|details|copy|cash|id)$/i.test(v)) return true;
+    if (/^(?:gstin|pan|phone|mob|mobile|tel|email|pin|date|place|reverse)[-\s:]/i.test(v)) return true;
+    if (/^[a-z]{1,4}$/i.test(v)) return true;
+    return false;
+  };
+  let resolvedInvNo = (metadata.invoiceNumber || '').replace(/^\[+\s*|\s*\]+$/g, '').trim();
+  if (isInvalidInvoiceNo(resolvedInvNo)) resolvedInvNo = '';
+
+  // Strategy 1: Tab-aligned stacked header -> next 1..2 rows cell (handles interleaved left-column lines)
+  for (let i = 0; i < Math.min(layoutLines.length - 1, 14) && !resolvedInvNo; i++) {
+    const rowCells = layoutLines[i].split('\t').map((c) => c.trim());
+    const invLabelIdx = rowCells.findIndex((c) => /^(?:invoice\s*(?:number|no\.?|#)|inv\.?\s*(?:no\.?|#)|bill\s*no\.?)$/i.test(c));
+    if (invLabelIdx >= 0) {
+      for (let offsetRow = 1; offsetRow <= 2 && i + offsetRow < layoutLines.length; offsetRow++) {
+        const nextCells = layoutLines[i + offsetRow].split('\t').map((c) => c.trim());
+        const fromRight = rowCells.length - invLabelIdx;
+        const candSame = invLabelIdx < nextCells.length ? nextCells[invLabelIdx] : '';
+        const candRight = nextCells.length >= fromRight ? nextCells[nextCells.length - fromRight] : '';
+        const cand = [candSame, candRight]
+          .map((c) => c.replace(/^[:#\s\[]+|[\]\s]+$/g, '').replace(/\s*\/\s*/g, '/').trim())
+          .find((c) => c && !isInvalidInvoiceNo(c) && /\d/.test(c));
+        if (cand) {
+          resolvedInvNo = cand;
+          break;
+        }
+      }
+    }
+  }
+
+  // Strategy 2: Inline "Invoice Number : 0001 / 25-26" or "[ City ]\tINVOICE\t[ 123456 ]"
+  if (!resolvedInvNo) {
+    for (const line of layoutLines.slice(0, 15)) {
+      const m = line.match(/(?:invoice\s*(?:number|no\.?|#)|inv\.?\s*(?:no\.?|#)|(?:^|\t)invoice\s*#?)\s*[:#\t ]+\[?\s*([A-Za-z0-9][A-Za-z0-9\s/_-]{0,30}?)\s*\]?(?:\t|$)/i);
+      if (m && m[1]) {
+        const cleaned = m[1].replace(/\s*\/\s*/g, '/').trim();
+        if (!isInvalidInvoiceNo(cleaned) && /\d/.test(cleaned)) {
+          resolvedInvNo = cleaned;
+          break;
+        }
+      }
+    }
+  }
+  metadata.invoiceNumber = resolvedInvNo;
+
+  const contact = extractSupplierContactDetails(rawText, metadata.supplierName);
+  const supplierMatch = matchSupplierFromDirectory(
+    { name: metadata.supplierName, gstin: metadata.supplierGstin, phone: contact.phone },
+    suppliers,
+    supplierSearchBlock,
+  );
+  if (supplierMatch.matchedSupplierName && (!metadata.supplierName || supplierMatch.matchConfidence === 'exact')) {
+    metadata.supplierName = supplierMatch.matchedSupplierName;
+  }
+
+  const supplierUncertain: string[] = [];
+  if (!metadata.supplierName) supplierUncertain.push('name');
+  if (!supplierMatch.matchedSupplierId) supplierUncertain.push('matchedSupplierId');
+
+  // Prefer horizontally aligned Invoice Date in layoutLines (avoids Delivery Date / Due Date collisions in vertical OCR flow)
+  let rawDate = '';
+  let normalizedDate = '';
+  const DATE_VAL_RX = '([0-9]{1,2}[\\s,.-]+[A-Za-z]{3,9}[\\s,.-]+[0-9]{2,4}(?:\\s+\\d{1,2}:\\d{2}(?::\\d{2})?\\s*(?:AM|PM)?)?|[0-9]{1,2}[-/.][0-9]{1,2}[-/.][0-9]{2,4})';
+  for (const line of layoutLines.slice(0, 15)) {
+    const inlineInvDate = line.match(new RegExp(`(?:invoice\\s*date|inv\\.?\\s*date|bill\\s*date|date\\s*of\\s*issue)[\\s.:#\\t-]+${DATE_VAL_RX}`, 'i'))
+      || line.match(new RegExp(`(?:^|\\t)\\s*(?:date|dated)[:\\s\\t-]+${DATE_VAL_RX}(?:\\t|$)`, 'i'));
+    if (inlineInvDate && inlineInvDate[1]) {
+      const iso = normalizeInvoiceDateToIso(inlineInvDate[1].trim());
+      if (iso) {
+        rawDate = inlineInvDate[1].trim();
+        normalizedDate = iso;
+        break;
+      }
+    }
+  }
+  if (!normalizedDate) {
+    for (let i = 0; i < Math.min(layoutLines.length - 1, 14) && !normalizedDate; i++) {
+      const rowCells = layoutLines[i].split('\t').map((c) => c.trim());
+      const dtLabelIdx = rowCells.findIndex((c) => /^(?:invoice\s*date|inv\.?\s*date|bill\s*date)$/i.test(c));
+      if (dtLabelIdx >= 0) {
+        for (let offsetRow = 1; offsetRow <= 2 && i + offsetRow < layoutLines.length; offsetRow++) {
+          const nextCells = layoutLines[i + offsetRow].split('\t').map((c) => c.trim());
+          const fromRight = rowCells.length - dtLabelIdx;
+          const candSame = dtLabelIdx < nextCells.length ? nextCells[dtLabelIdx] : '';
+          const candRight = nextCells.length >= fromRight ? nextCells[nextCells.length - fromRight] : '';
+          for (const cand of [candSame, candRight]) {
+            const iso = normalizeInvoiceDateToIso(cand);
+            if (iso) {
+              rawDate = cand;
+              normalizedDate = iso;
+              break;
+            }
+          }
+          if (normalizedDate) break;
+        }
+      }
+    }
+  }
+  if (!normalizedDate) {
+    rawDate = metadata.invoiceDate || '';
+    normalizedDate = normalizeInvoiceDateToIso(rawDate);
+  }
+  if (!normalizedDate) {
+    const labeledDateMatch = `${rawText}\n${joinedLayout}`.match(
+      /(?:invoice\s*date|inv\.?\s*date|bill\s*date|dated?)[\s.:#-]*([0-9]{1,2}[\s,.-]+[A-Za-z]{3,9}[\s,.-]+[0-9]{2,4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?)?|[0-9]{1,2}[-/.][0-9]{1,2}[-/.][0-9]{2,4})/i,
+    );
+    if (labeledDateMatch && labeledDateMatch[1]) {
+      rawDate = labeledDateMatch[1].trim();
+      normalizedDate = normalizeInvoiceDateToIso(rawDate);
+    }
+  }
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const dateIsFuture = Boolean(normalizedDate && normalizedDate > todayIso);
+
+  const invoiceUncertain: string[] = [];
+  if (!metadata.invoiceNumber) invoiceUncertain.push('invoiceNumber');
+  if (!normalizedDate || dateIsFuture) invoiceUncertain.push('invoiceDate');
+
+  // ── Table Header & Product Line Parsing ─────────────────────────────────────
+  const detectedTable = detectTableColumns(layoutLines);
+  const headers = detectedTable.headers.flatMap((h) => {
+    const m = h.match(/^(#)\s*([A-Za-z].+)$/);
+    return m ? [m[1], m[2]] : [h];
+  });
+  const { headerLineIndex, columnMap, dataLines } = detectedTable;
+  const colIdx = mapHeaderIndices(headers);
+  const parsedItems: PurchaseOcrProductItem[] = [];
+  let rowCounter = 1;
+
+  const isPurchaseSummaryOrFooterLine = (line: string): boolean => {
+    if (isSummaryOrFooterRow(line)) return true;
+    return /^(?:discount|less\s*:?\s*discount|trade\s*discount|cash\s*discount|received\s*(?:amount|amt)?|due\s*balance|balance\s*due|amount\s*received)\b/i.test(
+      line.trim(),
+    );
+  };
+
+    const isMetadataOrNonItemLine = (line: string): boolean => {
+    const l = line.toLowerCase();
+    return (
+      isPurchaseSummaryOrFooterLine(line) ||
+      /^(?:%[\t ]+amount|rate\s*\(%\)[\t ]+amt|cgst[\t ]*%?|sgst[\t ]*%?|igst[\t ]*%?)$/i.test(line.trim()) ||
+      /^(?:gstin|pan|cin|state\s*code|place\s*of\s*supply|reverse\s*charge|vehicle\s*no|e-?way\s*bill|transport|lr\s*no|dispatch|po\s*no|order\s*no|challan)/i.test(l) ||
+      /^(?:page\s*\d+|bill\s*to|ship\s*to|consignee|buyer|declaration|thank\s*you)/i.test(l)
+    );
+  };
+
+  let reachedFooter = false;
+  for (const rawLine of dataLines) {
+    if (reachedFooter) break;
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (isPurchaseSummaryOrFooterLine(trimmed)) {
+      reachedFooter = true;
+      continue;
+    }
+    if (isMetadataOrNonItemLine(trimmed)) continue;
+
+    const cells = trimmed.includes('\t')
+      ? trimmed.split('\t').map((c) => c.trim()).filter(Boolean)
+      : trimmed.includes('|')
+        ? trimmed.split('|').map((c) => c.trim()).filter(Boolean)
+        : trimmed.split(/\s{2,}/).map((c) => c.trim()).filter(Boolean);
+
+    const hasNumericValues = cells.some((c) => /\d+(?:\.\d+)?/.test(c)) &&
+      trimmed.split(/\s+/).filter((t) => /^\d+(?:,\d+)*(?:\.\d+)?$/.test(t.replace(/[₹€$*Rs]/gi, ''))).length >= 1;
+
+    // Structured column extraction when table columns align cleanly (exact match, +/-1 S.No, or 1 blank Disc./HSN cell)
+    const hasLeadingSnoMismatch =
+      (colIdx.sno === undefined && /^[0-9]+[.)]?$/.test(cells[0]) && cells.length === headers.length + 1) ||
+      (colIdx.sno !== undefined && !/^[0-9]+[.)]?$/.test(cells[0]) && cells.length === headers.length - 1);
+    const hasBlankOptionalColMismatch =
+      cells.length === headers.length - 1 &&
+      ((colIdx.discount !== undefined && colIdx.total !== undefined && colIdx.discount < colIdx.total) ||
+        (colIdx.hsn !== undefined && colIdx.qty !== undefined && colIdx.hsn < colIdx.qty));
+    const firstCellIsSno = /^[0-9]+[.)]?$/.test(cells[0]);
+    const useColumnAlignment =
+      headers.length >= 3 &&
+      cells.length >= 3 &&
+      (cells.length === headers.length || hasLeadingSnoMismatch || hasBlankOptionalColMismatch) &&
+      colIdx.name !== undefined &&
+      colIdx.rate !== undefined &&
+      !(colIdx.name === 0 && firstCellIsSno && cells.length === headers.length);
+
+    let productName = '';
+    let description = '';
+    let sizeVariant = '';
+    let quantity: number | null = null;
+    let unit = 'pcs';
+    let purchasePrice: number | null = null;
+    let sellingPrice: number | null = null;
+    let discountAmount: number | null = null;
+    let gstRate: number | null = null;
+    let hsn = '';
+    let totalAmount: number | null = null;
+    let parsedRowSuccessfully = false;
+
+    if (useColumnAlignment && hasNumericValues) {
+      // Determine skipped optional column index if 1 cell is blank (e.g. empty Disc. or empty HSN)
+      let skippedColIdx: number | null = null;
+      if (cells.length === headers.length - 1 && !hasLeadingSnoMismatch) {
+        if (colIdx.discount !== undefined && colIdx.discount < cells.length) {
+          const cellAtDisc = cells[colIdx.discount] || '';
+          const nextCell = cells[colIdx.discount + 1] || '';
+          // If cell at Discount doesn't say (%) / % while next cell looks like final Amount, Discount was blank
+          if (!/%/.test(cellAtDisc) && (colIdx.gst === colIdx.discount + 1) && parseInvoiceNumberValue(nextCell) !== null) {
+            skippedColIdx = colIdx.discount;
+          }
+        }
+        if (skippedColIdx === null && colIdx.hsn !== undefined && colIdx.hsn < cells.length) {
+          const cellAtHsn = cells[colIdx.hsn] || '';
+          if (!/^\d{4,8}$/.test(cellAtHsn.trim())) {
+            skippedColIdx = colIdx.hsn;
+          }
+        }
+      }
+
+      const getCell = (i?: number) => (i !== undefined && i >= 0 && i < cells.length ? cells[i] : '');
+      let offset = 0;
+      if (colIdx.sno === undefined && /^[0-9]+[.)]?$/.test(cells[0]) && cells.length === headers.length + 1) {
+        offset = 1;
+      } else if (colIdx.sno !== undefined && !/^[0-9]+[.)]?$/.test(cells[0]) && cells.length === headers.length - 1 && skippedColIdx === null) {
+        offset = -1;
+      }
+      const getAligned = (i?: number) => {
+        if (i === undefined) return '';
+        if (skippedColIdx !== null) {
+          if (i === skippedColIdx) return '';
+          return getCell(i > skippedColIdx ? i - 1 : i);
+        }
+        return getCell(i + offset);
+      };
+
+      const rawName = getAligned(colIdx.name);
+      const rawDesc = getAligned(colIdx.description);
+      const rawSize = getAligned(colIdx.size);
+      const rawHsn = getAligned(colIdx.hsn);
+      const rawQty = getAligned(colIdx.qty);
+      const rawUom = getAligned(colIdx.uom);
+      const rawRate = getAligned(colIdx.rate);
+      const rawMrp = getAligned(colIdx.mrp);
+      const rawDisc = getAligned(colIdx.discount);
+      const rawGst = getAligned(colIdx.gst);
+      const rawTotal = getAligned(colIdx.total);
+
+      const sizeSplit = extractInlineSizeVariant(rawName);
+      productName = sizeSplit.cleanText.replace(/^[0-9]+[.)]\s*/, '').trim();
+      sizeVariant = (rawSize || sizeSplit.sizeVariant).trim();
+      description = rawDesc.trim();
+      hsn = rawHsn.replace(/\D/g, '');
+
+      if (rawQty) {
+        const uq = parseUomAndQty(rawQty, rawUom, productName);
+        const qNum = parseInvoiceNumberValue(uq.qty);
+        if (qNum !== null && qNum > 0) quantity = qNum;
+        unit = normalizePurchaseUom(rawUom || uq.uom, productName);
+      } else if (rawUom) {
+        unit = normalizePurchaseUom(rawUom, productName);
+      }
+
+      purchasePrice = parseInvoiceNumberValue(rawRate);
+      sellingPrice = parseInvoiceNumberValue(rawMrp);
+      totalAmount = parseInvoiceNumberValue(rawTotal);
+
+      if (rawDisc) {
+        const discNum = parseInvoiceNumberValue(rawDisc.replace(/\(\s*%\s*\)|%/g, ''));
+        if (discNum !== null) {
+          if (/%/.test(rawDisc) && quantity && purchasePrice !== null) {
+            discountAmount = Math.round(quantity * purchasePrice * (discNum / 100) * 100) / 100;
+          } else {
+            discountAmount = discNum;
+          }
+        }
+      }
+
+      if (rawGst) {
+        const pctMatch = rawGst.match(/([0-9]+(?:\.[0-9]+)?)\s*%/);
+        const gm = pctMatch || rawGst.match(/([0-9]+(?:\.[0-9]+)?)/);
+        if (gm) {
+          const gVal = parseFloat(gm[1]);
+          if (gVal >= 0 && gVal <= 40) gstRate = gVal;
+        }
+      }
+
+      if (productName || quantity !== null || purchasePrice !== null || totalAmount !== null) {
+        parsedRowSuccessfully = true;
+      }
+    }
+
+    // Fallback: non-inventing layout token parser first, then legacy smart parser only if needed
+    if (!parsedRowSuccessfully && hasNumericValues) {
+      // Split standalone qty+UOM cells (e.g. "1LTR" -> "1 LTR") without touching product-name sizes like "5kg"
+      const splitQtyUomLine = trimmed.includes('\t')
+        ? trimmed
+            .split('\t')
+            .map((cell) => {
+              const m = cell.trim().match(/^(\d+(?:\.\d+)?)\s*([A-Za-z]{1,10})$/);
+              if (m && PURCHASE_UOM_CANONICAL_MAP[m[2].toUpperCase()]) {
+                return `${m[1]} ${m[2]}`;
+              }
+              return cell.trim();
+            })
+            .join(' ')
+        : trimmed;
+      const normalizedLine = splitQtyUomLine
+        .replace(/(\d+(?:\.\d+)?)\s+%/g, '$1%')
+        .replace(/[*₹€$]\s+(?=\d)/g, '₹')
+        .replace(/\t+/g, ' ');
+      const tokens = normalizedLine.split(/\s+/).filter(Boolean);
+      const numIndices: number[] = [];
+      tokens.forEach((tok, idx) => {
+        if (idx > 0 && /^[₹€$*Rs.]*\d+(?:,\d+)*(?:\.\d+)?%?$/.test(tok)) {
+          numIndices.push(idx);
+        }
+      });
+      if (numIndices.length >= 2) {
+        const startIdx = /^[0-9]+[.)]?$/.test(tokens[0]) ? 1 : 0;
+        const firstNumIdx = numIndices[0];
+        const rawNamePart = tokens.slice(startIdx, firstNumIdx).join(' ').trim();
+        const sizeSplit = extractInlineSizeVariant(rawNamePart);
+        productName = sizeSplit.cleanText;
+        sizeVariant = sizeSplit.sizeVariant;
+
+        // Detect UOM word immediately following any non-HSN numeric quantity token (e.g. "30.00 Bags", "3.00 Pcs.", "1 Liter")
+        let detectedUom = '';
+        for (const ni of numIndices) {
+          const tok = tokens[ni];
+          if (/^\d{4,8}$/.test(tok) && ni < tokens.length - 2) continue; // skip HSN code
+          const nextTok = (tokens[ni + 1] || '').replace(/[.,;:]+$/, '');
+          if (nextTok && /^[A-Za-z]{1,14}$/.test(nextTok) && PURCHASE_UOM_CANONICAL_MAP[nextTok.toUpperCase()]) {
+            detectedUom = PURCHASE_UOM_CANONICAL_MAP[nextTok.toUpperCase()];
+            break;
+          }
+        }
+        if (detectedUom) {
+          unit = detectedUom;
+        } else {
+          unit = normalizePurchaseUom('', productName);
+        }
+
+        const nums: number[] = [];
+        for (const ni of numIndices) {
+          const tok = tokens[ni];
+          if (/^\d{4,8}$/.test(tok) && !hsn && ni < tokens.length - 2) {
+            hsn = tok;
+            continue;
+          }
+          if (tok.endsWith('%')) {
+            const g = parseFloat(tok);
+            if (g >= 0 && g <= 40 && gstRate === null) gstRate = g;
+            continue;
+          }
+          const parsed = parseInvoiceNumberValue(tok);
+          if (parsed !== null) nums.push(parsed);
+        }
+
+        const mrpMatch = trimmed.match(/\bmrp\s*[:.-]?\s*[₹Rs.*]*\s*([0-9,]+(?:\.[0-9]{1,2})?)/i);
+        if (mrpMatch) {
+          sellingPrice = parseInvoiceNumberValue(mrpMatch[1]);
+        }
+
+        if (nums.length >= 3) {
+          quantity = nums[0] > 0 ? nums[0] : null;
+          purchasePrice = nums[1];
+          totalAmount = nums[nums.length - 1];
+          // Check [taxable, taxPct, taxAmt, total] arithmetic identity (handles unlabeled GST %/Amount columns)
+          if (gstRate === null && nums.length >= 5) {
+            const taxableCand = nums[nums.length - 4];
+            const pctCand = nums[nums.length - 3];
+            const amtCand = nums[nums.length - 2];
+            if (
+              pctCand >= 0 &&
+              pctCand <= 40 &&
+              taxableCand >= 0 &&
+              Math.abs(taxableCand * (pctCand / 100) - amtCand) <= 1.5 &&
+              Math.abs(taxableCand + amtCand - totalAmount) <= 2.0
+            ) {
+              gstRate = pctCand;
+            }
+          }
+          // If there is a 0 tax amount between rate & total and no GST% stated, record gstRate = 0
+          if (gstRate === null && nums.length >= 4 && nums[2] === 0) {
+            gstRate = 0;
+          } else if (gstRate === null && quantity && purchasePrice > 0 && Math.abs(totalAmount - quantity * purchasePrice) < 0.01) {
+            gstRate = 0;
+          }
+          parsedRowSuccessfully = true;
+        } else if (nums.length === 2) {
+          if (Number.isInteger(nums[0]) && nums[0] > 0 && nums[0] <= 1000 && nums[1] >= nums[0]) {
+            quantity = nums[0];
+            totalAmount = nums[1];
+            purchasePrice = Number((nums[1] / nums[0]).toFixed(2));
+          } else {
+            purchasePrice = nums[0];
+            totalAmount = nums[1];
+          }
+          parsedRowSuccessfully = true;
+        }
+      }
+
+      if (!parsedRowSuccessfully) {
+        const smart = parseSmartProductLine(trimmed);
+        if (smart && smart.name) {
+          const sizeSplit = extractInlineSizeVariant(smart.name);
+          productName = sizeSplit.cleanText;
+          sizeVariant = sizeSplit.sizeVariant;
+          hsn = smart.hsn || '';
+          const qVal = parseInvoiceNumberValue(smart.qty);
+          quantity = qVal !== null && qVal > 0 ? qVal : null;
+          unit = (smart.uom || 'pcs').toLowerCase();
+          purchasePrice = parseInvoiceNumberValue(smart.unitPrice) ?? parseInvoiceNumberValue(smart.costPrice);
+          totalAmount = parseInvoiceNumberValue(smart.total) ?? parseInvoiceNumberValue(smart.subtotal);
+          parsedRowSuccessfully = true;
+        }
+      }
+    }
+
+    if (parsedRowSuccessfully) {
+      // Guard against header-like or summary-like false positives
+      if (/^(?:total|sub\s*total|grand\s*total|taxable|cgst|sgst|igst|round\s*off)/i.test(productName)) {
+        continue;
+      }
+
+      // Check inline MRP if not already detected
+      if (sellingPrice === null) {
+        const mrpMatch = trimmed.match(/\bmrp\s*[:.-]?\s*[₹Rs.]*\s*([0-9,]+(?:\.[0-9]{1,2})?)/i);
+        if (mrpMatch) sellingPrice = parseInvoiceNumberValue(mrpMatch[1]);
+      }
+
+      // Check inline size if still empty
+      if (!sizeVariant) {
+        sizeVariant = matchInlineSizeToken(`${productName} ${description}`);
+      }
+
+      const catMatch = matchCatalogItemForOcrRow(productName, sizeVariant, hsn, catalogItems);
+      const uncertainFields: string[] = [];
+      if (!productName || productName.length < 2) uncertainFields.push('productName');
+      if (quantity === null || quantity <= 0) uncertainFields.push('quantity');
+      if (purchasePrice === null || purchasePrice < 0) uncertainFields.push('purchasePrice');
+      if (!catMatch.matchedItemId) uncertainFields.push('matchedItemId');
+
+      parsedItems.push({
+        rowId: `ocr-row-${rowCounter++}`,
+        productName,
+        description,
+        sizeVariant,
+        quantity,
+        unit: catMatch.matchedItemUnit || unit || 'pcs',
+        purchasePrice,
+        sellingPrice,
+        discountAmount,
+        gstRate: gstRate ?? (catMatch.matchedTaxRateBp != null ? catMatch.matchedTaxRateBp / 100 : null),
+        hsn,
+        totalAmount,
+        matchedItemId: catMatch.matchedItemId,
+        matchedItemName: catMatch.matchedItemName,
+        matchedItemUnit: catMatch.matchedItemUnit,
+        matchedSellingPrice: catMatch.matchedSellingPrice,
+        matchedTaxRateBp: catMatch.matchedTaxRateBp,
+        matchConfidence: catMatch.matchConfidence,
+        rawLine: trimmed,
+        uncertainFields,
+      });
+    } else if (
+      parsedItems.length > 0 &&
+      headerLineIndex >= 0 &&
+      trimmed.length >= 2 &&
+      trimmed.length <= 90 &&
+      !/^[0-9]+[.)]/.test(trimmed)
+    ) {
+      const prev = parsedItems[parsedItems.length - 1];
+      const gstWrapMatch = trimmed.match(/^([0-9]+(?:\.[0-9]+)?)\s*%\)?$/);
+      if (gstWrapMatch) {
+        if (prev.gstRate === null) prev.gstRate = parseFloat(gstWrapMatch[1]);
+      } else if (!hasNumericValues) {
+        if (!prev.sizeVariant) {
+          const sz = matchInlineSizeToken(trimmed);
+          if (sz) prev.sizeVariant = sz;
+        }
+        prev.description = prev.description ? `${prev.description}; ${trimmed}` : trimmed;
+      }
+    }
+  }
+
+  // Fallback to legacy parseLineItems if custom layout yielded zero rows
+  if (parsedItems.length === 0) {
+    const fallbackRows = parseLineItems(dataLines, columnMap, headers, joinedLayout).filter(isValidProductRow);
+    for (const r of fallbackRows) {
+      const qNum = parseInvoiceNumberValue(r.rawQty || r.openingStock);
+      const rateNum = parseInvoiceNumberValue(r.rawRate) ?? parseInvoiceNumberValue(r.costPrice);
+      const totNum = parseInvoiceNumberValue(r.rawTotal);
+      const gstNum = r.gstRate ? parseInvoiceNumberValue(r.gstRate.replace('%', '')) : null;
+      const sizeSplit = extractInlineSizeVariant(r.name);
+      const catMatch = matchCatalogItemForOcrRow(sizeSplit.cleanText, sizeSplit.sizeVariant, r.hsn, catalogItems);
+      const uncertainFields: string[] = [];
+      if (!sizeSplit.cleanText) uncertainFields.push('productName');
+      if (qNum === null || qNum <= 0) uncertainFields.push('quantity');
+      if (rateNum === null) uncertainFields.push('purchasePrice');
+      if (!catMatch.matchedItemId) uncertainFields.push('matchedItemId');
+
+      parsedItems.push({
+        rowId: `ocr-row-${rowCounter++}`,
+        productName: sizeSplit.cleanText,
+        description: '',
+        sizeVariant: sizeSplit.sizeVariant,
+        quantity: qNum,
+        unit: catMatch.matchedItemUnit || (r.uom || 'pcs').toLowerCase(),
+        purchasePrice: rateNum,
+        sellingPrice: null,
+        discountAmount: parseInvoiceNumberValue(r.rawDiscount),
+        gstRate: gstNum,
+        hsn: r.hsn || '',
+        totalAmount: totNum,
+        matchedItemId: catMatch.matchedItemId,
+        matchedItemName: catMatch.matchedItemName,
+        matchedItemUnit: catMatch.matchedItemUnit,
+        matchedSellingPrice: catMatch.matchedSellingPrice,
+        matchedTaxRateBp: catMatch.matchedTaxRateBp,
+        matchConfidence: catMatch.matchConfidence,
+        rawLine: r.name,
+        uncertainFields,
+      });
+    }
+  }
+
+  // ── Invoice Summary (Subtotal, Discount, GST, Other Charges, Grand Total) ──
+  const discMatch = rawText.match(
+    /(?:total\s*discount|trade\s*discount|less\s*:?\s*discount|discount\s*amount|disc\.?\s*amt|^discount)\s*[:=\t \n]+(?:rs\.?|inr|₹)?\s*([0-9,]+(?:\.[0-9]{1,2})?)/im,
+  ) || joinedLayout.match(
+    /(?:^|\n)\s*(?:total\s*discount|trade\s*discount|less\s*:?\s*discount|discount\s*amount|discount)\s*[:=\t ]+(?:rs\.?|inr|₹)?\s*([0-9,]+(?:\.[0-9]{1,2})?)/im,
+  );
+  const lineDiscSum = parsedItems.reduce((acc, it) => acc + (it.discountAmount || 0), 0);
+  const discount = discMatch ? parseInvoiceNumberValue(discMatch[1]) : (lineDiscSum > 0 ? Math.round(lineDiscSum * 100) / 100 : null);
+
+  const otherChargesMatch = rawText.match(
+    /(?:^|\n|\t)\s*(?:freight|transport|shipping|packing(?:\s*charges?)?|courier|delivery\s*charges?)\s*[:=\t ]+(?:rs\.?|inr|₹)?\s*([0-9,]+(?:\.[0-9]{1,2})?)/i,
+  );
+  const otherCharges = otherChargesMatch ? parseInvoiceNumberValue(otherChargesMatch[1]) : null;
+
+  const rawSummaryText = rawText.replace(/[*₹€$]/g, ' ');
+  const cleanSummaryText = `${joinedLayout}\n${rawText}`.replace(/[*₹€$]/g, ' ');
+  const sumAllTaxes = (rx: RegExp): number | null => {
+    let total = 0;
+    let found = false;
+    for (const m of rawSummaryText.matchAll(rx)) {
+      const val = parseInvoiceNumberValue(m[1]);
+      if (val !== null && val >= 0) {
+        total += val;
+        found = true;
+      }
+    }
+    return found ? Math.round(total * 100) / 100 : null;
+  };
+
+  const cgst = sumAllTaxes(/\bCGST\s*(?:\([0-9.]*%\))?[\s.:=\t]+([0-9,]+(?:\.[0-9]{1,2})?)/gi) ?? metadata.cgstAmount ?? null;
+  const sgst = sumAllTaxes(/\bSGST\s*(?:\([0-9.]*%\))?[\s.:=\t]+([0-9,]+(?:\.[0-9]{1,2})?)/gi) ?? metadata.sgstAmount ?? null;
+  const igst = sumAllTaxes(/\bIGST\s*(?:\([0-9.]*%\))?[\s.:=\t]+([0-9,]+(?:\.[0-9]{1,2})?)/gi) ?? metadata.igstAmount ?? null;
+  const taxSumParts = (cgst || 0) + (sgst || 0) + (igst || 0);
+
+  let subtotal = metadata.subtotalAmount ?? null;
+  if (subtotal === null) {
+    const totalSaleMatch = cleanSummaryText.match(/(?:total\s*sale|sub\s*total|subtotal|taxable\s*(?:amount|value))[\s.:=\-\t]+([0-9,]+(?:\.[0-9]{1,2})?)/i);
+    if (totalSaleMatch) subtotal = parseInvoiceNumberValue(totalSaleMatch[1]);
+  }
+
+  const calculatedItemsTotal = Math.round(
+    parsedItems.reduce((sum, it) => {
+      if (it.totalAmount !== null) return sum + it.totalAmount;
+      if (it.quantity !== null && it.purchasePrice !== null) {
+        return sum + Math.max(0, it.quantity * it.purchasePrice - (it.discountAmount || 0));
+      }
+      return sum;
+    }, 0) * 100,
+  ) / 100;
+
+  let grandTotal: number | null = metadata.totalAmount ?? null;
+  const cleanJoinedLayout = joinedLayout.replace(/\b(?:rs|inr)\.?\s*/gi, ' ').replace(/[*₹€$]/g, ' ');
+  const layoutGrandMatch = cleanJoinedLayout.match(
+    /(?:total\s*amount\s*after\s*tax|grand\s*total|net\s*payable|total\s*payable|invoice\s*total)[\t :=.-]+([0-9,]+(?:\.[0-9]{1,2})?)/i,
+  );
+  if (layoutGrandMatch && layoutGrandMatch[1]) {
+    const parsedLayoutGrand = parseInvoiceNumberValue(layoutGrandMatch[1]);
+    if (parsedLayoutGrand !== null && parsedLayoutGrand > 0) {
+      grandTotal = parsedLayoutGrand;
+    }
+  }
+  const cleanLineSummaryText = `${joinedLayout}\n${rawText}`.replace(/\b(?:rs|inr)\.?\s*/gi, ' ').replace(/[*₹€$]/g, ' ');
+  const labeledGrandMatch = cleanLineSummaryText.match(
+    /(?:grand\s*total|net\s*payable|total\s*payable|invoice\s*total|total\s*amount\s*after\s*tax|(?:^|\n)\s*total)\b[^\n]*/gi,
+  );
+  if (labeledGrandMatch && labeledGrandMatch.length > 0) {
+    const candidates: number[] = [];
+    for (const lineSeg of labeledGrandMatch) {
+      const numsOnLine = [...lineSeg.matchAll(/([0-9,]+(?:\.[0-9]{1,2})?)/g)]
+        .map((m) => parseInvoiceNumberValue(m[1]))
+        .filter((v): v is number => v !== null && v > 0);
+      if (numsOnLine.length > 0) {
+        // Last number on a Total row is the monetary total (avoids picking total qty like "Total 20 Rs. 55.00 Rs. 1055.00")
+        candidates.push(numsOnLine[numsOnLine.length - 1]);
+      }
+    }
+    if (candidates.length > 0) {
+      const subtotalRef = subtotal ?? Math.max(0, calculatedItemsTotal - (discount || 0));
+      const bestMatching =
+        candidates.find((v) => subtotalRef > 0 && v > subtotalRef + 1 && v >= calculatedItemsTotal * 0.9) ??
+        candidates.find((v) => subtotalRef > 0 && v >= subtotalRef * 0.85) ??
+        Math.max(...candidates);
+      if (
+        grandTotal === null ||
+        (subtotalRef > 0 && grandTotal < subtotalRef * 0.5 && bestMatching >= subtotalRef * 0.8) ||
+        (subtotal !== null && Math.abs(grandTotal - subtotal) < 1 && bestMatching > subtotal + 1 && calculatedItemsTotal >= bestMatching - 2)
+      ) {
+        grandTotal = bestMatching;
+      }
+    }
+  }
+
+  let gstAmount: number | null = taxSumParts > 0 ? Math.round(taxSumParts * 100) / 100 : null;
+  if (gstAmount === null) {
+    const gstTotalMatch = cleanLineSummaryText.match(/(?:total\s*(?:gst|tax)|gst\s*amount|tax\s*amount|(?:^|\n|\t)\s*tax)\s*[:=\t ]+([0-9,]+(?:\.[0-9]{1,2})?)/i);
+    if (gstTotalMatch) gstAmount = parseInvoiceNumberValue(gstTotalMatch[1]);
+  }
+  // Check "Total \t <qty> \t <taxAmt> \t <grandTotal>" row when Tax column exists in table
+  if (gstAmount === null && /\btax\b/i.test(headers.join(' '))) {
+    const totalRow = layoutLines.find((l) => /^total\b/i.test(l.trim()));
+    if (totalRow) {
+      const rowNums = [...totalRow.replace(/\b(?:rs|inr)\.?\s*/gi, ' ').replace(/[*₹€$]/g, ' ').matchAll(/([0-9,]+(?:\.[0-9]{1,2})?)/g)]
+        .map((m) => parseInvoiceNumberValue(m[1]))
+        .filter((v): v is number => v !== null);
+      if (rowNums.length >= 2) {
+        const taxCandidate = rowNums[rowNums.length - 2];
+        if (taxCandidate > 0 && (!grandTotal || taxCandidate < grandTotal * 0.5)) {
+          gstAmount = taxCandidate;
+        }
+      }
+    }
+  }
+  const explicitSummaryTax = cleanSummaryText.match(/(?:total\s*sale[^\n]*\n?\s*,?\s*tax|(?:\n|\t)\s*tax)\s*[:=\t ]+([0-9,]+(?:\.[0-9]{1,2})?)/i);
+  if (explicitSummaryTax) {
+    const expTax = parseInvoiceNumberValue(explicitSummaryTax[1]);
+    if (expTax !== null && expTax > 0 && (gstAmount === null || Math.abs(expTax - gstAmount) > 0.5)) {
+      if (gstAmount === null || expTax > gstAmount) gstAmount = expTax;
+    }
+  }
+  if (gstAmount === null && /total\s*tax/i.test(joinedLayout)) {
+    const taxRowLine = layoutLines.find((l) => /^TOTAL\b/i.test(l) && /[0-9]+\.[0-9]{2}/.test(l));
+    if (taxRowLine) {
+      const beforeBalance = taxRowLine.split(/\b(?:balance|received)\b/i)[0] || taxRowLine;
+      const nums = beforeBalance
+        .replace(/[*₹€$]/g, ' ')
+        .split(/\s+/)
+        .map((t) => parseInvoiceNumberValue(t))
+        .filter((n): n is number => n !== null);
+      if (nums.length >= 2) {
+        const lastTax = nums[nums.length - 1];
+        if (lastTax > 0 && (!grandTotal || lastTax < grandTotal)) {
+          gstAmount = lastTax;
+        }
+      }
+    }
+  }
+  if (gstAmount === null) {
+    const impliedLineTax = Math.round(
+      parsedItems.reduce((sum, it) => {
+        if (it.totalAmount !== null && it.quantity !== null && it.purchasePrice !== null && it.gstRate && it.gstRate > 0) {
+          const diff = it.totalAmount - it.quantity * it.purchasePrice;
+          return diff > 0 ? sum + diff : sum;
+        }
+        return sum;
+      }, 0) * 100,
+    ) / 100;
+    if (impliedLineTax > 0) gstAmount = impliedLineTax;
+  }
+
+  let discrepancyWarning: string | null = null;
+  if (grandTotal && calculatedItemsTotal > 0 && Math.abs(grandTotal - calculatedItemsTotal) > 2) {
+    discrepancyWarning = `Extracted line totals (₹${calculatedItemsTotal.toFixed(2)}) differ from invoice grand total (₹${grandTotal.toFixed(2)}). Please review quantities, rates, discounts, or GST.`;
+  }
+
+  const summaryUncertain: string[] = [];
+  if (grandTotal === null) summaryUncertain.push('grandTotal');
+  if (subtotal === null) summaryUncertain.push('subtotal');
+
+  const warnings: string[] = [];
+  if (parsedItems.length === 0) {
+    warnings.push('No structured product rows could be auto-detected. You can add rows manually or inspect the raw OCR text.');
+  }
+  if (!supplierMatch.matchedSupplierId) {
+    warnings.push('Supplier was not automatically matched to your Supplier Directory. Please select an existing supplier before saving.');
+  }
+  if (dateIsFuture) {
+    warnings.push(`Detected invoice date (${rawDate}) appears to be in the future; please verify.`);
+  }
+  const unmatchedCount = parsedItems.filter((i) => !i.matchedItemId).length;
+  if (unmatchedCount > 0) {
+    warnings.push(`${unmatchedCount} extracted item${unmatchedCount > 1 ? 's' : ''} need manual product matching against your catalog.`);
+  }
+
+  return {
+    supplier: {
+      name: metadata.supplierName || '',
+      gstin: metadata.supplierGstin || '',
+      phone: contact.phone,
+      email: contact.email,
+      address: contact.address,
+      matchedSupplierId: supplierMatch.matchedSupplierId,
+      matchedSupplierName: supplierMatch.matchedSupplierName,
+      matchConfidence: supplierMatch.matchConfidence,
+      uncertainFields: supplierUncertain,
+    },
+    invoice: {
+      invoiceNumber: metadata.invoiceNumber || '',
+      invoiceDate: dateIsFuture ? '' : normalizedDate,
+      rawInvoiceDate: rawDate,
+      uncertainFields: invoiceUncertain,
+    },
+    items: parsedItems,
+    summary: {
+      subtotal,
+      discount,
+      gstAmount,
+      cgstAmount: cgst,
+      sgstAmount: sgst,
+      igstAmount: igst,
+      otherCharges,
+      grandTotal,
+      calculatedItemsTotal,
+      discrepancyWarning,
+      uncertainFields: summaryUncertain,
+    },
+    rawText,
+    pages: ocr.pages,
+    confidence: ocr.confidence,
+    warnings,
+  };
+}
+

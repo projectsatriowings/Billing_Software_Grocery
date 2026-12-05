@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   api,
   setToken,
+  STANDARD_UNITS,
   extractSupplierInvoice,
   reparseSupplierInvoice,
   fetchSupplierInvoiceMappings,
@@ -21,15 +22,58 @@ interface Props {
   existingItems?: Item[];
   onClose: () => void;
   onOpenBulkImport?: () => void;
+  onSupplierSaved?: (party?: Party) => void;
 }
 
 type WizardStep = 'upload' | 'extracting' | 'review' | 'download';
 
+const MONTH_NAME_MAP: Record<string, string> = {
+  jan: '01', january: '01',
+  feb: '02', february: '02',
+  mar: '03', march: '03',
+  apr: '04', april: '04',
+  may: '05',
+  jun: '06', june: '06',
+  jul: '07', july: '07',
+  aug: '08', august: '08',
+  sep: '09', sept: '09', september: '09',
+  oct: '10', october: '10',
+  nov: '11', november: '11',
+  dec: '12', december: '12',
+};
+
+function toIsoDateInput(raw?: string | null): string {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const dmyAlpha = s.match(/^(\d{1,2})[\s./-]+([A-Za-z]{3,9})[\s.,/-]+(\d{2,4})$/);
+  if (dmyAlpha) {
+    const mo = MONTH_NAME_MAP[dmyAlpha[2].toLowerCase()];
+    if (mo) {
+      const dd = dmyAlpha[1].padStart(2, '0');
+      const yy = dmyAlpha[3].length === 2 ? `20${dmyAlpha[3]}` : dmyAlpha[3];
+      return `${yy}-${mo}-${dd}`;
+    }
+  }
+  const dmyNum = s.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})$/);
+  if (dmyNum) {
+    const p1 = Number(dmyNum[1]);
+    const p2 = Number(dmyNum[2]);
+    const yy = dmyNum[3].length === 2 ? `20${dmyNum[3]}` : dmyNum[3];
+    const [dd, mm] = p2 > 12 ? [p2, p1] : [p1, p2];
+    if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+      return `${yy}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
+    }
+  }
+  return '';
+}
+
 export function SupplierInvoiceConverterModal({
   suppliers = [],
-  existingItems = [],
+  existingItems: _existingItems = [],
   onClose,
   onOpenBulkImport,
+  onSupplierSaved,
 }: Props) {
   const [step, setStep] = useState<WizardStep>('upload');
   const [file, setFile] = useState<File | null>(null);
@@ -57,6 +101,9 @@ export function SupplierInvoiceConverterModal({
   const [showMappingDrawer, setShowMappingDrawer] = useState(false);
   const [savedMappings, setSavedMappings] = useState<SupplierInvoiceMapping[]>([]);
   const [mappingSaveSuccess, setMappingSaveSuccess] = useState(false);
+  const [localSuppliers, setLocalSuppliers] = useState<Party[]>([]);
+  const [isSavingSupplier, setIsSavingSupplier] = useState(false);
+  const [supplierSaveStatus, setSupplierSaveStatus] = useState<string>('');
 
   // Download state
   const [downloadBlob, setDownloadBlob] = useState<Blob | null>(null);
@@ -83,10 +130,17 @@ export function SupplierInvoiceConverterModal({
       .catch(() => { });
   }, []);
 
-  // Filter supplier parties
+  // Filter supplier parties (merged with any newly saved suppliers in this session)
   const supplierParties = useMemo(() => {
-    return suppliers.filter((s) => s.type === 'supplier');
-  }, [suppliers]);
+    const map = new Map<string, Party>();
+    for (const s of suppliers) {
+      if (s.type === 'supplier') map.set(s.id, s);
+    }
+    for (const s of localSuppliers) {
+      if (s.type === 'supplier') map.set(s.id, s);
+    }
+    return Array.from(map.values());
+  }, [suppliers, localSuppliers]);
 
   // Check if selected supplier has a saved mapping
   const activeSavedMapping = useMemo(() => {
@@ -307,6 +361,106 @@ export function SupplierInvoiceConverterModal({
     }).length;
   }, [products]);
 
+  // Save or match supplier into the `parties` (supplier) table without creating duplicates
+  const ensureSupplierSaved = async (showNotice = true): Promise<Party | null> => {
+    const cleanName = (metadata.supplierName || '').trim();
+    const rawGstin = (metadata.supplierGstin || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const cleanGstin = rawGstin.length === 15
+      ? rawGstin.slice(0, 2) + rawGstin.slice(2, 7).replace(/0/g, 'O').replace(/1/g, 'I') + rawGstin.slice(7, 11).replace(/I/g, '1').replace(/O/g, '0') + rawGstin[11].replace(/0/g, 'O') + rawGstin.slice(12)
+      : rawGstin;
+    const isSyntacticGstin = /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(cleanGstin);
+    if (!cleanName || /^unspecified supplier$/i.test(cleanName)) {
+      if (showNotice) {
+        alert('Please enter a Supplier Name before saving.');
+      }
+      return null;
+    }
+
+    const norm = (v: string) => v.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const existing = supplierParties.find(
+      (s) =>
+        (cleanGstin.length === 15 && (s.gstin || '').trim().toUpperCase() === cleanGstin) ||
+        norm(s.name) === norm(cleanName),
+    );
+    if (existing) {
+      let resolvedParty = existing;
+      if (isSyntacticGstin && (!existing.gstin || !existing.gstin.trim())) {
+        try {
+          const patched = await api<{ party: Party }>(`/api/parties/${existing.id}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ gstin: cleanGstin, allowUnverifiedGstin: true }),
+          });
+          if (patched?.party) {
+            resolvedParty = patched.party;
+            setLocalSuppliers((prev) => [...prev.filter((p) => p.id !== patched.party.id), patched.party]);
+            onSupplierSaved?.(patched.party);
+          }
+        } catch {
+          // Ignore optional GSTIN enrichment failure
+        }
+      }
+      setSelectedSupplierId(resolvedParty.id);
+      if (showNotice) {
+        setSupplierSaveStatus(`Matched: ${resolvedParty.name}`);
+        setTimeout(() => setSupplierSaveStatus(''), 3000);
+      }
+      return resolvedParty;
+    }
+
+    setIsSavingSupplier(true);
+    try {
+      const payload: Record<string, any> = {
+        type: 'supplier',
+        name: cleanName,
+      };
+      if (isSyntacticGstin) {
+        payload.gstin = cleanGstin;
+        payload.allowUnverifiedGstin = true;
+      }
+      let res: { party: Party } | null = null;
+      try {
+        res = await api<{ party: Party }>('/api/parties', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+      } catch (firstErr: any) {
+        if (payload.gstin && (firstErr?.status === 400 || /gstin|check character|valid/i.test(firstErr?.message || ''))) {
+          const fallbackPayload: Record<string, any> = { type: 'supplier', name: cleanName };
+          if (/^\d{2}/.test(cleanGstin)) {
+            fallbackPayload.stateCode = cleanGstin.slice(0, 2);
+          }
+          res = await api<{ party: Party }>('/api/parties', {
+            method: 'POST',
+            body: JSON.stringify(fallbackPayload),
+          });
+        } else if (firstErr?.status === 409 && firstErr?.details?.existingId) {
+          const existingParty = await api<{ party: Party }>(`/api/parties/${firstErr.details.existingId}`);
+          res = existingParty;
+        } else {
+          throw firstErr;
+        }
+      }
+      if (res?.party) {
+        setLocalSuppliers((prev) => [...prev.filter((p) => p.id !== res!.party.id), res!.party]);
+        setSelectedSupplierId(res.party.id);
+        onSupplierSaved?.(res.party);
+        if (showNotice) {
+          setSupplierSaveStatus('Saved to Suppliers!');
+          setTimeout(() => setSupplierSaveStatus(''), 3000);
+        }
+        return res.party;
+      }
+      return null;
+    } catch (err: any) {
+      if (showNotice) {
+        alert(err?.message || 'Could not save supplier to Supplier table.');
+      }
+      return null;
+    } finally {
+      setIsSavingSupplier(false);
+    }
+  };
+
   // Generate Excel and Proceed to Download Step
   const handleGenerateExcel = async () => {
     if (products.length === 0) {
@@ -317,9 +471,36 @@ export function SupplierInvoiceConverterModal({
     setDownloadError(null);
     setIsAuthError(false);
     try {
+      // Save edited/extracted supplier into the Supplier table if provided
+      if (metadata.supplierName.trim()) {
+        await ensureSupplierSaved(false).catch(() => null);
+      }
+      const computedLineGst = products.reduce((sum, p) => {
+        const cp = parseImportNumeric(p.costPrice) || 0;
+        const qty = parseImportNumeric(p.openingStock) || 0;
+        const gstPct = parseImportNumeric((p.gstRate || '').replace('%', '')) || 0;
+        if (cp <= 0 || qty <= 0 || gstPct <= 0) return sum;
+        const lineTotal = cp * qty;
+        if (p.priceInclusive === 'Yes') {
+          return sum + (lineTotal - lineTotal / (1 + gstPct / 100));
+        }
+        return sum + (lineTotal * gstPct) / 100;
+      }, 0);
+      const summaryGst = (metadata.cgstAmount ?? 0) + (metadata.sgstAmount ?? 0) + (metadata.igstAmount ?? 0);
+      const effectiveGst = summaryGst > 0 ? summaryGst : Math.round(computedLineGst * 100) / 100;
+      const isoInvDate = toIsoDateInput(metadata.invoiceDate) || (metadata.invoiceDate || '').trim();
       const blob = await exportSupplierInvoiceExcel({
         products,
         invoiceNumber: metadata.invoiceNumber || 'INV',
+        invoiceMeta: {
+          supplierName: metadata.supplierName.trim() || null,
+          supplierGstin: (metadata.supplierGstin || '').trim().toUpperCase() || null,
+          invoiceNumber: (metadata.invoiceNumber || '').trim() || null,
+          invoiceDate: isoInvDate || null,
+          gstAmount: effectiveGst > 0 ? Math.round(effectiveGst * 100) / 100 : null,
+          subtotalAmount: metadata.subtotalAmount ?? null,
+          totalAmount: metadata.totalAmount ?? Math.round(totalExtractedCost * 100) / 100,
+        },
       });
       const resolvedFilename = blob.filename || downloadFilename;
       setDownloadFilename(resolvedFilename);
@@ -450,7 +631,7 @@ export function SupplierInvoiceConverterModal({
                   Convert Supplier Invoice to Excel
                 </h2>
                 <span style={{ fontSize: '0.68rem', fontWeight: 700, background: '#4338ca', color: '#c7d2fe', padding: '0.15rem 0.5rem', borderRadius: '6px', textTransform: 'uppercase' }}>
-                  Local Engine
+                  Google Vision OCR
                 </span>
               </div>
               <p style={{ margin: '0.2rem 0 0', fontSize: '0.82rem', color: '#cbd5e1' }}>
@@ -723,27 +904,127 @@ export function SupplierInvoiceConverterModal({
               {/* Review Top Banner: Metadata & Financial Reconciliation */}
               <div style={{ padding: '1rem 1.5rem', background: '#ffffff', borderBottom: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '1rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '1.5rem', flexWrap: 'wrap' }}>
-                  <div>
-                    <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>Supplier</div>
-                    <div style={{ fontSize: '0.95rem', fontWeight: 700, color: '#1e293b' }}>
-                      {metadata.supplierName || 'Unspecified Supplier'}
+                  <div style={{ minWidth: '230px' }}>
+                    <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', marginBottom: '2px' }}>
+                      Supplier (Editable)
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                      <input
+                        type="text"
+                        list="sic-supplier-datalist"
+                        value={metadata.supplierName}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setMetadata((prev) => ({ ...prev, supplierName: val }));
+                          const match = supplierParties.find((s) => s.name.toLowerCase() === val.trim().toLowerCase());
+                          setSelectedSupplierId(match ? match.id : '');
+                          setSupplierSaveStatus('');
+                        }}
+                        placeholder="Enter supplier name"
+                        style={{
+                          padding: '0.32rem 0.55rem',
+                          borderRadius: '7px',
+                          border: !metadata.supplierName.trim() ? '1.5px solid #f59e0b' : '1px solid #cbd5e1',
+                          background: !metadata.supplierName.trim() ? '#fffbeb' : '#ffffff',
+                          fontSize: '0.88rem',
+                          fontWeight: 700,
+                          color: '#1e293b',
+                          minWidth: '175px',
+                        }}
+                      />
+                      <datalist id="sic-supplier-datalist">
+                        {supplierParties.map((s) => (
+                          <option key={s.id} value={s.name} />
+                        ))}
+                      </datalist>
+                      <button
+                        type="button"
+                        onClick={() => ensureSupplierSaved(true)}
+                        disabled={isSavingSupplier || !metadata.supplierName.trim()}
+                        style={{
+                          padding: '0.32rem 0.65rem',
+                          borderRadius: '7px',
+                          background: supplierSaveStatus ? '#dcfce7' : '#eef2ff',
+                          border: `1px solid ${supplierSaveStatus ? '#86efac' : '#c7d2fe'}`,
+                          color: supplierSaveStatus ? '#15803d' : '#4338ca',
+                          fontSize: '0.76rem',
+                          fontWeight: 700,
+                          cursor: isSavingSupplier || !metadata.supplierName.trim() ? 'not-allowed' : 'pointer',
+                          whiteSpace: 'nowrap',
+                        }}
+                        title="Save this supplier into your Suppliers table"
+                      >
+                        {isSavingSupplier ? 'Saving...' : supplierSaveStatus || 'Save Supplier'}
+                      </button>
                     </div>
                   </div>
 
-                  {metadata.supplierGstin && (
-                    <div>
-                      <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>Supplier GSTIN</div>
-                      <div style={{ fontSize: '0.9rem', fontWeight: 600, color: '#334155', fontFamily: 'monospace' }}>
-                        {metadata.supplierGstin}
-                      </div>
+                  <div>
+                    <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', marginBottom: '2px' }}>
+                      Supplier GSTIN
                     </div>
-                  )}
+                    <input
+                      type="text"
+                      value={metadata.supplierGstin || ''}
+                      onChange={(e) => setMetadata((prev) => ({ ...prev, supplierGstin: e.target.value.toUpperCase() }))}
+                      placeholder="Optional GSTIN"
+                      maxLength={15}
+                      style={{
+                        padding: '0.32rem 0.5rem',
+                        borderRadius: '7px',
+                        border: '1px solid #cbd5e1',
+                        fontSize: '0.84rem',
+                        fontWeight: 600,
+                        color: '#334155',
+                        fontFamily: 'monospace',
+                        width: '155px',
+                      }}
+                    />
+                  </div>
 
                   <div>
-                    <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>Invoice No & Date</div>
-                    <div style={{ fontSize: '0.9rem', fontWeight: 600, color: '#334155' }}>
-                      {metadata.invoiceNumber || 'N/A'} {metadata.invoiceDate ? `· ${metadata.invoiceDate}` : ''}
+                    <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', marginBottom: '2px' }}>
+                      Invoice No (Editable)
                     </div>
+                    <input
+                      type="text"
+                      value={metadata.invoiceNumber || ''}
+                      onChange={(e) => {
+                        setMetadata((prev) => ({ ...prev, invoiceNumber: e.target.value }));
+                      }}
+                      placeholder="Invoice No."
+                      style={{
+                        padding: '0.32rem 0.5rem',
+                        borderRadius: '7px',
+                        border: !metadata.invoiceNumber?.trim() ? '1.5px solid #f59e0b' : '1px solid #cbd5e1',
+                        background: !metadata.invoiceNumber?.trim() ? '#fffbeb' : '#ffffff',
+                        fontSize: '0.84rem',
+                        fontWeight: 600,
+                        color: '#1e293b',
+                        width: '120px',
+                      }}
+                    />
+                  </div>
+
+                  <div>
+                    <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', marginBottom: '2px' }}>
+                      Invoice Date
+                    </div>
+                    <input
+                      type="date"
+                      value={toIsoDateInput(metadata.invoiceDate)}
+                      onChange={(e) => {
+                        setMetadata((prev) => ({ ...prev, invoiceDate: e.target.value }));
+                      }}
+                      style={{
+                        padding: '0.3rem 0.45rem',
+                        borderRadius: '7px',
+                        border: '1px solid #cbd5e1',
+                        fontSize: '0.82rem',
+                        fontWeight: 600,
+                        color: '#334155',
+                      }}
+                    />
                   </div>
 
                   {/* Financial Match / Discrepancy Indicator */}
@@ -998,6 +1279,15 @@ export function SupplierInvoiceConverterModal({
 
               {/* Editable Product Table (Exact 8-Column Template) */}
               <div style={{ flex: 1, overflow: 'auto', background: '#ffffff' }}>
+                <datalist id="sic-uom-options">
+                  {STANDARD_UNITS.map((u) => (
+                    <option key={u.code} value={u.code}>{u.name}</option>
+                  ))}
+                  <option value="bag">Bags (bag)</option>
+                  <option value="bottle">Bottles (bottle)</option>
+                  <option value="pair">Pairs (pair)</option>
+                  <option value="doz">Dozen (doz)</option>
+                </datalist>
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.84rem' }}>
                   <thead>
                     <tr style={{ background: '#f8fafc', borderBottom: '2px solid #e2e8f0', color: '#475569', textAlign: 'left', position: 'sticky', top: 0, zIndex: 10 }}>
@@ -1082,6 +1372,7 @@ export function SupplierInvoiceConverterModal({
                             <td style={{ padding: '0.4rem 0.5rem' }}>
                               <input
                                 type="text"
+                                list="sic-uom-options"
                                 value={p.uom}
                                 onChange={(e) => handleCellChange(idx, 'uom', e.target.value)}
                                 placeholder="pcs"
