@@ -104,11 +104,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const [forgotStatus, setForgotStatus] = useState<{ message: string; isError?: boolean } | null>(null);
   const [isSendingReset, setIsSendingReset] = useState(false);
 
-  const isExeOrApkApp =
-    (typeof window !== 'undefined' &&
-      (Boolean((window as any).electronAPI) || /Electron/i.test(window.navigator?.userAgent || ''))) ||
-    Capacitor.isNativePlatform();
-
   // Desktop App Installer & PWA
   const [showDownloadModal, setShowDownloadModal] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<any>(null);
@@ -245,7 +240,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
 
   return (
     <div className="a2z-login-page">
-      {!isExeOrApkApp && (
+      {!Capacitor.isNativePlatform() && (
         <button
           type="button"
           className="a2z-top-register-link"

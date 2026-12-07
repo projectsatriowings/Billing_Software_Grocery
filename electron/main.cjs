@@ -8,7 +8,13 @@ const path = require('node:path');
 const fs = require('node:fs');
 const http = require('node:http');
 
-const LIVE_PRODUCTION_URL = 'https://billing.atriowings.in/';
+try {
+  if (typeof process.loadEnvFile === 'function') {
+    process.loadEnvFile(path.join(__dirname, '..', '.env'));
+  }
+} catch {}
+
+const LIVE_PRODUCTION_URL = 'https://rbs.atriowings.in/';
 
 let mainWindow = null;
 
@@ -42,6 +48,7 @@ app.on('certificate-error', (event, webContents, url, error, certificate, callba
   try {
     const parsed = new URL(url);
     if (
+      parsed.hostname === 'rbs.atriowings.in' ||
       parsed.hostname === 'billing.atriowings.in' ||
       parsed.hostname === 'localhost' ||
       parsed.hostname === '127.0.0.1' ||
@@ -61,13 +68,49 @@ function getConfigPath() {
   return path.join(app.getPath('userData'), 'server-config.json');
 }
 
-function getSavedServerUrl() {
+function readDesktopConfig() {
   try {
     const cfgPath = getConfigPath();
     if (fs.existsSync(cfgPath)) {
-      const data = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-      if (data && data.serverUrl) return data.serverUrl;
+      return JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) || {};
     }
+  } catch (err) {
+    console.error('[A2Z Desktop] Error reading desktop config:', err);
+    logToFile(`Error reading desktop config: ${err.message}`);
+  }
+  return {};
+}
+
+function isFirstLaunchPending() {
+  const cfg = readDesktopConfig();
+  return cfg.firstLaunchDone !== true;
+}
+
+function markFirstLaunchDone() {
+  try {
+    const cfgPath = getConfigPath();
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    const existing = readDesktopConfig();
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({ ...existing, firstLaunchDone: true, firstLaunchCompletedAt: new Date().toISOString() }, null, 2)
+    );
+    logToFile('Marked desktop first-launch onboarding complete.');
+    return true;
+  } catch (err) {
+    console.error('[A2Z Desktop] Error saving first-launch flag:', err);
+    logToFile(`Error saving first-launch flag: ${err.message}`);
+    return false;
+  }
+}
+
+function getSavedServerUrl() {
+  if (process.env.ELECTRON_DEV === 'true') {
+    return process.env.APP_URL || `http://localhost:${process.env.PORT || 3001}`;
+  }
+  try {
+    const data = readDesktopConfig();
+    if (data && data.serverUrl) return data.serverUrl;
   } catch (err) {
     console.error('[A2Z Desktop] Error reading server config:', err);
     logToFile(`Error reading server config: ${err.message}`);
@@ -76,14 +119,15 @@ function getSavedServerUrl() {
   if (app.isPackaged) {
     return process.env.APP_URL || LIVE_PRODUCTION_URL;
   }
-  return process.env.APP_URL || (process.env.ELECTRON_DEV === 'true' ? `http://localhost:${process.env.PORT || 3001}` : LIVE_PRODUCTION_URL);
+  return process.env.APP_URL || LIVE_PRODUCTION_URL;
 }
 
 function saveServerUrl(url) {
   try {
     const cfgPath = getConfigPath();
     fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
-    fs.writeFileSync(cfgPath, JSON.stringify({ serverUrl: url.trim(), updatedAt: new Date().toISOString() }, null, 2));
+    const existing = readDesktopConfig();
+    fs.writeFileSync(cfgPath, JSON.stringify({ ...existing, serverUrl: url.trim(), updatedAt: new Date().toISOString() }, null, 2));
     logToFile(`Saved server URL: ${url.trim()}`);
     return true;
   } catch (err) {
@@ -218,11 +262,11 @@ function getFallbackHtml(currentUrl, errorMsg) {
   <div class="card">
     <div class="badge">Connection Offline</div>
     <h1>Connecting to A2Z Server</h1>
-    <p>Could not reach the server at <strong>${currentUrl || 'https://billing.atriowings.in/'}</strong>.</p>
+    <p>Could not reach the server at <strong>${currentUrl || LIVE_PRODUCTION_URL}</strong>.</p>
     ${errorMsg ? `<div class="err-detail">Details: ${errorMsg}</div>` : ''}
     
     <label class="label">Server Address (URL):</label>
-    <input id="serverUrl" class="input" type="text" value="${currentUrl || 'https://billing.atriowings.in/'}" placeholder="https://billing.atriowings.in/" />
+    <input id="serverUrl" class="input" type="text" value="${currentUrl || LIVE_PRODUCTION_URL}" placeholder="${LIVE_PRODUCTION_URL}" />
     
     <div class="actions">
       <button class="btn-primary" onclick="reconnect()">Save & Connect</button>
@@ -287,9 +331,14 @@ async function createWindow() {
   }, 1500);
 
   const isDev = process.env.ELECTRON_DEV === 'true' || !app.isPackaged;
-  const targetUrl = getSavedServerUrl();
+  const baseUrl = getSavedServerUrl();
+  const firstLaunch = isFirstLaunchPending();
+  const targetUrl =
+    firstLaunch && !String(baseUrl).includes('#')
+      ? `${String(baseUrl).replace(/\/+$/, '')}/#register`
+      : baseUrl;
 
-  logToFile(`Target URL: ${targetUrl}, isDev: ${isDev}, isPackaged: ${app.isPackaged}`);
+  logToFile(`Target URL: ${targetUrl}, firstLaunch: ${firstLaunch}, isDev: ${isDev}, isPackaged: ${app.isPackaged}`);
 
   // Handle connection errors gracefully
   mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL) => {
@@ -370,6 +419,10 @@ ipcMain.handle('get-app-version', () => app.getVersion());
 ipcMain.handle('get-server-url', () => getSavedServerUrl());
 
 ipcMain.handle('save-server-url', (event, url) => saveServerUrl(url));
+
+ipcMain.handle('is-first-launch', () => isFirstLaunchPending());
+
+ipcMain.handle('mark-first-launch-done', () => markFirstLaunchDone());
 
 ipcMain.handle('get-printers', async () => {
   if (!mainWindow) return [];

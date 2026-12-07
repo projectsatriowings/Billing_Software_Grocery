@@ -982,9 +982,22 @@ export function App() {
       if (hash === 'reset-password') return 'reset-password';
       if (hash === 'landing') return 'landing';
       if (token) return 'dashboard';
+      const isDesktopExe =
+        typeof window !== 'undefined' &&
+        (Boolean((window as any).electronAPI?.isElectron) || /Electron/i.test(window.navigator?.userAgent || ''));
+      if (isDesktopExe && localStorage.getItem('a2z_exe_onboarding_done') !== '1') {
+        return 'register';
+      }
     } catch { }
     return 'login';
   });
+
+  const markDesktopOnboardingDone = useCallback(() => {
+    try {
+      localStorage.setItem('a2z_exe_onboarding_done', '1');
+      (window as any).electronAPI?.markFirstLaunchDone?.();
+    } catch { }
+  }, []);
 
   const persistAuthUserShop = (u: User | null, s: Shop | null) => {
     try {
@@ -3214,7 +3227,14 @@ export function App() {
         if (hasAuth) {
           setView('dashboard');
         } else {
-          setView('login');
+          const isDesktopExe =
+            typeof window !== 'undefined' &&
+            (Boolean((window as any).electronAPI?.isElectron) || /Electron/i.test(window.navigator?.userAgent || ''));
+          if (isDesktopExe && localStorage.getItem('a2z_exe_onboarding_done') !== '1') {
+            setView('register');
+          } else {
+            setView('login');
+          }
         }
       }
     };
@@ -3233,11 +3253,28 @@ export function App() {
       const token = getToken();
       const currentHash = window.location.hash.replace('#', '');
       if (!token) {
+        let shouldShowDesktopRegister = false;
+        try {
+          const isDesktopExe =
+            typeof window !== 'undefined' &&
+            (Boolean((window as any).electronAPI?.isElectron) || /Electron/i.test(window.navigator?.userAgent || ''));
+          if (isDesktopExe) {
+            const localPending = localStorage.getItem('a2z_exe_onboarding_done') !== '1';
+            const mainFirstLaunch =
+              typeof (window as any).electronAPI?.isFirstLaunch === 'function'
+                ? await (window as any).electronAPI.isFirstLaunch().catch(() => false)
+                : false;
+            shouldShowDesktopRegister = localPending || Boolean(mainFirstLaunch);
+          }
+        } catch { }
         setLoading(false);
         if (currentHash === 'register') {
           setView('register');
         } else if (currentHash === 'landing') {
           setView('landing');
+        } else if (shouldShowDesktopRegister) {
+          setView('register');
+          try { window.location.hash = 'register'; } catch { }
         } else {
           setView('login');
         }
@@ -8831,6 +8868,7 @@ export function App() {
             sessionStorage.setItem('app_entered', 'true');
             localStorage.setItem('app_entered', 'true');
           } catch { }
+          markDesktopOnboardingDone();
           loadDemoBusinesses();
           if (data.user.role === 'developer') {
             setIsDeveloperMode(true);
@@ -8922,14 +8960,17 @@ export function App() {
             sessionStorage.setItem('app_entered', 'true');
             localStorage.setItem('app_entered', 'true');
           } catch { }
+          markDesktopOnboardingDone();
           loadMyBusinesses();
           navigateTo('dashboard');
           showToast(`Business ${data.shop.name} registered successfully!`);
         }}
         onBackToHome={() => {
+          markDesktopOnboardingDone();
           navigateTo('login');
         }}
         onNavigateLogin={() => {
+          markDesktopOnboardingDone();
           navigateTo('login');
         }}
       />
@@ -8990,6 +9031,7 @@ export function App() {
             sessionStorage.setItem('app_entered', 'true');
             localStorage.setItem('app_entered', 'true');
           } catch { }
+          markDesktopOnboardingDone();
           loadDemoBusinesses();
           if (data.user.role === 'developer') {
             setIsDeveloperMode(true);
