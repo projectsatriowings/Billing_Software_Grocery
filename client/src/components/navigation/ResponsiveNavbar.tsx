@@ -29,6 +29,12 @@ import {
   CreditCard,
   ShoppingBag,
   Crown,
+  Rocket,
+  UserPlus,
+  Hourglass,
+  CheckCircle2,
+  History,
+  Database,
 } from 'lucide-react';
 import type { User, Shop, Party } from '../../api';
 import { Tooltip } from '../common/Tooltip';
@@ -39,6 +45,7 @@ export interface ResponsiveNavbarProps {
   setActiveTab: (tab: string) => void;
   shop: Shop | null;
   isModuleVisible: (key: string) => boolean;
+  isModuleLocked?: (key: string) => boolean;
   activeShiftNumber?: string | null;
   unreadShiftNotifCount?: number;
   itemsCount?: number;
@@ -47,10 +54,13 @@ export interface ResponsiveNavbarProps {
   onOpenSettings: () => void;
   onInventoryClick: () => void;
   onPurchasesClick: () => void;
+  activeSettingsTab?: string;
+  onSelectSettingsTab?: (subTab: string) => void;
 }
 
 interface MobileNavItem {
   id: string;
+  moduleKey?: string;
   label: string;
   fullLabel: string;
   icon: React.ReactNode;
@@ -60,6 +70,7 @@ interface MobileNavItem {
 
 interface TabletNavItem {
   id: string;
+  moduleKey?: string;
   label: string;
   fullLabel: string;
   icon: ((active: boolean) => React.ReactNode) | React.ReactNode;
@@ -74,6 +85,7 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
   setActiveTab,
   shop,
   isModuleVisible,
+  isModuleLocked,
   activeShiftNumber = null,
   unreadShiftNotifCount = 0,
   itemsCount = 0,
@@ -82,10 +94,13 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
   onOpenSettings,
   onInventoryClick,
   onPurchasesClick,
+  activeSettingsTab = '',
+  onSelectSettingsTab,
 }) => {
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
 
+  const isDeveloper = Boolean(user && user.role === 'developer');
   const isCashier = user?.role === 'cashier';
   const isSuperAdmin = Boolean(
     user && (user.role === 'owner' || user.role === 'admin' || String(user.role).toUpperCase() === 'SUPER_ADMIN' || String(user.role).toLowerCase() === 'superadmin' || String(user.role).toLowerCase() === 'admin' || String(user.role).toLowerCase() === 'owner')
@@ -93,7 +108,7 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
   const isManager = Boolean(
     user && (user.role === 'manager' || user.role === 'store_manager' || String(user.role).toLowerCase() === 'storemanager' || String(user.role).toLowerCase() === 'manager' || String(user.role).toLowerCase() === 'store_manager')
   );
-  const hideBottomNav = isSuperAdmin || isManager;
+  const hideBottomNav = isSuperAdmin || isManager || isDeveloper;
 
   // Close more menu on Escape key
   useEffect(() => {
@@ -112,7 +127,15 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
     };
   }, [showMoreMenu]);
 
-  const handleSelectTab = (tab: string) => {
+  const checkLocked = (moduleKey?: string) => (moduleKey && isModuleLocked ? isModuleLocked(moduleKey) : false);
+
+  const handleSelectTab = (tab: string, moduleKey?: string) => {
+    if (isDeveloper) {
+      setShowMoreMenu(false);
+      onSelectSettingsTab?.(tab);
+      return;
+    }
+    if (checkLocked(moduleKey)) return;
     setShowMoreMenu(false);
     if (tab === 'purchases') {
       onPurchasesClick();
@@ -123,6 +146,45 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
     } else {
       setActiveTab(tab);
     }
+  };
+
+  const renderSheetItem = (
+    tab: string,
+    moduleKey: string | undefined,
+    icon: React.ReactNode,
+    label: string,
+    badge?: React.ReactNode,
+    onSelectOverride?: () => void
+  ) => {
+    const locked = checkLocked(moduleKey);
+    return (
+      <Tooltip key={`${tab}-${label}`} label="Upgrade Plan" position="top" disabled={!locked}>
+        <button
+          type="button"
+          className={`sheet-item-card ${!locked && activeTab === tab ? 'active' : ''} ${locked ? 'plan-locked' : ''}`}
+          onClick={() => {
+            if (locked) return;
+            if (onSelectOverride) {
+              setShowMoreMenu(false);
+              onSelectOverride();
+            } else {
+              handleSelectTab(tab, moduleKey);
+            }
+          }}
+          aria-disabled={locked || undefined}
+        >
+          {icon}
+          <span>{label}</span>
+          {locked ? (
+            <span className="sheet-item-crown" aria-hidden="true">
+              <Crown size={14} strokeWidth={2.2} />
+            </span>
+          ) : (
+            badge
+          )}
+        </button>
+      </Tooltip>
+    );
   };
 
   // Determine Primary Mobile Navigation Items (Max 4 items + More button)
@@ -179,6 +241,7 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
         },
         {
           id: 'wholesale',
+          moduleKey: 'wholesale',
           label: 'Wholesale',
           fullLabel: 'Wholesale Billing',
           icon: <Warehouse size={21} strokeWidth={2.2} />,
@@ -229,6 +292,20 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
 
   // Determine Tablet Primary Navigation Items (Vertical Icon Sidebar)
   const tabletPrimaryItems: TabletNavItem[] = (() => {
+    if (isDeveloper) {
+      return [
+        { id: 'Developer Dashboard', label: 'Developer Dashboard', fullLabel: 'Developer Dashboard', icon: (active: boolean) => <Rocket size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'New Customers', label: 'New Customers', fullLabel: 'New Customers', icon: (active: boolean) => <UserPlus size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Trial Customers', label: 'Trial Customers', fullLabel: 'Trial Customers', icon: (active: boolean) => <Hourglass size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Active Customers', label: 'Active Customers', fullLabel: 'Active Customers', icon: (active: boolean) => <CheckCircle2 size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Plan Management', label: 'Plan Management', fullLabel: 'Plan Management', icon: (active: boolean) => <Crown size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Plan Access Control', label: 'Plan Access Control', fullLabel: 'Plan Access Control', icon: (active: boolean) => <Sliders size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Subscription History', label: 'Subscription History', fullLabel: 'Subscription History', icon: (active: boolean) => <History size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Tenant Databases', label: 'Tenant Databases', fullLabel: 'Tenant Databases', icon: (active: boolean) => <Database size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Module Management', label: 'Module Management', fullLabel: 'Module Management', icon: (active: boolean) => <Layers size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+      ];
+    }
+
     if (isCashier) {
       return [
         { id: 'pos', label: 'POS', fullLabel: 'POS Counter', icon: (active: boolean) => <ShoppingCart size={22} strokeWidth={active ? 2.6 : 2.0} /> },
@@ -246,13 +323,13 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
     }
 
     const items: TabletNavItem[] = [
-      { id: 'dashboard', label: 'Dashboard', fullLabel: isSuperAdmin ? 'HQ Dashboard' : 'Store Dashboard', icon: (active: boolean) => <LayoutDashboard size={22} strokeWidth={active ? 2.6 : 2.0} />, visible: isModuleVisible('dashboard') },
-      { id: 'pos', label: 'POS', fullLabel: 'POS Counter', icon: (active: boolean) => <ShoppingCart size={22} strokeWidth={active ? 2.6 : 2.0} />, visible: isModuleVisible('pos') },
-      { id: 'wholesale', label: 'Wholesale', fullLabel: 'Wholesale Billing', icon: (active: boolean) => <Warehouse size={22} strokeWidth={active ? 2.6 : 2.0} />, visible: isSuperAdmin && isModuleVisible('wholesale') },
-      { id: 'items', label: 'Products', fullLabel: 'Product Catalog', icon: (active: boolean) => <Package size={22} strokeWidth={active ? 2.6 : 2.0} />, visible: isModuleVisible('items'), badge: itemsCount > 0 ? itemsCount : null },
-      { id: 'sales-analysis', label: 'Sales', fullLabel: 'Sales Analytics', icon: (active: boolean) => <BarChart2 size={22} strokeWidth={active ? 2.6 : 2.0} />, visible: isModuleVisible('sales-analysis') },
-      { id: 'customers', label: 'Customers', fullLabel: 'Customer Directory', icon: (active: boolean) => <Users size={22} strokeWidth={active ? 2.6 : 2.0} />, visible: isModuleVisible('customers') },
-      { id: 'inventory', label: 'Inventory', fullLabel: 'Inventory Hub', icon: (active: boolean) => <Layers size={22} strokeWidth={active ? 2.6 : 2.0} />, visible: isModuleVisible('inventory') },
+      { id: 'dashboard', moduleKey: 'dashboard', label: 'Dashboard', fullLabel: isSuperAdmin ? 'HQ Dashboard' : 'Store Dashboard', icon: (active: boolean) => <LayoutDashboard size={22} strokeWidth={active ? 2.6 : 2.0} />, visible: isModuleVisible('dashboard') },
+      { id: 'pos', moduleKey: 'pos', label: 'POS', fullLabel: 'POS Counter', icon: (active: boolean) => <ShoppingCart size={22} strokeWidth={active ? 2.6 : 2.0} />, visible: isModuleVisible('pos') },
+      { id: 'wholesale', moduleKey: 'wholesale', label: 'Wholesale', fullLabel: 'Wholesale Billing', icon: (active: boolean) => <Warehouse size={22} strokeWidth={active ? 2.6 : 2.0} />, visible: isSuperAdmin && isModuleVisible('wholesale') },
+      { id: 'items', moduleKey: 'items', label: 'Products', fullLabel: 'Product Catalog', icon: (active: boolean) => <Package size={22} strokeWidth={active ? 2.6 : 2.0} />, visible: isModuleVisible('items'), badge: itemsCount > 0 ? itemsCount : null },
+      { id: 'sales-analysis', moduleKey: 'sales-analysis', label: 'Sales', fullLabel: 'Sales Analytics', icon: (active: boolean) => <BarChart2 size={22} strokeWidth={active ? 2.6 : 2.0} />, visible: isModuleVisible('sales-analysis') },
+      { id: 'customers', moduleKey: 'customers', label: 'Customers', fullLabel: 'Customer Directory', icon: (active: boolean) => <Users size={22} strokeWidth={active ? 2.6 : 2.0} />, visible: isModuleVisible('customers') },
+      { id: 'inventory', moduleKey: 'inventory', label: 'Inventory', fullLabel: 'Inventory Hub', icon: (active: boolean) => <Layers size={22} strokeWidth={active ? 2.6 : 2.0} />, visible: isModuleVisible('inventory') },
     ];
 
     return items.filter((item) => item.visible !== false);
@@ -267,16 +344,16 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
       {/* =========================================================================
           1. TABLET DEDICATED VERTICAL ICON-ONLY SIDEBAR (768px - 1199px)
          ========================================================================= */}
-      <aside className="responsive-tablet-sidebar" aria-label="Tablet Vertical Navigation">
+      <aside className="responsive-tablet-sidebar" aria-label={isDeveloper ? 'Developer Portal Navigation' : 'Tablet Vertical Navigation'}>
         <div className="tab-sidebar-top">
-          <Tooltip label={shop?.name || 'Home'} position="right">
+          <Tooltip label={isDeveloper ? 'Developer Portal' : (shop?.name || 'Home')} position="right">
             <button
               type="button"
               className="tab-sidebar-brand-btn"
-              onClick={() => handleSelectTab(isCashier ? 'pos' : 'dashboard')}
-              aria-label={shop?.name || 'Home'}
+              onClick={() => handleSelectTab(isDeveloper ? 'Developer Dashboard' : (isCashier ? 'pos' : 'dashboard'))}
+              aria-label={isDeveloper ? 'Developer Portal' : (shop?.name || 'Home')}
             >
-              {shop?.logoUrl ? (
+              {!isDeveloper && shop?.logoUrl ? (
                 <img src={shop.logoUrl} alt="Logo" className="tab-brand-img" />
               ) : (
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
@@ -289,29 +366,39 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
 
         <div className="tab-sidebar-items">
           {tabletPrimaryItems.map((item) => {
-            const isActive = activeTab === item.id;
-            const itemLabel = item.fullLabel || item.label;
+            const locked = isDeveloper ? false : checkLocked(item.moduleKey);
+            const isActive = isDeveloper
+              ? (activeTab === 'settings' && activeSettingsTab === item.id)
+              : (!locked && activeTab === item.id);
+            const itemLabel = locked ? 'Upgrade Plan' : (item.fullLabel || item.label);
             return (
               <Tooltip key={item.id} label={itemLabel} position="right">
                 <button
                   type="button"
-                  className={`tab-icon-item ${isActive ? 'active' : ''}`}
-                  onClick={() => handleSelectTab(item.id)}
+                  className={`tab-icon-item ${isActive ? 'active' : ''} ${locked ? 'plan-locked' : ''}`}
+                  onClick={() => handleSelectTab(item.id, item.moduleKey)}
                   aria-label={itemLabel}
+                  aria-disabled={locked || undefined}
                   aria-current={isActive ? 'page' : undefined}
                 >
                   <div className="tab-icon-wrap">
                     {typeof item.icon === 'function' ? item.icon(isActive) : item.icon}
-                    {item.badge && (
-                      item.badgeActive ? (
-                        <span
-                          className="tab-icon-badge active-pulse"
-                          title="Active"
-                          aria-label="Active"
-                          role="status"
-                        />
-                      ) : (
-                        <span className="tab-icon-badge">{item.badge}</span>
+                    {locked ? (
+                      <span className="tab-icon-crown-badge" aria-hidden="true">
+                        <Crown size={11} strokeWidth={2.4} />
+                      </span>
+                    ) : (
+                      item.badge && (
+                        item.badgeActive ? (
+                          <span
+                            className="tab-icon-badge active-pulse"
+                            title="Active"
+                            aria-label="Active"
+                            role="status"
+                          />
+                        ) : (
+                          <span className="tab-icon-badge">{item.badge}</span>
+                        )
                       )
                     )}
                   </div>
@@ -320,23 +407,25 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
             );
           })}
 
-          <Tooltip label="More Modules" position="right">
-            <button
-              type="button"
-              className={`tab-icon-item tab-more-icon-item ${showMoreMenu ? 'active' : ''}`}
-              onClick={() => setShowMoreMenu((prev) => !prev)}
-              aria-label="More Modules"
-              aria-expanded={showMoreMenu}
-            >
-              <div className="tab-icon-wrap">
-                <MoreHorizontal size={22} strokeWidth={showMoreMenu ? 2.6 : 2.0} />
-              </div>
-            </button>
-          </Tooltip>
+          {!isDeveloper && (
+            <Tooltip label="More Modules" position="right">
+              <button
+                type="button"
+                className={`tab-icon-item tab-more-icon-item ${showMoreMenu ? 'active' : ''}`}
+                onClick={() => setShowMoreMenu((prev) => !prev)}
+                aria-label="More Modules"
+                aria-expanded={showMoreMenu}
+              >
+                <div className="tab-icon-wrap">
+                  <MoreHorizontal size={22} strokeWidth={showMoreMenu ? 2.6 : 2.0} />
+                </div>
+              </button>
+            </Tooltip>
+          )}
         </div>
 
         <div className="tab-sidebar-bottom">
-          {!isCashier && isModuleVisible('notifications') && (
+          {!isDeveloper && !isCashier && isModuleVisible('notifications') && (
             <Tooltip label={`Notifications (${unreadShiftNotifCount} unread)`} position="right">
               <button
                 type="button"
@@ -352,7 +441,7 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
             </Tooltip>
           )}
 
-          {!isCashier && isModuleVisible('settings') && (
+          {!isDeveloper && !isCashier && isModuleVisible('settings') && (
             <Tooltip label="Store Settings" position="right">
               <button
                 type="button"
@@ -388,15 +477,17 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
       {!hideBottomNav && (
         <nav className="responsive-mobile-bottom-nav" aria-label="Mobile Navigation">
           {mobilePrimaryItems.map((item) => {
-            const isActive = activeTab === item.id;
-            const itemLabel = item.fullLabel || item.label;
+            const locked = checkLocked(item.moduleKey);
+            const isActive = !locked && activeTab === item.id;
+            const itemLabel = locked ? 'Upgrade Plan' : (item.fullLabel || item.label);
             return (
               <Tooltip key={item.id} label={itemLabel} position="top">
                 <button
                   type="button"
-                  className={`mobile-icon-btn ${isActive ? 'active' : ''}`}
-                  onClick={() => handleSelectTab(item.id)}
+                  className={`mobile-icon-btn ${isActive ? 'active' : ''} ${locked ? 'plan-locked' : ''}`}
+                  onClick={() => handleSelectTab(item.id, item.moduleKey)}
                   aria-label={itemLabel}
+                  aria-disabled={locked || undefined}
                   aria-current={isActive ? 'page' : undefined}
                 >
                   <div className="mobile-icon-wrap">
@@ -440,7 +531,7 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
       {/* =========================================================================
           3. ACCESSIBLE "MORE" NAVIGATION MENU / SHEET (MOBILE & TABLET)
          ========================================================================= */}
-      {showMoreMenu && (
+      {!isDeveloper && showMoreMenu && (
         <div
           className="responsive-more-overlay"
           onClick={() => setShowMoreMenu(false)}
@@ -475,62 +566,28 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
 
             {/* Sheet Scrollable Navigation Grid */}
             <div className="sheet-content-scroll">
+              {/* Category: Wholesale B2B */}
+              {!isCashier && isModuleVisible('wholesale') && (
+                <div className="sheet-section">
+                  <div className="sheet-section-title">Wholesale &amp; B2B</div>
+                  <div className="sheet-items-grid">
+                    {isModuleVisible('wholesale.billing') && renderSheetItem('wholesale', 'wholesale.billing', <Warehouse size={18} />, 'Wholesale Billing')}
+                    {isModuleVisible('wholesale.invoices') && renderSheetItem('wholesale-invoices', 'wholesale.invoices', <Receipt size={18} />, 'WH Invoices')}
+                    {isModuleVisible('wholesale.sales_analysis') && renderSheetItem('wholesale-sales-analysis', 'wholesale.sales_analysis', <BarChart2 size={18} />, 'WH Analytics')}
+                  </div>
+                </div>
+              )}
+
               {/* Category: Catalog & Inventory */}
               {!isCashier && (isModuleVisible('items') || isModuleVisible('categories') || isModuleVisible('inventory')) && (
                 <div className="sheet-section">
                   <div className="sheet-section-title">Catalog &amp; Inventory</div>
                   <div className="sheet-items-grid">
-                    {isModuleVisible('items') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'items' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('items')}
-                      >
-                        <Package size={18} />
-                        <span>Products</span>
-                        {itemsCount > 0 && <span className="sheet-item-badge">{itemsCount}</span>}
-                      </button>
-                    )}
-                    {isModuleVisible('categories') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'categories' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('categories')}
-                      >
-                        <Tag size={18} />
-                        <span>Categories</span>
-                      </button>
-                    )}
-                    {isModuleVisible('inventory.transfers') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'stock-transfer' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('stock-transfer')}
-                      >
-                        <ArrowRightLeft size={18} />
-                        <span>Stock Transfer</span>
-                      </button>
-                    )}
-                    {isModuleVisible('inventory.adjustment') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'inventory' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('inventory')}
-                      >
-                        <Sliders size={18} />
-                        <span>Adjustment</span>
-                      </button>
-                    )}
-                    {isModuleVisible('inventory.reports') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'product-movement' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('product-movement')}
-                      >
-                        <FileText size={18} />
-                        <span>Stock Report</span>
-                      </button>
-                    )}
+                    {isModuleVisible('items') && renderSheetItem('items', 'items', <Package size={18} />, 'Products', itemsCount > 0 ? <span className="sheet-item-badge">{itemsCount}</span> : undefined)}
+                    {isModuleVisible('categories') && renderSheetItem('categories', 'categories', <Tag size={18} />, 'Categories')}
+                    {isModuleVisible('inventory.transfers') && renderSheetItem('stock-transfer', 'inventory.transfers', <ArrowRightLeft size={18} />, 'Stock Transfer')}
+                    {isModuleVisible('inventory.adjustment') && renderSheetItem('inventory', 'inventory.adjustment', <Sliders size={18} />, 'Adjustment')}
+                    {isModuleVisible('inventory.reports') && renderSheetItem('product-movement', 'inventory.reports', <FileText size={18} />, 'Stock Report')}
                   </div>
                 </div>
               )}
@@ -540,48 +597,10 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
                 <div className="sheet-section">
                   <div className="sheet-section-title">Sales &amp; Relationships</div>
                   <div className="sheet-items-grid">
-                    {isModuleVisible('sales-analysis') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'sales-analysis' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('sales-analysis')}
-                      >
-                        <BarChart2 size={18} />
-                        <span>Sales Analytics</span>
-                      </button>
-                    )}
-                    {isModuleVisible('promotions') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'promotions' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('promotions')}
-                      >
-                        <Percent size={18} />
-                        <span>Offers &amp; Deals</span>
-                      </button>
-                    )}
-                    {isModuleVisible('customers') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'customers' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('customers')}
-                      >
-                        <Users size={18} />
-                        <span>Customers</span>
-                        {customersCount > 0 && <span className="sheet-item-badge">{customersCount}</span>}
-                      </button>
-                    )}
-                    {isModuleVisible('suppliers') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'suppliers' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('suppliers')}
-                      >
-                        <Truck size={18} />
-                        <span>Suppliers</span>
-                        {suppliersCount > 0 && <span className="sheet-item-badge">{suppliersCount}</span>}
-                      </button>
-                    )}
+                    {isModuleVisible('sales-analysis') && renderSheetItem('sales-analysis', 'sales-analysis', <BarChart2 size={18} />, 'Sales Analytics')}
+                    {isModuleVisible('promotions') && renderSheetItem('promotions', 'promotions', <Percent size={18} />, 'Offers & Deals')}
+                    {isModuleVisible('customers') && renderSheetItem('customers', 'customers', <Users size={18} />, 'Customers', customersCount > 0 ? <span className="sheet-item-badge">{customersCount}</span> : undefined)}
+                    {isModuleVisible('suppliers') && renderSheetItem('suppliers', 'suppliers', <Truck size={18} />, 'Suppliers', suppliersCount > 0 ? <span className="sheet-item-badge">{suppliersCount}</span> : undefined)}
                   </div>
                 </div>
               )}
@@ -591,62 +610,12 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
                 <div className="sheet-section">
                   <div className="sheet-section-title">Finance &amp; Invoices</div>
                   <div className="sheet-items-grid">
-                    <button
-                      type="button"
-                      className={`sheet-item-card ${activeTab === 'invoices' ? 'active' : ''}`}
-                      onClick={() => handleSelectTab('invoices')}
-                    >
-                      <Receipt size={18} />
-                      <span>{isCashier ? 'Recent Bills' : 'Sales & Invoices'}</span>
-                    </button>
-                    {!isCashier && isModuleVisible('accounts.purchases') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'purchases' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('purchases')}
-                      >
-                        <ShoppingBag size={18} />
-                        <span>Purchases</span>
-                      </button>
-                    )}
-                    {!isCashier && isModuleVisible('accounts.payments') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'payments' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('payments')}
-                      >
-                        <CreditCard size={18} />
-                        <span>Payments</span>
-                      </button>
-                    )}
-                    {!isCashier && isModuleVisible('accounts.expenses') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'expenses' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('expenses')}
-                      >
-                        <DollarSign size={18} />
-                        <span>Expenses</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className={`sheet-item-card ${activeTab === 'day-closing' ? 'active' : ''}`}
-                      onClick={() => handleSelectTab('day-closing')}
-                    >
-                      <Lock size={18} />
-                      <span>Day Closing</span>
-                    </button>
-                    {!isCashier && isModuleVisible('accounts.return_reports') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'return-reports' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('return-reports')}
-                      >
-                        <TrendingUp size={18} />
-                        <span>Returns Report</span>
-                      </button>
-                    )}
+                    {renderSheetItem('invoices', isCashier ? 'recent-bills' : 'accounts.invoices', <Receipt size={18} />, isCashier ? 'Recent Bills' : 'Sales & Invoices')}
+                    {!isCashier && isModuleVisible('accounts.purchases') && renderSheetItem('purchases', 'accounts.purchases', <ShoppingBag size={18} />, 'Purchases')}
+                    {!isCashier && isModuleVisible('accounts.payments') && renderSheetItem('payments', 'accounts.payments', <CreditCard size={18} />, 'Payments')}
+                    {!isCashier && isModuleVisible('accounts.expenses') && renderSheetItem('expenses', 'accounts.expenses', <DollarSign size={18} />, 'Expenses')}
+                    {renderSheetItem('day-closing', isCashier ? 'day-closing' : 'accounts.day_closing', <Lock size={18} />, 'Day Closing')}
+                    {!isCashier && isModuleVisible('accounts.return_reports') && renderSheetItem('return-reports', 'accounts.return_reports', <TrendingUp size={18} />, 'Returns Report')}
                   </div>
                 </div>
               ) : null}
@@ -656,46 +625,10 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
                 <div className="sheet-section">
                   <div className="sheet-section-title">GST Compliance</div>
                   <div className="sheet-items-grid">
-                    {isModuleVisible('gst.overview') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'gst-overview' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('gst-overview')}
-                      >
-                        <FileText size={18} />
-                        <span>GST Overview</span>
-                      </button>
-                    )}
-                    {isModuleVisible('gst.gstr1') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'gst-gstr1' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('gst-gstr1')}
-                      >
-                        <FileText size={18} />
-                        <span>GSTR-1</span>
-                      </button>
-                    )}
-                    {isModuleVisible('gst.itc') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'gst-itc-reconciliation' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('gst-itc-reconciliation')}
-                      >
-                        <FileText size={18} />
-                        <span>ITC Register &amp; 2B</span>
-                      </button>
-                    )}
-                    {isModuleVisible('gst.gstr3b') && (
-                      <button
-                        type="button"
-                        className={`sheet-item-card ${activeTab === 'gst-gstr3b' ? 'active' : ''}`}
-                        onClick={() => handleSelectTab('gst-gstr3b')}
-                      >
-                        <FileText size={18} />
-                        <span>GSTR-3B Prep</span>
-                      </button>
-                    )}
+                    {isModuleVisible('gst.overview') && renderSheetItem('gst-overview', 'gst.overview', <FileText size={18} />, 'GST Overview')}
+                    {isModuleVisible('gst.gstr1') && renderSheetItem('gst-gstr1', 'gst.gstr1', <FileText size={18} />, 'GSTR-1')}
+                    {isModuleVisible('gst.itc') && renderSheetItem('gst-itc-reconciliation', 'gst.itc', <FileText size={18} />, 'ITC Register & 2B')}
+                    {isModuleVisible('gst.gstr3b') && renderSheetItem('gst-gstr3b', 'gst.gstr3b', <FileText size={18} />, 'GSTR-3B Prep')}
                   </div>
                 </div>
               )}

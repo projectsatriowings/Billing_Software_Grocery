@@ -2,11 +2,13 @@ import { requireFeature, requirePerm } from '../auth.ts';
 import { bad, notFound, forbidden, V, type Router, type Ctx } from '../http.ts';
 import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
-import { resolveBranchScope } from '../branchScope.ts';
+import { resolveBranchScope, resolveWriteBranchId } from '../branchScope.ts';
 import type { Queryable } from '../db/index.ts';
 import { DEFAULT_CONFIG, can, formatStockDuration, type Rules, type StockAdjustmentReason } from '../../../shared/types.ts';
 import { PACKS } from '../../../shared/packs.ts';
 import { syncItemStockStatus } from '../services/stockStatus.ts';
+import { getTenantSubscription } from '../services/subscriptionService.ts';
+import { checkSubscriptionFeature } from '../../../shared/plans.ts';
 
 async function getTenantRules(q: Queryable, tenantId: string): Promise<Rules> {
   const published = await q.one<{ payload: unknown }>(
@@ -32,6 +34,11 @@ export function registerInventory(r: Router) {
     const tenantId = ctx.user!.tenantId;
     const scope = await resolveBranchScope(ctx);
     const isAuthorizedForCost = ['owner', 'manager', 'accountant'].includes(ctx.user!.role) || String(ctx.user!.role).toUpperCase() === 'SUPER_ADMIN';
+    let canStockReport = ctx.user?.role === 'developer';
+    if (!canStockReport) {
+      const sub = await getTenantSubscription(ctx.masterDb ?? ctx.db, tenantId).catch(() => null);
+      canStockReport = sub ? checkSubscriptionFeature(sub, 'stock_report').allowed : false;
+    }
     const branchClause = (!scope.isSuperAdminAll && scope.branchId)
       ? ` AND (
           i.branch_id = ?
@@ -134,49 +141,51 @@ export function registerInventory(r: Router) {
         (!scope.isSuperAdminAll && scope.branchId) ? [tenantId, scope.branchId] : [tenantId],
       ),
 
-      ctx.db.query(
-        `WITH item_stock AS (
-          SELECT 
-            i.id,
-            i.branch_id,
-            b.name AS branch_name,
-            b.code AS branch_code,
-            i.name,
-            i.sku,
-            i.barcode,
-            i.category,
-            i.unit,
-            i.reorder_milli,
-            i.preferred_supplier_id,
-            COALESCE((SELECT SUM(sm.qty_milli) FROM stock_moves sm WHERE sm.item_id = i.id AND sm.tenant_id = i.tenant_id AND (sm.branch_id IS NOT DISTINCT FROM i.branch_id)), 0)::bigint AS stock_milli
-          FROM items i
-          LEFT JOIN branches b ON b.id = i.branch_id AND b.tenant_id = i.tenant_id
-          WHERE i.tenant_id = ? ${branchClause} AND i.active = true AND i.track_stock = true
-            AND i.reorder_milli > 0
-        )
-        SELECT 
-          s.id AS item_id,
-          s.branch_id,
-          s.branch_name,
-          s.branch_code,
-          s.name,
-          s.sku,
-          s.barcode,
-          s.category,
-          s.unit,
-          s.stock_milli AS current_stock_milli,
-          s.reorder_milli,
-          p.id AS supplier_id,
-          p.name AS supplier_name,
-          p.phone AS supplier_phone,
-          GREATEST(1000, (s.reorder_milli * 2 - s.stock_milli)) AS suggested_order_qty_milli
-        FROM item_stock s
-        LEFT JOIN parties p ON p.id = s.preferred_supplier_id AND p.tenant_id = ? ${supplierBranchFilter}
-        WHERE s.stock_milli <= s.reorder_milli
-        ORDER BY (s.stock_milli - s.reorder_milli) ASC
-        LIMIT 15`,
-        [tenantId, ...branchParams, tenantId, ...supplierBranchParams],
-      ),
+      canStockReport
+        ? ctx.db.query(
+            `WITH item_stock AS (
+              SELECT 
+                i.id,
+                i.branch_id,
+                b.name AS branch_name,
+                b.code AS branch_code,
+                i.name,
+                i.sku,
+                i.barcode,
+                i.category,
+                i.unit,
+                i.reorder_milli,
+                i.preferred_supplier_id,
+                COALESCE((SELECT SUM(sm.qty_milli) FROM stock_moves sm WHERE sm.item_id = i.id AND sm.tenant_id = i.tenant_id AND (sm.branch_id IS NOT DISTINCT FROM i.branch_id)), 0)::bigint AS stock_milli
+              FROM items i
+              LEFT JOIN branches b ON b.id = i.branch_id AND b.tenant_id = i.tenant_id
+              WHERE i.tenant_id = ? ${branchClause} AND i.active = true AND i.track_stock = true
+                AND i.reorder_milli > 0
+            )
+            SELECT 
+              s.id AS item_id,
+              s.branch_id,
+              s.branch_name,
+              s.branch_code,
+              s.name,
+              s.sku,
+              s.barcode,
+              s.category,
+              s.unit,
+              s.stock_milli AS current_stock_milli,
+              s.reorder_milli,
+              p.id AS supplier_id,
+              p.name AS supplier_name,
+              p.phone AS supplier_phone,
+              GREATEST(1000, (s.reorder_milli * 2 - s.stock_milli)) AS suggested_order_qty_milli
+            FROM item_stock s
+            LEFT JOIN parties p ON p.id = s.preferred_supplier_id AND p.tenant_id = ? ${supplierBranchFilter}
+            WHERE s.stock_milli <= s.reorder_milli
+            ORDER BY (s.stock_milli - s.reorder_milli) ASC
+            LIMIT 15`,
+            [tenantId, ...branchParams, tenantId, ...supplierBranchParams],
+          )
+        : Promise.resolve([]),
     ]);
 
     return {
@@ -318,6 +327,11 @@ export function registerInventory(r: Router) {
     const tenantId = ctx.user!.tenantId;
     const scope = await resolveBranchScope(ctx);
     const isAuthorizedForCost = ['owner', 'manager', 'accountant'].includes(ctx.user!.role) || String(ctx.user!.role).toUpperCase() === 'SUPER_ADMIN';
+    let canStockReport = ctx.user?.role === 'developer';
+    if (!canStockReport) {
+      const sub = await getTenantSubscription(ctx.masterDb ?? ctx.db, tenantId).catch(() => null);
+      canStockReport = sub ? checkSubscriptionFeature(sub, 'stock_report').allowed : false;
+    }
     const q = (ctx.query.q ?? '').trim().toLowerCase();
     const category = (ctx.query.category ?? '').trim();
     const status = (ctx.query.status ?? ctx.query.stockStatus ?? 'all').trim().toLowerCase();
@@ -845,8 +859,7 @@ export function registerInventory(r: Router) {
   r.post('/api/inventory/counts', requirePerm('stock.adjust'), async (ctx) => {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
-    const scope = await resolveBranchScope(ctx);
-    const branchId = V.optStr(b.branchId ?? b.branch_id, 'branchId') || scope.branchId;
+    const branchId = await resolveWriteBranchId(ctx, V.optStr(b.branchId ?? b.branch_id, 'branchId'));
     if (!branchId) throw bad('Branch is required for stock count session', 'BRANCH_REQUIRED');
 
     const name = V.str(b.name, 'Session name', { required: true, max: 120 });
@@ -1391,7 +1404,7 @@ export function registerInventory(r: Router) {
   });
 
   // 7. Real-Data Inventory Insights & Risk Intelligence (Phase 3)
-  r.get('/api/inventory/insights', requireFeature('advanced_reports'), requirePerm('stock.view'), async (ctx) => {
+  r.get('/api/inventory/insights', requireFeature('stock_report'), requirePerm('stock.view'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const scope = await resolveBranchScope(ctx);
     const isAuthorizedForCost = ['owner', 'manager', 'accountant'].includes(ctx.user!.role);
@@ -1757,7 +1770,7 @@ export function registerInventory(r: Router) {
   });
 
   // 8. Product Movement Analysis (Fast, Slow, and Non-Moving Products)
-  r.get('/api/inventory/movement-analysis', requireFeature('advanced_reports'), requirePerm('stock.view'), async (ctx) => {
+  r.get('/api/inventory/movement-analysis', requireFeature('stock_report'), requirePerm('stock.view'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const scope = await resolveBranchScope(ctx);
     const isAuthorizedForCost = ['owner', 'manager', 'accountant'].includes(ctx.user!.role);

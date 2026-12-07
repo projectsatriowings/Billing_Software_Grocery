@@ -6,9 +6,14 @@ export type FeatureKey =
   | 'pos'
   | 'items'
   | 'barcode_management'
+  | 'photo_to_excel'
+  | 'phone_scanner'
+  | 'pos_camera'
+  | 'customer_screen'
   | 'wholesale'
   | 'inventory'
   | 'stock_transfer'
+  | 'stock_report'
   | 'purchases'
   | 'suppliers'
   | 'customers'
@@ -22,7 +27,17 @@ export type FeatureKey =
   | 'user_management';
 
 export type PlanCode = 'STANDARD' | 'PRO' | 'PREMIUM' | string;
-export type SubscriptionStatus = 'new' | 'trial' | 'active' | 'expired' | 'suspended' | 'cancelled';
+export type SubscriptionStatus =
+  | 'new'
+  | 'pending_payment'
+  | 'payment_verified'
+  | 'provisioning'
+  | 'provisioning_failed'
+  | 'trial'
+  | 'active'
+  | 'expired'
+  | 'suspended'
+  | 'cancelled';
 export type SubscriptionPaymentStatus = 'pending' | 'paid' | 'failed' | 'refunded' | 'trial' | 'waived';
 export type BillingCycle = 'monthly' | 'yearly' | 'custom';
 
@@ -61,7 +76,35 @@ export const PLAN_FEATURES: PlanFeatureMeta[] = [
     label: 'Barcode Management',
     description: 'Generate barcodes, print single labels, bulk barcode printing, and multi-barcode linking',
     category: 'Inventory',
+    recommendedPlan: 'STANDARD',
+  },
+  {
+    key: 'photo_to_excel',
+    label: 'Photo to Excel (Invoice OCR)',
+    description: 'Convert supplier invoice photos or PDFs into ready-to-import Excel sheets',
+    category: 'Inventory',
+    recommendedPlan: 'PREMIUM',
+  },
+  {
+    key: 'phone_scanner',
+    label: 'Phone as Scanner',
+    description: 'Pair your mobile phone over Wi-Fi/QR to scan barcodes directly into the POS billing cart',
+    category: 'Core',
     recommendedPlan: 'PRO',
+  },
+  {
+    key: 'pos_camera',
+    label: 'POS Camera Scanner',
+    description: 'Scan product barcodes directly using a connected desktop webcam or device camera at POS',
+    category: 'Core',
+    recommendedPlan: 'PREMIUM',
+  },
+  {
+    key: 'customer_screen',
+    label: 'Customer Screen',
+    description: 'Customer-facing secondary display for live cart, UPI QR, and bill summary at POS',
+    category: 'Core',
+    recommendedPlan: 'PREMIUM',
   },
   {
     key: 'wholesale',
@@ -83,6 +126,13 @@ export const PLAN_FEATURES: PlanFeatureMeta[] = [
     description: 'Inter-branch stock transfer dispatch, receipt acceptance, and transit tracking',
     category: 'Inventory',
     recommendedPlan: 'PRO',
+  },
+  {
+    key: 'stock_report',
+    label: 'Stock Report & Movement Insights',
+    description: 'Stockout risk insights, fast/slow/non-moving product movement, and replenishment reports',
+    category: 'Inventory',
+    recommendedPlan: 'PREMIUM',
   },
   {
     key: 'purchases',
@@ -149,10 +199,10 @@ export const PLAN_FEATURES: PlanFeatureMeta[] = [
   },
   {
     key: 'advanced_analytics',
-    label: 'Advanced Analytics',
+    label: 'Sales Analysis & Analytics',
     description: 'Hourly traffic analytics, profit margin breakdown, product performance, and scheduled reports',
     category: 'Growth & Analytics',
-    recommendedPlan: 'PREMIUM',
+    recommendedPlan: 'PRO',
   },
   {
     key: 'user_management',
@@ -214,6 +264,140 @@ export interface SubscriptionHistoryEntry {
   createdAt: string;
 }
 
+export type ProStoreOption = 3 | 5;
+
+export interface PlanLimits {
+  planCode: PlanCode;
+  proStoreOption: ProStoreOption | null;
+  allowBranchCreation: boolean;
+  maxBranches: number | null; // null = unlimited
+  maxManagers: number | null; // null = unlimited
+  maxCountersPerBranch: number | null; // null = per-branch unlimited (or check maxCountersTotal)
+  maxCountersTotal: number | null; // non-null for Standard (3 total user counters), else null
+  maxCashiersPerBranch: number | null; // null = unlimited
+  maxProducts: number | null; // null = unlimited
+}
+
+export type PlanLimitOverrides = {
+  allowBranchCreation?: boolean;
+  maxBranches?: number | null;
+  maxManagers?: number | null;
+  maxCountersPerBranch?: number | null;
+  maxCountersTotal?: number | null;
+  maxCashiersPerBranch?: number | null;
+  maxProducts?: number | null;
+};
+
+const LIMIT_OVERRIDE_NUM_KEYS = [
+  'maxBranches',
+  'maxManagers',
+  'maxCountersPerBranch',
+  'maxCountersTotal',
+  'maxCashiersPerBranch',
+  'maxProducts',
+] as const;
+
+export function normalizeLimitOverrides(raw: unknown): PlanLimitOverrides {
+  const out: PlanLimitOverrides = {};
+  let obj: Record<string, unknown> | null = null;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  } else if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') obj = parsed;
+    } catch {}
+  }
+  if (!obj) return out;
+  if (typeof obj.allowBranchCreation === 'boolean') {
+    out.allowBranchCreation = obj.allowBranchCreation;
+  }
+  for (const key of LIMIT_OVERRIDE_NUM_KEYS) {
+    const val = obj[key];
+    if (val === null) {
+      out[key] = null;
+    } else if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      out[key] = Math.floor(val);
+    }
+  }
+  return out;
+}
+
+export function mergePlanLimits(base: PlanLimits, overrides?: PlanLimitOverrides | null): PlanLimits {
+  if (!overrides || typeof overrides !== 'object') return base;
+  const allowBranchCreation =
+    overrides.allowBranchCreation !== undefined ? overrides.allowBranchCreation : base.allowBranchCreation;
+  const maxBranches =
+    overrides.maxBranches !== undefined
+      ? overrides.maxBranches
+      : !allowBranchCreation
+      ? 1
+      : base.maxBranches;
+  return {
+    ...base,
+    allowBranchCreation,
+    maxBranches,
+    maxManagers: overrides.maxManagers !== undefined ? overrides.maxManagers : (!allowBranchCreation ? 0 : base.maxManagers),
+    maxCountersPerBranch:
+      overrides.maxCountersPerBranch !== undefined ? overrides.maxCountersPerBranch : base.maxCountersPerBranch,
+    maxCountersTotal:
+      overrides.maxCountersTotal !== undefined ? overrides.maxCountersTotal : base.maxCountersTotal,
+    maxCashiersPerBranch:
+      overrides.maxCashiersPerBranch !== undefined ? overrides.maxCashiersPerBranch : base.maxCashiersPerBranch,
+    maxProducts: overrides.maxProducts !== undefined ? overrides.maxProducts : base.maxProducts,
+  };
+}
+
+export function normalizeProStoreOption(raw: unknown): ProStoreOption {
+  const num = Number(raw);
+  return num === 5 ? 5 : 3;
+}
+
+export function getPlanLimits(
+  planCode: string | null | undefined,
+  proStoreOption?: unknown
+): PlanLimits {
+  const code = String(planCode || 'STANDARD').toUpperCase();
+  if (code === 'PREMIUM') {
+    return {
+      planCode: 'PREMIUM',
+      proStoreOption: null,
+      allowBranchCreation: true,
+      maxBranches: null,
+      maxManagers: null,
+      maxCountersPerBranch: null,
+      maxCountersTotal: null,
+      maxCashiersPerBranch: null,
+      maxProducts: null,
+    };
+  }
+  if (code === 'PRO') {
+    const stores = normalizeProStoreOption(proStoreOption);
+    return {
+      planCode: 'PRO',
+      proStoreOption: stores,
+      allowBranchCreation: true,
+      maxBranches: stores,
+      maxManagers: stores,
+      maxCountersPerBranch: stores === 5 ? 7 : 5,
+      maxCountersTotal: null,
+      maxCashiersPerBranch: 5,
+      maxProducts: 15000,
+    };
+  }
+  return {
+    planCode: 'STANDARD',
+    proStoreOption: null,
+    allowBranchCreation: false,
+    maxBranches: 1,
+    maxManagers: 0,
+    maxCountersPerBranch: 3,
+    maxCountersTotal: 3,
+    maxCashiersPerBranch: null,
+    maxProducts: 3000,
+  };
+}
+
 export interface TenantSubscriptionInfo {
   id: string;
   tenantId: string;
@@ -226,6 +410,8 @@ export interface TenantSubscriptionInfo {
   planId: string;
   planCode: PlanCode;
   planName: string;
+  proStoreOption?: ProStoreOption | null;
+  limits?: PlanLimits;
   planDescription?: string;
   planActive: boolean;
   monthlyPriceMinor: number;
@@ -247,7 +433,20 @@ export interface TenantSubscriptionInfo {
   notes?: string | null;
   planFeatures: PlanFeatureMap;
   moduleOverrides?: Partial<PlanFeatureMap>;
+  limitOverrides?: PlanLimitOverrides;
   effectiveFeatures: PlanFeatureMap;
+  provisioningStatus?: string | null;
+  databaseName?: string | null;
+  databaseProvisioned?: boolean;
+  hasPendingUpgrade?: boolean;
+  requestedPlanId?: string | null;
+  requestedPlanCode?: PlanCode | null;
+  requestedPlanName?: string | null;
+  requestedProStoreOption?: ProStoreOption | null;
+  requestedBillingCycle?: BillingCycle | null;
+  requestedPaymentRef?: string | null;
+  requestedAt?: string | null;
+  requestNotes?: string | null;
   history?: SubscriptionHistoryEntry[];
 }
 
@@ -256,10 +455,15 @@ export const DEFAULT_PLAN_FEATURES_BY_CODE: Record<'STANDARD' | 'PRO' | 'PREMIUM
     dashboard: true,
     pos: true,
     items: true,
-    barcode_management: false,
+    barcode_management: true,
+    photo_to_excel: false,
+    phone_scanner: false,
+    pos_camera: false,
+    customer_screen: false,
     wholesale: false,
     inventory: true,
     stock_transfer: false,
+    stock_report: false,
     purchases: true,
     suppliers: true,
     customers: true,
@@ -277,9 +481,14 @@ export const DEFAULT_PLAN_FEATURES_BY_CODE: Record<'STANDARD' | 'PRO' | 'PREMIUM
     pos: true,
     items: true,
     barcode_management: true,
+    photo_to_excel: false,
+    phone_scanner: true,
+    pos_camera: false,
+    customer_screen: false,
     wholesale: true,
     inventory: true,
     stock_transfer: true,
+    stock_report: false,
     purchases: true,
     suppliers: true,
     customers: true,
@@ -289,7 +498,7 @@ export const DEFAULT_PLAN_FEATURES_BY_CODE: Record<'STANDARD' | 'PRO' | 'PREMIUM
     promotions: true,
     loyalty: false,
     advanced_reports: true,
-    advanced_analytics: false,
+    advanced_analytics: true,
     user_management: true,
   },
   PREMIUM: {
@@ -297,9 +506,14 @@ export const DEFAULT_PLAN_FEATURES_BY_CODE: Record<'STANDARD' | 'PRO' | 'PREMIUM
     pos: true,
     items: true,
     barcode_management: true,
+    photo_to_excel: true,
+    phone_scanner: true,
+    pos_camera: true,
+    customer_screen: false,
     wholesale: true,
     inventory: true,
     stock_transfer: true,
+    stock_report: true,
     purchases: true,
     suppliers: true,
     customers: true,
@@ -353,13 +567,16 @@ export const MODULE_TO_FEATURE: Record<string, FeatureKey> = {
   'day-closing': 'pos',
   notifications: 'dashboard',
   wholesale: 'wholesale',
+  'wholesale.billing': 'wholesale',
+  'wholesale.invoices': 'wholesale',
+  'wholesale.sales_analysis': 'wholesale',
   items: 'items',
   categories: 'items',
   inventory: 'inventory',
   'inventory.adjustment': 'inventory',
   'inventory.levels': 'inventory',
   'inventory.transfers': 'stock_transfer',
-  'inventory.reports': 'advanced_reports',
+  'inventory.reports': 'stock_report',
   'sales-analysis': 'advanced_analytics',
   promotions: 'promotions',
   customers: 'customers',
@@ -388,12 +605,14 @@ export const TAB_TO_FEATURE: Record<string, FeatureKey> = {
   shifts: 'pos',
   'recent-bills': 'pos',
   wholesale: 'wholesale',
+  'wholesale-invoices': 'wholesale',
+  'wholesale-sales-analysis': 'wholesale',
   notifications: 'dashboard',
   items: 'items',
   categories: 'items',
   inventory: 'inventory',
   'stock-transfer': 'stock_transfer',
-  'product-movement': 'advanced_reports',
+  'product-movement': 'stock_report',
   'sales-analysis': 'advanced_analytics',
   promotions: 'promotions',
   customers: 'customers',
@@ -450,11 +669,21 @@ export function checkSubscriptionFeature(
     };
   }
 
-  if (subscription.effectiveStatus === 'new') {
+  if (
+    subscription.effectiveStatus === 'new' ||
+    subscription.effectiveStatus === 'pending_payment' ||
+    subscription.effectiveStatus === 'payment_verified' ||
+    subscription.effectiveStatus === 'provisioning' ||
+    subscription.effectiveStatus === 'provisioning_failed'
+  ) {
+    const statusMsg =
+      subscription.effectiveStatus === 'provisioning_failed'
+        ? `Your payment is verified, but workspace database provisioning encountered an issue. Please retry provisioning or contact support.`
+        : `Your ${subscription.planName} plan is registered and will be activated within a few hours to 1 day. Once activated, ${meta.label} and all included features will unlock automatically.`;
     return {
       allowed: false,
       reason: 'PAYMENT_PENDING',
-      message: `Your account is registered with the ${subscription.planName} plan pending payment confirmation (${subscription.paymentStatus}). Paid features including ${meta.label} will unlock once payment is marked Paid and activated.`,
+      message: statusMsg,
       featureKey,
       featureLabel: meta.label,
       recommendedPlan: meta.recommendedPlan,
@@ -476,7 +705,7 @@ export function checkSubscriptionFeature(
     return {
       allowed: false,
       reason: 'EXPIRED',
-      message: `Your ${subscription.planName} subscription expired on ${new Date(subscription.expiryDate).toLocaleDateString('en-IN')}. Renew your plan to continue using ${meta.label}. All your business data is safely preserved.`,
+      message: `Your ${subscription.planName} plan expired on ${new Date(subscription.expiryDate).toLocaleDateString('en-IN')}. Please renew the plan or upgrade to continue using ${meta.label}. All your business data is safely preserved.`,
       featureKey,
       featureLabel: meta.label,
       recommendedPlan: meta.recommendedPlan,
@@ -515,6 +744,17 @@ export function checkSubscriptionFeature(
     featureLabel: meta.label,
     recommendedPlan: meta.recommendedPlan,
   };
+}
+
+export function getSubscriptionLimits(
+  subscription: TenantSubscriptionInfo | null | undefined
+): PlanLimits {
+  if (!subscription) {
+    return getPlanLimits('STANDARD', null);
+  }
+  if (subscription.limits) return subscription.limits;
+  const base = getPlanLimits(subscription.planCode, subscription.proStoreOption);
+  return mergePlanLimits(base, subscription.limitOverrides);
 }
 
 export function isModuleAllowedBySubscription(

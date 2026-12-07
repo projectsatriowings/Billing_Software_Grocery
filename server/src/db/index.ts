@@ -1,4 +1,4 @@
-import { MIGRATIONS } from './schema.ts';
+import { MIGRATIONS, TENANT_CUSTOM_MIGRATIONS, type Migration } from './schema.ts';
 
 /**
  * Thin database layer. All SQL in this project is plain PostgreSQL written with `?` placeholders.
@@ -143,8 +143,15 @@ function normalizeRow(row: any): any {
   return row;
 }
 
+export interface ConnectPgOptions {
+  max?: number;
+  idleTimeoutMillis?: number;
+  connectionTimeoutMillis?: number;
+  warmPing?: boolean;
+}
+
 /** Real driver: the `pg` package (works with Neon's pooled or direct connection string). */
-export async function connectPg(url: string): Promise<DB> {
+export async function connectPg(url: string, opts: ConnectPgOptions = {}): Promise<DB> {
   const modName = 'pg'; // dynamic so the project still starts (with a clear message) when pg is not installed
   let pg: any;
   try {
@@ -160,22 +167,25 @@ export async function connectPg(url: string): Promise<DB> {
   }
   // Opening a new connection to the hosted database costs ~2 s (TLS + auth over a long distance),
   // so connections are kept open for 10 minutes instead of being dropped after 10 s of quiet.
+  const idleTimeoutMillis = opts.idleTimeoutMillis ?? Number(process.env.DB_IDLE_TIMEOUT_MS ?? 600_000);
   const pool = new pg.Pool({
     connectionString: connUrl,
-    max: Number(process.env.DB_POOL_MAX ?? 20),
-    idleTimeoutMillis: Number(process.env.DB_IDLE_TIMEOUT_MS ?? 600_000),
-    connectionTimeoutMillis: 20_000,
+    max: opts.max ?? Number(process.env.DB_POOL_MAX ?? 20),
+    idleTimeoutMillis,
+    connectionTimeoutMillis: opts.connectionTimeoutMillis ?? 20_000,
     keepAlive: true,
     keepAliveInitialDelayMillis: 10_000,
   });
   // While the app is in use, ping the database every 45 s so the pooled connection (and a
   // scale-to-zero database) stays warm. Stops pinging after 10 minutes without any query.
   let lastActivity = Date.now();
-  const warmTimer = setInterval(() => {
-    if (Date.now() - lastActivity > 600_000) return;
-    pool.query('SELECT 1').catch(() => {});
-  }, 45_000);
-  warmTimer.unref?.();
+  const warmTimer = opts.warmPing === false
+    ? null
+    : setInterval(() => {
+        if (Date.now() - lastActivity > 600_000) return;
+        pool.query('SELECT 1').catch(() => {});
+      }, 45_000);
+  warmTimer?.unref?.();
   pool.on('error', (e: Error) => {
     console.warn(JSON.stringify({ level: 'warn', msg: 'pg pool error (handled)', error: e.message }));
   });
@@ -196,33 +206,40 @@ export async function connectPg(url: string): Promise<DB> {
         release: () => client.release(),
       };
     },
-    end: () => { clearInterval(warmTimer); return pool.end(); },
+    end: () => { if (warmTimer) clearInterval(warmTimer); return pool.end(); },
   };
   return createDB(raw, 'pg');
 }
 
-export async function connectDb(): Promise<DB> {
+export async function connectDb(overrideUrl?: string, opts?: ConnectPgOptions): Promise<DB> {
   const driver = process.env.DB_DRIVER ?? 'pg';
-  const url = process.env.DATABASE_URL;
+  const url = overrideUrl ?? process.env.MASTER_DATABASE_URL ?? process.env.DATABASE_URL;
   if (!url) throw new Error('DATABASE_URL is not set. Copy .env.example to .env and paste your Neon connection string.');
   if (driver === 'wire') {
     const { connectWire } = await import('./wire.ts');
     return connectWire(url);
   }
-  return connectPg(url);
+  return connectPg(url, opts);
 }
 
 /** Apply pending schema migrations (safe to run on every start; serialised with an advisory lock). */
-export async function migrate(db: DB): Promise<number[]> {
+export async function migrate(
+  db: DB,
+  opts?: { tenantId?: string; extraMigrations?: Migration[] }
+): Promise<number[]> {
   await db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
   const applied: number[] = [];
+  const tenantSpecific = opts?.tenantId ? (TENANT_CUSTOM_MIGRATIONS[opts.tenantId] || []) : [];
+  const allMigrations = [...MIGRATIONS, ...tenantSpecific, ...(opts?.extraMigrations || [])];
+
   await db.tx(async (q) => {
     await q.exec('SELECT pg_advisory_xact_lock(727274)');
     const done = new Set((await q.query<{ version: number }>('SELECT version FROM schema_migrations')).map((r) => r.version));
-    for (const m of MIGRATIONS) {
+    for (const m of allMigrations) {
       if (done.has(m.version)) continue;
       for (const stmt of m.statements) await q.exec(stmt);
       await q.exec('INSERT INTO schema_migrations(version) VALUES (?)', [m.version]);
+      done.add(m.version);
       applied.push(m.version);
     }
   });

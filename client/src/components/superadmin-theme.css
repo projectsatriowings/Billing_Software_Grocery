@@ -1356,16 +1356,7 @@ body.theme-super-admin .app-sidebar.icon-only .sidebar-action-row-btn:hover:not(
   color: #FFFFFF !important;
 }
 
-/* Tooltips in collapsed sidebar (Super Admin) */
-.theme-super-admin .app-sidebar.icon-only .sidebar-action-row-btn[title]:hover::after,
-body.theme-super-admin .app-sidebar.icon-only .sidebar-action-row-btn[title]:hover::after,
-.theme-super-admin .app-sidebar.icon-only .sidebar-nav-item[title]:hover::after,
-body.theme-super-admin .app-sidebar.icon-only .sidebar-nav-item[title]:hover::after {
-  background: #352638 !important;
-  color: #FFFFFF !important;
-  border: 1px solid rgba(216, 203, 216, 0.3) !important;
-  box-shadow: 0 8px 24px rgba(73, 54, 74, 0.45) !important;
-}
+/* Collapsed sidebar tooltips handled cleanly via Portal <Tooltip> */
 
 .theme-super-admin .settings-profile-tab.active,
 body.theme-super-admin .settings-profile-tab.active {

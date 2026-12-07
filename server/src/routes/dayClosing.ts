@@ -1,10 +1,39 @@
 import { requirePerm, requireUser } from '../auth.ts';
-import { bad, notFound, forbidden, HtmlResponse, FileResponse, V, type Router } from '../http.ts';
+import { bad, notFound, forbidden, HtmlResponse, FileResponse, V, type Ctx, type Router } from '../http.ts';
 import { newId, verifyPassword } from '../security.ts';
 import { j, runWithParallelReads, type Queryable } from '../db/index.ts';
 import { audit } from '../audit.ts';
 import { fmtMoney } from '../../../shared/money.ts';
-import { resolveBranchScope } from '../branchScope.ts';
+import { isMultiBranchEnabled, resolveBranchScope, resolveWriteBranchId } from '../branchScope.ts';
+
+async function resolveDayClosingBranch(ctx: Ctx, rawInput?: unknown): Promise<{ branchId: string; branchCode: string; multiBranch: boolean }> {
+  const tenantId = ctx.user!.tenantId;
+  const multiBranch = await isMultiBranchEnabled(ctx);
+  const scope = await resolveBranchScope(ctx);
+  const rawStr = rawInput != null ? String(rawInput).trim() : '';
+  const candidate = rawStr && !['all', 'undefined', 'null'].includes(rawStr.toLowerCase())
+    ? rawStr
+    : (scope.branchId || '');
+
+  if (candidate) {
+    const br = await ctx.db.one<any>(
+      `SELECT id, code FROM branches
+       WHERE tenant_id = ? AND (id = ? OR UPPER(code) = UPPER(?)) AND (deleted_at IS NULL OR active = true)
+       LIMIT 1`,
+      [tenantId, candidate, candidate],
+    );
+    if (br?.id) {
+      return { branchId: br.id, branchCode: br.code || candidate, multiBranch };
+    }
+  }
+
+  const fallbackId = await resolveWriteBranchId(ctx, candidate);
+  if (fallbackId) {
+    const br = await ctx.db.one<any>('SELECT id, code FROM branches WHERE id = ? AND tenant_id = ? LIMIT 1', [fallbackId, tenantId]);
+    return { branchId: fallbackId, branchCode: br?.code || 'MAIN', multiBranch };
+  }
+  return { branchId: candidate || 'MAIN', branchCode: 'MAIN', multiBranch };
+}
 
 // Helper for safe growth percentage calculation (handles 0 gracefully without NaN/Infinity)
 function calcGrowth(current: number, previous: number): number {
@@ -770,20 +799,10 @@ export function registerDayClosing(r: Router) {
   // --------------------------------------------------------------------------
   r.get('/api/day-closing/preview', requireUser, async (ctx) => {
     const tenantId = ctx.user!.tenantId;
-    const scope = await resolveBranchScope(ctx);
     const todayStr = new Date().toISOString().slice(0, 10);
     const bdate = String(ctx.query.bdate || todayStr).trim();
-    const rawBranch = String(ctx.query.branchId || ctx.query.branch || (scope.branchId ?? 'MAIN')).trim();
-
-    // Resolve canonical branch ID and Code
-    const branchRecord = await ctx.db.one<any>(
-      `SELECT id, code, name FROM branches
-       WHERE tenant_id = ? AND (id = ? OR UPPER(code) = UPPER(?)) AND (deleted_at IS NULL OR active = true)
-       LIMIT 1`,
-      [tenantId, rawBranch, rawBranch],
-    );
-    const branchId = branchRecord?.id || scope.branchId || rawBranch;
-    const branchCode = branchRecord?.code || rawBranch;
+    const { branchId, branchCode } = await resolveDayClosingBranch(ctx, ctx.query.branchId || ctx.query.branch);
+    const rawBranch = branchId;
 
     // Everything below only reads, and its ~25 queries do not depend on each other, so they are
     // sent to the database together instead of one by one (see runWithParallelReads).
@@ -1351,14 +1370,163 @@ export function registerDayClosing(r: Router) {
   });
 
   // --------------------------------------------------------------------------
+  // 1a. Closed Business Dates list for Late Sale Entry (Compact for Calendar)
+  // --------------------------------------------------------------------------
+  r.get('/api/day-closing/closed-dates', requireUser, async (ctx) => {
+    const tenantId = ctx.user!.tenantId;
+    const rawBranch = String(ctx.query.branchId || ctx.query.branch || '').trim();
+    const { branchId, branchCode } = await resolveDayClosingBranch(ctx, rawBranch);
+
+    const rows = await ctx.db.query<any>(
+      `SELECT dc.id, dc.bdate, dc.branch_id, dc.status, dc.closed_at, dc.created_at,
+              dc.gross_sales_minor, dc.net_sales_minor, dc.invoices_count, dc.actual_cash_minor,
+              u.name AS closed_by_name,
+              COALESCE((
+                SELECT COUNT(*)::int FROM invoices i
+                WHERE i.tenant_id = dc.tenant_id AND (i.branch_id = dc.branch_id OR i.branch_id = ? OR i.branch_id = ?)
+                  AND i.bdate = dc.bdate AND i.status = 'posted' AND i.kind = 'sale'
+                  AND (i.is_late_sale = TRUE OR i.created_at > dc.created_at)
+              ), 0) AS late_sales_count,
+              COALESCE((
+                SELECT SUM(i.total_minor)::bigint FROM invoices i
+                WHERE i.tenant_id = dc.tenant_id AND (i.branch_id = dc.branch_id OR i.branch_id = ? OR i.branch_id = ?)
+                  AND i.bdate = dc.bdate AND i.status = 'posted' AND i.kind = 'sale'
+                  AND (i.is_late_sale = TRUE OR i.created_at > dc.created_at)
+              ), 0) AS late_sales_total_minor
+       FROM day_closings dc
+       LEFT JOIN users u ON u.id = dc.closed_by
+       WHERE dc.tenant_id = ? AND (dc.branch_id = ? OR dc.branch_id = ? OR dc.branch_id = ?)
+         AND dc.status IN ('closed', 'approved', 'submitted')
+       ORDER BY dc.bdate DESC, dc.created_at DESC
+       LIMIT 365`,
+      [branchId, branchCode, branchId, branchCode, tenantId, branchId, branchCode, rawBranch || branchId],
+    );
+
+    const dateMap = new Map<string, any>();
+    for (const row of rows) {
+      if (!dateMap.has(row.bdate)) {
+        dateMap.set(row.bdate, {
+          bdate: row.bdate,
+          branchId: row.branchId ?? row.branch_id ?? branchId,
+          dayClosingId: row.id,
+          status: row.status,
+          closedAt: row.closedAt || row.closed_at || row.createdAt || row.created_at,
+          closedByName: row.closedByName || row.closed_by_name || 'Staff',
+          originalSalesTotalMinor: Number(row.grossSalesMinor ?? row.gross_sales_minor ?? 0),
+          originalNetSalesMinor: Number(row.netSalesMinor ?? row.net_sales_minor ?? 0),
+          originalCashMinor: Number(row.actualCashMinor ?? row.actual_cash_minor ?? 0),
+          invoicesCount: Number(row.invoicesCount ?? row.invoices_count ?? 0),
+          lateSalesCount: Number(row.lateSalesCount ?? row.late_sales_count ?? 0),
+          lateSalesTotalMinor: Number(row.lateSalesTotalMinor ?? row.late_sales_total_minor ?? 0),
+        });
+      }
+    }
+
+    return {
+      success: true,
+      closedDates: Array.from(dateMap.values()),
+    };
+  });
+
+  // --------------------------------------------------------------------------
+  // 1a-detail. Detailed Day Close information for a single selected business date
+  // --------------------------------------------------------------------------
+  r.get('/api/day-closing/closed-date-detail', requireUser, async (ctx) => {
+    const tenantId = ctx.user!.tenantId;
+    const rawBranch = String(ctx.query.branchId || ctx.query.branch || '').trim();
+    const bdate = String(ctx.query.bdate || '').trim();
+
+    if (!bdate) {
+      throw bad('bdate query parameter is required');
+    }
+
+    const { branchId, branchCode } = await resolveDayClosingBranch(ctx, rawBranch);
+
+    const dc = await ctx.db.one<any>(
+      `SELECT dc.*, u.name AS closed_by_name
+       FROM day_closings dc
+       LEFT JOIN users u ON u.id = dc.closed_by
+       WHERE dc.tenant_id = ? AND dc.bdate = ? AND (dc.branch_id = ? OR dc.branch_id = ? OR dc.branch_id = ?)
+         AND dc.status IN ('closed', 'approved', 'submitted')
+       ORDER BY dc.created_at DESC
+       LIMIT 1`,
+      [tenantId, bdate, branchId, branchCode, rawBranch || branchId],
+    );
+
+    if (!dc) {
+      return { detail: null };
+    }
+
+    const dcCreatedAt = dc.createdAt ?? dc.created_at;
+    const lateRow = await ctx.db.one<any>(
+      `SELECT COUNT(*)::int AS count, COALESCE(SUM(total_minor), 0)::bigint AS total_minor
+       FROM invoices
+       WHERE tenant_id = ? AND (branch_id = ? OR branch_id = ?)
+         AND bdate = ? AND status = 'posted' AND kind = 'sale'
+         AND (is_late_sale = TRUE OR created_at > ?)`,
+      [tenantId, branchId, branchCode, bdate, dcCreatedAt],
+    );
+
+    let upiSalesMinor = 0;
+    try {
+      const rawSummary = dc.collectionsSummary ?? dc.collections_summary;
+      const summary = typeof rawSummary === 'string'
+        ? JSON.parse(rawSummary)
+        : (rawSummary || {});
+      if (typeof summary.upi === 'number') {
+        upiSalesMinor = summary.upi;
+      } else if (typeof summary.UPI === 'number') {
+        upiSalesMinor = summary.UPI;
+      }
+    } catch { }
+
+    if (upiSalesMinor === 0) {
+      const upiRow = await ctx.db.one<any>(
+        `SELECT COALESCE(SUM(p.amount_minor), 0)::bigint AS upi_total
+         FROM payments p
+         JOIN invoices i ON i.id = p.invoice_id
+         WHERE i.tenant_id = ? AND i.bdate = ? AND (i.branch_id = ? OR i.branch_id = ?)
+           AND LOWER(p.method) = 'upi' AND (i.is_late_sale IS NOT TRUE AND i.created_at <= ?)`,
+        [tenantId, bdate, branchId, branchCode, dcCreatedAt],
+      );
+      upiSalesMinor = Number(upiRow?.upiTotal ?? upiRow?.upi_total ?? 0);
+    }
+
+    const grossSalesMinor = Number(dc.grossSalesMinor ?? dc.gross_sales_minor ?? 0);
+    const lateSalesCount = Number(lateRow?.count || 0);
+    const lateSalesTotalMinor = Number(lateRow?.totalMinor ?? lateRow?.total_minor ?? 0);
+
+    const detail = {
+      bdate: dc.bdate,
+      dayClosingId: dc.id,
+      status: dc.status,
+      closedAt: dc.closedAt || dc.closed_at || dcCreatedAt,
+      closedByName: dc.closedByName || dc.closed_by_name || 'Staff',
+      originalSalesTotalMinor: grossSalesMinor,
+      originalNetSalesMinor: Number(dc.netSalesMinor ?? dc.net_sales_minor ?? 0),
+      originalCashMinor: Number(dc.actualCashMinor ?? dc.actual_cash_minor ?? 0),
+      invoicesCount: Number(dc.invoicesCount ?? dc.invoices_count ?? 0),
+      cashSalesMinor: Number(dc.cashSalesMinor ?? dc.cash_sales_minor ?? 0),
+      upiSalesMinor,
+      cashExpensesMinor: Number(dc.cashExpensesMinor ?? dc.cash_expenses_minor ?? 0),
+      expectedCashMinor: Number(dc.expectedCashMinor ?? dc.expected_cash_minor ?? 0),
+      actualCashMinor: Number(dc.actualCashMinor ?? dc.actual_cash_minor ?? 0),
+      lateSalesCount,
+      lateSalesTotalMinor,
+      revisedSalesTotalMinor: grossSalesMinor + lateSalesTotalMinor,
+    };
+
+    return { detail };
+  });
+
+  // --------------------------------------------------------------------------
   // 1b. Smart Closing Audit & Detector endpoint
   // --------------------------------------------------------------------------
   r.get('/api/day-closing/audit', requireUser, async (ctx) => {
     const tenantId = ctx.user!.tenantId;
-    const scope = await resolveBranchScope(ctx);
     const todayStr = new Date().toISOString().slice(0, 10);
     const bdate = String(ctx.query.bdate || ctx.query.date || todayStr).trim();
-    const branchId = (!scope.isSuperAdminAll && scope.branchId) ? scope.branchId : String(ctx.query.branchId || 'MAIN').trim();
+    const { branchId } = await resolveDayClosingBranch(ctx, ctx.query.branchId || ctx.query.branch);
     const shiftId = ctx.query.shiftId ? String(ctx.query.shiftId).trim() : null;
     const userRole = String(ctx.user!.role || '').toUpperCase();
     const isCashier = userRole === 'CASHIER' || userRole === 'COUNTER';
@@ -1960,10 +2128,13 @@ export function registerDayClosing(r: Router) {
   // --------------------------------------------------------------------------
   r.get('/api/day-closing/comparison', requireUser, async (ctx) => {
     const tenantId = ctx.user!.tenantId;
+    const multiBranch = await isMultiBranchEnabled(ctx);
     const scope = await resolveBranchScope(ctx);
     const todayStr = new Date().toISOString().slice(0, 10);
     const currentDate = String(ctx.query.date || todayStr).trim();
-    const rawBranchId = (!scope.isSuperAdminAll && scope.branchId) ? scope.branchId : String(ctx.query.branchId || 'MAIN').trim();
+    const rawBranchId = !multiBranch
+      ? 'all'
+      : ((!scope.isSuperAdminAll && scope.branchId) ? scope.branchId : String(ctx.query.branchId || 'all').trim());
     const branchIds = await getBranchIds(ctx.db, tenantId, rawBranchId);
     const branchFilter = (branchIds && branchIds.length > 0) ? ` AND branch_id IN (${branchIds.map(() => '?').join(',')})` : '';
     const branchParams = (branchIds && branchIds.length > 0) ? branchIds : [];
@@ -2136,11 +2307,14 @@ export function registerDayClosing(r: Router) {
   // --------------------------------------------------------------------------
   r.get('/api/day-closing/analytics', requireUser, async (ctx) => {
     const tenantId = ctx.user!.tenantId;
+    const multiBranch = await isMultiBranchEnabled(ctx);
     const scope = await resolveBranchScope(ctx);
     const todayStr = new Date().toISOString().slice(0, 10);
     const startDate = String(ctx.query.startDate || todayStr).trim();
     const endDate = String(ctx.query.endDate || todayStr).trim();
-    const targetBranch = (!scope.isSuperAdminAll && scope.branchId) ? scope.branchId : (ctx.query.branchId ? String(ctx.query.branchId).trim() : 'all');
+    const targetBranch = !multiBranch
+      ? 'all'
+      : ((!scope.isSuperAdminAll && scope.branchId) ? scope.branchId : (ctx.query.branchId ? String(ctx.query.branchId).trim() : 'all'));
     const branchIds = await getBranchIds(ctx.db, tenantId, targetBranch);
     const comparisonMode = String(ctx.query.comparisonMode || 'previous_period'); // 'previous_period' | 'same_period_last_year' | 'none'
 
@@ -2363,11 +2537,14 @@ export function registerDayClosing(r: Router) {
   // --------------------------------------------------------------------------
   r.get('/api/day-closing/product-profitability', requireUser, async (ctx) => {
     const tenantId = ctx.user!.tenantId;
+    const multiBranch = await isMultiBranchEnabled(ctx);
     const scope = await resolveBranchScope(ctx);
     const todayStr = new Date().toISOString().slice(0, 10);
     const startDate = String(ctx.query.startDate || todayStr).trim();
     const endDate = String(ctx.query.endDate || todayStr).trim();
-    const branchId = (!scope.isSuperAdminAll && scope.branchId) ? scope.branchId : (ctx.query.branchId ? String(ctx.query.branchId).trim() : 'all');
+    const branchId = !multiBranch
+      ? 'all'
+      : ((!scope.isSuperAdminAll && scope.branchId) ? scope.branchId : (ctx.query.branchId ? String(ctx.query.branchId).trim() : 'all'));
     const filter = String(ctx.query.filter || 'all').trim(); // 'all' | 'top_selling' | 'highest_revenue' | 'highest_profit' | 'lowest_profit' | 'loss_making' | 'most_returned'
 
     const branchFilter = (branchId && branchId !== 'all') ? ' AND i.branch_id = ?' : '';
@@ -2475,8 +2652,17 @@ export function registerDayClosing(r: Router) {
   // --------------------------------------------------------------------------
   r.get('/api/day-closing/counter-sales', requireUser, async (ctx) => {
     const tenantId = ctx.user!.tenantId;
+    const multiBranch = await isMultiBranchEnabled(ctx);
     const scope = await resolveBranchScope(ctx);
-    const branchId = (!scope.isSuperAdminAll && scope.branchId) ? scope.branchId : String(ctx.query.branchId || 'MAIN').trim();
+    const requestedBranch = (!scope.isSuperAdminAll && scope.branchId)
+      ? scope.branchId
+      : (ctx.query.branchId ? String(ctx.query.branchId).trim() : '');
+    const branchIds = (!multiBranch || !requestedBranch || requestedBranch.toLowerCase() === 'all')
+      ? null
+      : await getBranchIds(ctx.db, tenantId, requestedBranch);
+    const invBranchFilter = (branchIds && branchIds.length > 0) ? ` AND i.branch_id IN (${branchIds.map(() => '?').join(',')})` : '';
+    const invBranchParams = (branchIds && branchIds.length > 0) ? branchIds : [];
+    const payBranchFilter = (branchIds && branchIds.length > 0) ? ` AND (p.invoice_id IS NULL OR i.branch_id IS NULL OR i.branch_id IN (${branchIds.map(() => '?').join(',')}))` : '';
     const todayStr = new Date().toISOString().slice(0, 10);
     const date = String(ctx.query.date || ctx.query.bdate || todayStr).trim();
     const startDate = (ctx.query.startDate as string) || date;
@@ -2499,7 +2685,7 @@ export function registerDayClosing(r: Router) {
         COALESCE(SUM(CASE WHEN i.status = 'posted' AND i.total_minor > i.paid_minor THEN (i.total_minor - i.paid_minor) ELSE 0 END), 0)::bigint AS credit_sales_minor
        FROM invoices i
        LEFT JOIN counters c ON (c.id = i.counter_id OR c.code = i.counter) AND c.tenant_id = i.tenant_id
-       WHERE i.tenant_id = ? AND i.branch_id = ? AND i.bdate >= ? AND i.bdate <= ?
+       WHERE i.tenant_id = ? ${invBranchFilter} AND i.bdate >= ? AND i.bdate <= ?
          AND i.status = 'posted'
        GROUP BY
         COALESCE(NULLIF(i.counter_id, ''), NULLIF(i.counter, ''), 'UNASSIGNED'),
@@ -2507,7 +2693,7 @@ export function registerDayClosing(r: Router) {
         COALESCE(NULLIF(i.counter_name_snapshot, ''), c.name, i.counter, 'Unassigned Counter'),
         COALESCE(c.code, i.counter, 'UNASSIGNED')
        ORDER BY counter_code ASC`,
-      [tenantId, branchId, startDate, endDate],
+      [tenantId, ...invBranchParams, startDate, endDate],
     );
 
     // 1b. Invoices breakdown by counter AND cashier
@@ -2525,7 +2711,7 @@ export function registerDayClosing(r: Router) {
         COALESCE(SUM(CASE WHEN i.status = 'posted' AND i.total_minor > i.paid_minor THEN (i.total_minor - i.paid_minor) ELSE 0 END), 0)::bigint AS credit_sales_minor
        FROM invoices i
        LEFT JOIN users u ON u.id = i.created_by AND u.tenant_id = i.tenant_id
-       WHERE i.tenant_id = ? AND i.branch_id = ? AND i.bdate >= ? AND i.bdate <= ?
+       WHERE i.tenant_id = ? ${invBranchFilter} AND i.bdate >= ? AND i.bdate <= ?
          AND i.status = 'posted'
        GROUP BY
         COALESCE(NULLIF(i.counter_id, ''), NULLIF(i.counter, ''), 'UNASSIGNED'),
@@ -2533,7 +2719,7 @@ export function registerDayClosing(r: Router) {
         COALESCE(u.name, 'Unassigned Cashier'),
         COALESCE(u.role, 'CASHIER')
        ORDER BY counter_key ASC, cashier_name ASC`,
-      [tenantId, branchId, startDate, endDate],
+      [tenantId, ...invBranchParams, startDate, endDate],
     );
 
     // 2. COGS by counter
@@ -2545,10 +2731,10 @@ export function registerDayClosing(r: Router) {
        FROM invoice_lines il
        JOIN invoices i ON i.id = il.invoice_id
        LEFT JOIN items it ON it.id = il.item_id
-       WHERE i.tenant_id = ? AND i.branch_id = ? AND i.bdate >= ? AND i.bdate <= ?
+       WHERE i.tenant_id = ? ${invBranchFilter} AND i.bdate >= ? AND i.bdate <= ?
          AND i.status = 'posted'
        GROUP BY COALESCE(NULLIF(i.counter_id, ''), NULLIF(i.counter, ''), 'UNASSIGNED')`,
-      [tenantId, branchId, startDate, endDate],
+      [tenantId, ...invBranchParams, startDate, endDate],
     );
     const cogsMap = new Map<string, { cogsMinor: number; returnedCogsMinor: number }>();
     for (const r of cogsRows) {
@@ -2571,11 +2757,11 @@ export function registerDayClosing(r: Router) {
            (p.bdate >= ? AND p.bdate <= ?)
            OR ((p.created_at)::date >= ?::date AND (p.created_at)::date <= ?::date)
          )
-         AND (p.invoice_id IS NULL OR i.branch_id IS NULL OR i.branch_id = ?)
+         ${payBranchFilter}
        GROUP BY
         COALESCE(NULLIF(p.counter_id, ''), NULLIF(p.counter, ''), NULLIF(i.counter_id, ''), NULLIF(i.counter, ''), 'UNASSIGNED'),
         COALESCE(p.method, 'cash')`,
-      [tenantId, startDate, endDate, startDate, endDate, branchId],
+      [tenantId, startDate, endDate, startDate, endDate, ...invBranchParams],
     );
 
     const paymentMap = new Map<string, { cash: number; upi: number; card: number; bank: number; store_credit: number; total: number }>();
@@ -2609,12 +2795,12 @@ export function registerDayClosing(r: Router) {
            (p.bdate >= ? AND p.bdate <= ?)
            OR ((p.created_at)::date >= ?::date AND (p.created_at)::date <= ?::date)
          )
-         AND (p.invoice_id IS NULL OR i.branch_id IS NULL OR i.branch_id = ?)
+         ${payBranchFilter}
        GROUP BY
         COALESCE(NULLIF(p.counter_id, ''), NULLIF(p.counter, ''), NULLIF(i.counter_id, ''), NULLIF(i.counter, ''), 'UNASSIGNED'),
         COALESCE(NULLIF(p.created_by, ''), NULLIF(i.created_by, ''), 'UNASSIGNED'),
         COALESCE(p.method, 'cash')`,
-      [tenantId, startDate, endDate, startDate, endDate, branchId],
+      [tenantId, startDate, endDate, startDate, endDate, ...invBranchParams],
     );
 
     const counterCashierPaymentMap = new Map<string, { cash: number; upi: number; card: number; bank: number; total: number }>();
@@ -2636,6 +2822,10 @@ export function registerDayClosing(r: Router) {
     }
 
     // 4. Shifts per counter on this date
+    const shiftBranchFilter = (branchIds && branchIds.length > 0)
+      ? ` AND (s.branch_id IN (${branchIds.map(() => '?').join(',')}) OR s.location IN (${branchIds.map(() => '?').join(',')}))`
+      : '';
+    const shiftBranchParams = (branchIds && branchIds.length > 0) ? [...branchIds, ...branchIds] : [];
     const shiftRows = await ctx.db.query<any>(
       `SELECT
         s.id,
@@ -2657,18 +2847,13 @@ export function registerDayClosing(r: Router) {
        FROM shifts s
        LEFT JOIN users u ON u.id = s.user_id AND u.tenant_id = s.tenant_id
        WHERE s.tenant_id = ?
-         AND (
-           s.branch_id = ?
-           OR s.location = ?
-           OR s.branch_id IN (SELECT id FROM branches WHERE (id = ? OR code = ?) AND tenant_id = ?)
-           OR s.location IN (SELECT code FROM branches WHERE (id = ? OR code = ?) AND tenant_id = ?)
-         )
+         ${shiftBranchFilter}
          AND (
            (s.opened_at)::date >= ?::date AND (s.opened_at)::date <= ?::date
            OR (s.closed_at IS NOT NULL AND (s.closed_at)::date >= ?::date AND (s.closed_at)::date <= ?::date)
          )
        ORDER BY s.opened_at DESC`,
-      [tenantId, branchId, branchId, branchId, branchId, tenantId, branchId, branchId, tenantId, startDate, endDate, startDate, endDate],
+      [tenantId, ...shiftBranchParams, startDate, endDate, startDate, endDate],
     );
 
     // 4b. Shift-level posted transactions for granular shift session attribution
@@ -2684,12 +2869,12 @@ export function registerDayClosing(r: Router) {
         COALESCE(i.total_minor, 0)::bigint AS total_minor,
         COALESCE(i.discount_minor, 0)::bigint AS discount_minor
        FROM invoices i
-       WHERE i.tenant_id = ? AND i.branch_id = ? AND i.status = 'posted'
+       WHERE i.tenant_id = ? ${invBranchFilter} AND i.status = 'posted'
          AND (
            (i.bdate >= ? AND i.bdate <= ?)
            OR ((i.created_at)::date >= ?::date AND (i.created_at)::date <= ?::date)
          )`,
-      [tenantId, branchId, startDate, endDate, startDate, endDate],
+      [tenantId, ...invBranchParams, startDate, endDate, startDate, endDate],
     );
 
     const shiftPayments = await ctx.db.query<any>(
@@ -2709,8 +2894,8 @@ export function registerDayClosing(r: Router) {
            (p.bdate >= ? AND p.bdate <= ?)
            OR ((p.created_at)::date >= ?::date AND (p.created_at)::date <= ?::date)
          )
-         AND (p.invoice_id IS NULL OR i.branch_id IS NULL OR i.branch_id = ?)`,
-      [tenantId, startDate, endDate, startDate, endDate, branchId],
+         ${payBranchFilter}`,
+      [tenantId, startDate, endDate, startDate, endDate, ...invBranchParams],
     );
 
     const counters: any[] = [];
@@ -2951,15 +3136,18 @@ export function registerDayClosing(r: Router) {
       });
     }
 
-    // 5. Ensure all active branch counters are present even if 0 transactions
+    // 5. Ensure all active counters are present even if 0 transactions
+    const regCounterFilter = (branchIds && branchIds.length > 0)
+      ? ` AND branch_id IN (${branchIds.map(() => '?').join(',')})`
+      : '';
     const registeredCounters = await ctx.db.query<any>(
       `SELECT id, name, code, status
        FROM counters
        WHERE tenant_id = ?
-         AND (branch_id = ? OR branch_id IN (SELECT id FROM branches WHERE (id = ? OR code = ?) AND tenant_id = ?))
+         ${regCounterFilter}
          AND status = 'ACTIVE'
        ORDER BY code ASC`,
-      [tenantId, branchId, branchId, branchId, tenantId],
+      [tenantId, ...invBranchParams],
     );
 
     const existingCounterCodes = new Set(counters.map((c) => c.counterCode));
@@ -3119,7 +3307,7 @@ export function registerDayClosing(r: Router) {
 
     return {
       success: true,
-      branchId,
+      branchId: requestedBranch || 'all',
       date,
       startDate,
       endDate,
@@ -3134,8 +3322,17 @@ export function registerDayClosing(r: Router) {
   // --------------------------------------------------------------------------
   r.get('/api/day-closing/cashier-sales', requireUser, async (ctx) => {
     const tenantId = ctx.user!.tenantId;
+    const multiBranch = await isMultiBranchEnabled(ctx);
     const scope = await resolveBranchScope(ctx);
-    const branchId = (!scope.isSuperAdminAll && scope.branchId) ? scope.branchId : String(ctx.query.branchId || 'MAIN').trim();
+    const requestedBranch = (!scope.isSuperAdminAll && scope.branchId)
+      ? scope.branchId
+      : (ctx.query.branchId ? String(ctx.query.branchId).trim() : '');
+    const branchIds = (!multiBranch || !requestedBranch || requestedBranch.toLowerCase() === 'all')
+      ? null
+      : await getBranchIds(ctx.db, tenantId, requestedBranch);
+    const invBranchFilter = (branchIds && branchIds.length > 0) ? ` AND i.branch_id IN (${branchIds.map(() => '?').join(',')})` : '';
+    const invBranchParams = (branchIds && branchIds.length > 0) ? branchIds : [];
+    const payBranchFilter = (branchIds && branchIds.length > 0) ? ` AND (p.invoice_id IS NULL OR i.branch_id IS NULL OR i.branch_id IN (${branchIds.map(() => '?').join(',')}))` : '';
     const todayStr = new Date().toISOString().slice(0, 10);
     const date = String(ctx.query.date || ctx.query.bdate || todayStr).trim();
     const startDate = (ctx.query.startDate as string) || date;
@@ -3157,14 +3354,14 @@ export function registerDayClosing(r: Router) {
         COALESCE(SUM(CASE WHEN i.status = 'posted' AND i.total_minor > i.paid_minor THEN (i.total_minor - i.paid_minor) ELSE 0 END), 0)::bigint AS credit_sales_minor
        FROM invoices i
        LEFT JOIN users u ON u.id = i.created_by AND u.tenant_id = i.tenant_id
-       WHERE i.tenant_id = ? AND i.branch_id = ? AND i.bdate >= ? AND i.bdate <= ?
+       WHERE i.tenant_id = ? ${invBranchFilter} AND i.bdate >= ? AND i.bdate <= ?
          AND i.status = 'posted'
        GROUP BY
         COALESCE(NULLIF(i.created_by, ''), 'UNASSIGNED'),
         COALESCE(u.name, 'Unassigned Cashier'),
         COALESCE(u.role, 'CASHIER')
        ORDER BY cashier_name ASC`,
-      [tenantId, branchId, startDate, endDate],
+      [tenantId, ...invBranchParams, startDate, endDate],
     );
 
     // 2. Cashier COGS
@@ -3176,10 +3373,10 @@ export function registerDayClosing(r: Router) {
        FROM invoice_lines il
        JOIN invoices i ON i.id = il.invoice_id
        LEFT JOIN items it ON it.id = il.item_id
-       WHERE i.tenant_id = ? AND i.branch_id = ? AND i.bdate >= ? AND i.bdate <= ?
+       WHERE i.tenant_id = ? ${invBranchFilter} AND i.bdate >= ? AND i.bdate <= ?
          AND i.status = 'posted'
        GROUP BY COALESCE(NULLIF(i.created_by, ''), 'UNASSIGNED')`,
-      [tenantId, branchId, startDate, endDate],
+      [tenantId, ...invBranchParams, startDate, endDate],
     );
     const cogsMap = new Map<string, { cogsMinor: number; returnedCogsMinor: number }>();
     for (const r of cogsRows) {
@@ -3202,11 +3399,11 @@ export function registerDayClosing(r: Router) {
            (p.bdate >= ? AND p.bdate <= ?)
            OR ((p.created_at)::date >= ?::date AND (p.created_at)::date <= ?::date)
          )
-         AND (p.invoice_id IS NULL OR i.branch_id IS NULL OR i.branch_id = ?)
+         ${payBranchFilter}
        GROUP BY
         COALESCE(NULLIF(p.created_by, ''), NULLIF(i.created_by, ''), 'UNASSIGNED'),
         COALESCE(p.method, 'cash')`,
-      [tenantId, startDate, endDate, startDate, endDate, branchId],
+      [tenantId, startDate, endDate, startDate, endDate, ...invBranchParams],
     );
     const paymentMap = new Map<string, { cash: number; upi: number; card: number; bank: number; store_credit: number; total: number }>();
     for (const pr of paymentRows) {
@@ -3226,11 +3423,14 @@ export function registerDayClosing(r: Router) {
     }
 
     // 4. Closing status per cashier for date
+    const closingBranchFilter = (branchIds && branchIds.length > 0)
+      ? ` AND branch_id IN (${branchIds.map(() => '?').join(',')})`
+      : '';
     const closingRows = await ctx.db.query<any>(
       `SELECT cashier_id, status, actual_cash_minor, expected_cash_minor, variance_minor, submitted_at, approved_at
        FROM day_closings
-       WHERE tenant_id = ? AND branch_id = ? AND bdate = ? AND cashier_id IS NOT NULL`,
-      [tenantId, branchId, date],
+       WHERE tenant_id = ? ${closingBranchFilter} AND bdate = ? AND cashier_id IS NOT NULL`,
+      [tenantId, ...invBranchParams, date],
     );
     const closingMap = new Map<string, any>();
     for (const cl of closingRows) {
@@ -3349,7 +3549,7 @@ export function registerDayClosing(r: Router) {
 
     return {
       success: true,
-      branchId,
+      branchId: requestedBranch || 'all',
       date,
       startDate,
       endDate,
@@ -3364,18 +3564,8 @@ export function registerDayClosing(r: Router) {
   // --------------------------------------------------------------------------
   r.get('/api/day-closing/schedules', requireUser, async (ctx) => {
     const tenantId = ctx.user!.tenantId;
-    const scope = await resolveBranchScope(ctx);
-    const rawBranch = String(ctx.query.branchId || ctx.query.branch || (scope.branchId ?? 'MAIN')).trim();
-
-    // Resolve canonical branch ID and Code
-    const branchRecord = await ctx.db.one<any>(
-      `SELECT id, code, name FROM branches
-       WHERE tenant_id = ? AND (id = ? OR UPPER(code) = UPPER(?)) AND (deleted_at IS NULL OR active = true)
-       LIMIT 1`,
-      [tenantId, rawBranch, rawBranch],
-    );
-    const branchId = branchRecord?.id || scope.branchId || rawBranch;
-    const branchCode = branchRecord?.code || rawBranch;
+    const { branchId, branchCode } = await resolveDayClosingBranch(ctx, ctx.query.branchId || ctx.query.branch);
+    const rawBranch = branchId;
     const counterId = ctx.query.counterId ? String(ctx.query.counterId).trim() : null;
 
     const schedules = await ctx.db.query<any>(
@@ -3411,18 +3601,7 @@ export function registerDayClosing(r: Router) {
   r.post('/api/day-closing/schedules', requirePerm('shift'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const b = ctx.body ?? {};
-    const scope = await resolveBranchScope(ctx);
-    const rawBranch = String(b.branchId || ctx.query.branchId || ctx.query.branch || (scope.branchId ?? 'MAIN')).trim();
-
-    // Resolve canonical branch ID and Code
-    const branchRecord = await ctx.db.one<any>(
-      `SELECT id, code, name FROM branches
-       WHERE tenant_id = ? AND (id = ? OR UPPER(code) = UPPER(?)) AND (deleted_at IS NULL OR active = true)
-       LIMIT 1`,
-      [tenantId, rawBranch, rawBranch],
-    );
-    const branchId = branchRecord?.id || scope.branchId || rawBranch;
-    const branchCode = branchRecord?.code || rawBranch;
+    const { branchId, branchCode } = await resolveDayClosingBranch(ctx, b.branchId || ctx.query.branchId || ctx.query.branch);
 
     const counterId = b.counterId ? String(b.counterId).trim() : null;
     const expectedClosingTime = String(b.expectedClosingTime || '22:00').trim();
@@ -3435,9 +3614,9 @@ export function registerDayClosing(r: Router) {
 
     const existing = await ctx.db.one<any>(
       `SELECT id FROM day_closing_schedules
-       WHERE tenant_id = ? AND (branch_id = ? OR branch_id = ? OR branch_id = ?) AND counter_id IS NOT DISTINCT FROM ?
+       WHERE tenant_id = ? AND (branch_id = ? OR branch_id = ?) AND counter_id IS NOT DISTINCT FROM ?
        ORDER BY updated_at DESC LIMIT 1`,
-      [tenantId, branchId, branchCode, rawBranch, counterId],
+      [tenantId, branchId, branchCode, counterId],
     );
 
     const id = existing?.id || newId('dcs');
@@ -3491,18 +3670,8 @@ export function registerDayClosing(r: Router) {
   // --------------------------------------------------------------------------
   r.get('/api/day-closing/compliance', requireUser, async (ctx) => {
     const tenantId = ctx.user!.tenantId;
-    const scope = await resolveBranchScope(ctx);
-    const rawBranch = String(ctx.query.branchId || ctx.query.branch || (scope.branchId ?? 'MAIN')).trim();
-
-    // Resolve canonical branch ID and Code
-    const branchRecord = await ctx.db.one<any>(
-      `SELECT id, code, name FROM branches
-       WHERE tenant_id = ? AND (id = ? OR UPPER(code) = UPPER(?)) AND (deleted_at IS NULL OR active = true)
-       LIMIT 1`,
-      [tenantId, rawBranch, rawBranch],
-    );
-    const branchId = branchRecord?.id || scope.branchId || rawBranch;
-    const branchCode = branchRecord?.code || rawBranch;
+    const { branchId, branchCode } = await resolveDayClosingBranch(ctx, ctx.query.branchId || ctx.query.branch);
+    const rawBranch = branchId;
 
     // Read-only: send the independent queries below to the database together.
     return runWithParallelReads(ctx.db, async (db) => {
@@ -3645,8 +3814,7 @@ export function registerDayClosing(r: Router) {
   r.post('/api/day-closing/send-reminder', requirePerm('shift'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
     const b = ctx.body ?? {};
-    const scope = await resolveBranchScope(ctx);
-    const branchId = (!scope.isSuperAdminAll && scope.branchId) ? scope.branchId : String(b.branchId || 'MAIN').trim();
+    const { branchId } = await resolveDayClosingBranch(ctx, b.branchId);
     const todayStr = new Date().toISOString().slice(0, 10);
     const bdate = String(b.date || b.bdate || todayStr).trim();
     const cashierId = b.cashierId ? String(b.cashierId).trim() : null;

@@ -8,6 +8,7 @@ import { calcBill } from '../../../shared/tax.ts';
 import { fmtMoney } from '../../../shared/money.ts';
 import { syncItemStockStatus } from '../services/stockStatus.ts';
 import { getTenantSubscription } from '../services/subscriptionService.ts';
+import { getTenantDb } from '../db/tenantManager.ts';
 
 export function registerExchanges(r: Router) {
   // 1. Process an Exchange Transaction atomically
@@ -295,10 +296,10 @@ export function registerExchanges(r: Router) {
         const cl = calcReturnResult.lines[i];
         const lineId = newId('inl');
         const origL = origLineMap.get(cl.origLineId);
-        let costMinor = Number(origL?.cost_minor || 0);
+        let costMinor = Number(origL?.costMinor ?? origL?.cost_minor ?? 0);
         if (!costMinor && cl.itemId) {
           const itemCost = await q.one<any>('SELECT cost_minor FROM items WHERE id = ?', [cl.itemId]);
-          costMinor = Number(itemCost?.cost_minor || 0);
+          costMinor = Number(itemCost?.costMinor ?? itemCost?.cost_minor ?? 0);
         }
 
         await q.exec(
@@ -336,27 +337,101 @@ export function registerExchanges(r: Router) {
         );
 
         if (cl.itemId) {
-          const moveLocation = cl.condition === 'damaged' ? 'DAMAGED' : cl.condition === 'defective' ? 'DEFECTIVE' : branchId;
-          await q.exec(
-            `INSERT INTO stock_moves (
-              id, tenant_id, branch_id, item_id, location, qty_milli, kind, ref_type, ref_id, user_id, reason, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'return', 'exchange', ?, ?, ?, NOW())`,
-            [
-              newId('sm'),
-              tenantId,
-              branchId,
-              cl.itemId,
-              moveLocation,
-              cl.returnQtyMilli,
-              savedCnId,
-              ctx.user!.id,
-              `Exchange Return [${cl.condition}] - Ref: ${exchangeId}`,
-            ],
-          );
+          const isDamagedOrDefective = cl.condition === 'damaged' || cl.condition === 'defective' || !cl.restock;
+          if (!isDamagedOrDefective) {
+            await q.exec(
+              `INSERT INTO stock_moves (
+                id, tenant_id, branch_id, item_id, location, qty_milli, kind, ref_type, ref_id, user_id, reason, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, 'return', 'exchange', ?, ?, ?, NOW())`,
+              [
+                newId('sm'),
+                tenantId,
+                branchId,
+                cl.itemId,
+                branchId,
+                cl.returnQtyMilli,
+                savedCnId,
+                ctx.user!.id,
+                `Exchange Return [${cl.condition}] - Ref: ${exchangeId}`,
+              ],
+            );
+          } else {
+            const seriesRow = await q.one<any>(
+              `INSERT INTO number_series (tenant_id, branch_id, series, next_no)
+               VALUES (?, ?, 'DMG', 2)
+               ON CONFLICT (tenant_id, branch_id, series) DO UPDATE SET next_no = number_series.next_no + 1
+               RETURNING (next_no - 1) AS assigned_no`,
+              [tenantId, branchId],
+            );
+            const dmgSeqNo = Number(seriesRow?.assignedNo ?? seriesRow?.assigned_no ?? 1);
+            const damageNumber = `DMG-${1000 + dmgSeqNo}`;
+            const damageId = newId('dmg');
+
+            const itemDetails = await q.one<any>(
+              `SELECT id, name, sku, barcode, category, unit, price_minor, cost_minor, preferred_supplier_id, custom
+               FROM items WHERE id = ? AND tenant_id = ?`,
+              [cl.itemId, tenantId],
+            );
+            let customObj: Record<string, any> = {};
+            try {
+              customObj = typeof itemDetails?.custom === 'string'
+                ? JSON.parse(itemDetails.custom || '{}')
+                : (itemDetails?.custom || {});
+            } catch {
+              customObj = {};
+            }
+
+            const classification = cl.condition === 'defective' ? 'DEFECTIVE' : 'DAMAGED';
+
+            await q.exec(
+              `INSERT INTO damaged_stock (
+                id, tenant_id, branch_id, damage_number, item_id, item_name,
+                category, sku, barcode, qty_milli, unit, cost_price_minor, selling_price_minor,
+                size, colour, design, fabric_type, supplier_id,
+                damage_date, damage_reason, custom_reason, notes,
+                status, classification, reported_by, created_at, updated_at
+              ) VALUES (
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                CURRENT_DATE, ?, ?, ?,
+                ?, ?, ?, now(), now()
+              )`,
+              [
+                damageId,
+                tenantId,
+                branchId,
+                damageNumber,
+                cl.itemId,
+                itemDetails?.name || cl.name || 'Textile Product',
+                itemDetails?.category || null,
+                itemDetails?.sku || null,
+                itemDetails?.barcode || null,
+                cl.returnQtyMilli,
+                itemDetails?.unit || cl.unit || 'pcs',
+                costMinor || Number(itemDetails?.costMinor ?? itemDetails?.cost_minor ?? 0),
+                cl.priceMinor || Number(itemDetails?.priceMinor ?? itemDetails?.price_minor ?? 0),
+                customObj.size || null,
+                customObj.colour || null,
+                customObj.design || null,
+                customObj.fabricType || null,
+                itemDetails?.preferredSupplierId ?? itemDetails?.preferred_supplier_id ?? null,
+                cl.reason || `Exchange Return (${classification})`,
+                null,
+                `Exchange Return from ${savedCnNumber} (Ref: ${exchangeId}, Orig Invoice: ${primaryOrigInv.number})`,
+                classification,
+                classification,
+                ctx.user!.id,
+              ],
+            );
+          }
         }
       }
 
-      const exchangeReturnedItemIds = calcReturnResult.lines.map((cl: any) => cl.itemId).filter(Boolean) as string[];
+      const exchangeReturnedItemIds = calcReturnResult.lines
+        .filter((cl: any) => cl.condition !== 'damaged' && cl.condition !== 'defective' && cl.restock !== false)
+        .map((cl: any) => cl.itemId)
+        .filter(Boolean) as string[];
       if (exchangeReturnedItemIds.length > 0) {
         await syncItemStockStatus(q, tenantId, exchangeReturnedItemIds, branchId);
       }
@@ -603,7 +678,7 @@ export function registerExchanges(r: Router) {
       customerLoyaltyPoints = null;
       if (finalPartyId) {
         const shop = await q.one<any>('SELECT * FROM tenants WHERE id = ?', [tenantId]);
-        const tenantSub = await getTenantSubscription(ctx.db, tenantId);
+        const tenantSub = await getTenantSubscription(ctx.masterDb, tenantId);
         const planAllowsLoyalty = Boolean(tenantSub?.effectiveFeatures?.loyalty);
         const isLoyaltyActive = planAllowsLoyalty && Boolean(shop?.loyaltyEnabled ?? shop?.loyalty_enabled ?? true);
         const ptsPer100 = Number(shop?.loyaltyPointsPer100 ?? shop?.loyalty_points_per_100 ?? 10);
@@ -672,13 +747,18 @@ export function registerExchanges(r: Router) {
   // 2. Printable Exchange Invoice
   r.get('/api/exchanges/:exchangeId/print', async (ctx) => {
     const exchangeId = ctx.params.exchangeId;
+    let targetDb = ctx.db;
+    const qTenantId = typeof ctx.query.tenantId === 'string' ? ctx.query.tenantId.trim() : '';
+    if (!ctx.user && qTenantId && targetDb === ctx.masterDb) {
+      targetDb = await getTenantDb(qTenantId, ctx.masterDb).catch(() => ctx.masterDb);
+    }
 
     // Look up exchange invoices by unique exchange_id
-    const invSale = await ctx.db.one<any>(
+    const invSale = await targetDb.one<any>(
       `SELECT * FROM invoices WHERE exchange_id = ? AND kind = 'sale' AND status = 'posted' LIMIT 1`,
       [exchangeId],
     );
-    const invCn = await ctx.db.one<any>(
+    const invCn = await targetDb.one<any>(
       `SELECT * FROM invoices WHERE exchange_id = ? AND kind = 'credit_note' AND status = 'posted' LIMIT 1`,
       [exchangeId],
     );
@@ -686,18 +766,18 @@ export function registerExchanges(r: Router) {
     if (!invSale && !invCn) throw notFound('Exchange record');
 
     const tenantId =
-      (ctx.query.tenantId as string) ||
+      qTenantId ||
       ctx.user?.tenantId ||
       (invSale?.tenantId ?? invSale?.tenant_id) ||
       (invCn?.tenantId ?? invCn?.tenant_id);
     if (!tenantId) throw bad('Missing tenantId');
 
-    const shop = await ctx.db.one<any>('SELECT * FROM tenants WHERE id = ?', [tenantId]);
+    const shop = await targetDb.one<any>('SELECT * FROM tenants WHERE id = ?', [tenantId]);
     if (!shop) throw notFound('Shop');
 
-    const saleLines = invSale ? await ctx.db.query<any>('SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY pos ASC', [invSale.id]) : [];
-    const cnLines = invCn ? await ctx.db.query<any>('SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY pos ASC', [invCn.id]) : [];
-    const payments = invSale ? await ctx.db.query<any>('SELECT * FROM payments WHERE invoice_id = ?', [invSale.id]) : [];
+    const saleLines = invSale ? await targetDb.query<any>('SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY pos ASC', [invSale.id]) : [];
+    const cnLines = invCn ? await targetDb.query<any>('SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY pos ASC', [invCn.id]) : [];
+    const payments = invSale ? await targetDb.query<any>('SELECT * FROM payments WHERE invoice_id = ?', [invSale.id]) : [];
     const refunds = invCn ? await ctx.db.query<any>('SELECT * FROM refund_transactions WHERE credit_note_id = ?', [invCn.id]) : [];
 
     const returnTotal = invCn ? Number(invCn.total_minor || 0) : 0;

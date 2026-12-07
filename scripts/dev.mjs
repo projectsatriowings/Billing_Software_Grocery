@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execSync, spawn } from 'node:child_process';
 import esbuild from 'esbuild';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,7 +11,32 @@ process.chdir(rootDir);
 try { process.loadEnvFile('.env'); } catch {}
 const port = Number(process.env.PORT || 3001);
 
+function freeStaleServerPorts(httpPort) {
+  const httpsPort = httpPort + 443;
+  try {
+    if (process.platform === 'win32') {
+      const ps = [
+        `$ports = @(${httpPort}, ${httpsPort})`,
+        `$pids = Get-NetTCPConnection -LocalPort $ports -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique`,
+        `foreach ($p in $pids) {`,
+        `  if ($p -and $p -ne ${process.pid}) {`,
+        `    $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $p" -ErrorAction SilentlyContinue`,
+        `    if ($proc -and ($proc.CommandLine -like '*server*index.ts*' -or $proc.CommandLine -like '*scripts*dev.mjs*')) {`,
+        `      Stop-Process -Id $p -Force -ErrorAction SilentlyContinue`,
+        `    }`,
+        `  }`,
+        `}`,
+      ].join('; ');
+      const encoded = Buffer.from(ps, 'utf16le').toString('base64');
+      execSync(`powershell -NoProfile -EncodedCommand ${encoded}`, { stdio: 'ignore' });
+    }
+  } catch {
+    // Non-fatal pre-flight cleanup
+  }
+}
+
 async function startDev() {
+  freeStaleServerPorts(port);
   const distDir = path.resolve('client/dist');
   if (!fs.existsSync(distDir)) {
     fs.mkdirSync(distDir, { recursive: true });
@@ -51,10 +76,14 @@ async function startDev() {
   // Automatically start cloudflared quick tunnel for effortless mobile scanner HTTPS (using http2 to prevent NAT/UDP drops)
   let tunnelProcess;
   try {
-    tunnelProcess = spawn('npx', ['-y', 'cloudflared', 'tunnel', '--protocol', 'http2', '--url', `http://localhost:${port}`], {
-      shell: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    const tunnelCmd = `npx -y cloudflared tunnel --protocol http2 --url http://localhost:${port}`;
+    tunnelProcess = process.platform === 'win32'
+      ? spawn('cmd.exe', ['/d', '/s', '/c', tunnelCmd], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+      : spawn('npx', ['-y', 'cloudflared', 'tunnel', '--protocol', 'http2', '--url', `http://localhost:${port}`], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
 
     const onTunnelData = (chunk) => {
       const text = chunk.toString();

@@ -10,11 +10,35 @@ import { DEFAULT_CONFIG } from '../../../shared/types.ts';
 import { qrSvg, upiUri } from '../../../shared/qr.ts';
 import { normalizePhone } from '../../../shared/whatsapp.ts';
 import { audit } from '../audit.ts';
-import { resolveBranchScope } from '../branchScope.ts';
+import { ensureDefaultBranchId, resolveBranchScope } from '../branchScope.ts';
 import { invalidateTodayDashboardCache } from './dashboard.ts';
 import { sendInvoiceBillSms } from '../services/smsService.ts';
 import { generateInvoicePdf } from '../services/invoicePdfGenerator.ts';
 import { syncItemStockStatus } from '../services/stockStatus.ts';
+import { getTenantDb } from '../db/tenantManager.ts';
+import { loadPrintableWholesaleInvoice } from './wholesaleInvoices.ts';
+
+function formatInvoiceBillDateText(inv: any, createdAt: unknown): string {
+  const isLate = Boolean(inv?.isLateSale ?? inv?.is_late_sale);
+  const bdateStr = typeof inv?.bdate === 'string' ? inv.bdate.trim() : '';
+  const createdDate = new Date(createdAt as any);
+  if (isLate && /^\d{4}-\d{2}-\d{2}$/.test(bdateStr)) {
+    const billedDateText = new Date(`${bdateStr}T12:00:00+05:30`).toLocaleDateString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      dateStyle: 'medium',
+    });
+    const timeText = createdDate.toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      timeStyle: 'short',
+    });
+    return `${billedDateText}, ${timeText}`;
+  }
+  return createdDate.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+}
 
 export function registerInvoices(r: Router) {
   // List invoices
@@ -42,6 +66,8 @@ export function registerInvoices(r: Router) {
              ) FROM invoice_lines il WHERE il.invoice_id = i.id), false) AS fully_returned
       FROM invoices i
       WHERE i.tenant_id = ?
+        AND COALESCE(i.invoice_type, 'retail') != 'wholesale'
+        AND i.number NOT LIKE 'WH-%'
     `;
     const params: unknown[] = [tenantId];
 
@@ -270,20 +296,25 @@ export function registerInvoices(r: Router) {
     const tenantId = ctx.user!.tenantId;
     const isWholesale = (b.invoiceType || b.invoice_type) === 'wholesale';
     if (isWholesale) {
-      await assertFeatureAccess(ctx, 'wholesale');
+      throw bad('Wholesale invoices must be created via /api/wholesale/invoices for isolated wholesale accounting.', 'USE_WHOLESALE_ENDPOINT');
     }
-    const tenantSub = await getTenantSubscription(ctx.db, tenantId);
+    const tenantSub = await getTenantSubscription(ctx.masterDb, tenantId);
     const isLateSale = Boolean(b.isLateSale);
     const lateSaleReason = V.optStr(b.lateSaleReason, 'Late sale reason', 300);
     const todayStr = new Date().toISOString().slice(0, 10);
     let effectiveBdate = todayStr;
     if (isLateSale) {
+      const userRole = String(ctx.user!.role || '').toLowerCase();
+      const isAuthorized = ['owner', 'super_admin', 'store_manager', 'manager', 'admin'].includes(userRole);
+      if (!isAuthorized) {
+        throw bad('Only Store Managers and Owners are authorized to enter Late Sales for closed business dates.', 'FORBIDDEN');
+      }
       const rawBdate = typeof b.businessDate === 'string' ? b.businessDate.trim() : '';
       if (!/^\d{4}-\d{2}-\d{2}$/.test(rawBdate)) {
         throw bad('A valid business date (YYYY-MM-DD) is required for Late Sale Entry.', 'VALIDATION', { field: 'businessDate' });
       }
-      if (rawBdate > todayStr) {
-        throw bad('Late Sale business date cannot be in the future.', 'VALIDATION', { field: 'businessDate' });
+      if (rawBdate >= todayStr) {
+        throw bad('Late Sale Entry is only permitted for previously closed past dates.', 'DATE_NOT_CLOSED', { field: 'businessDate' });
       }
       effectiveBdate = rawBdate;
     }
@@ -298,12 +329,8 @@ export function registerInvoices(r: Router) {
     }
     const effectiveShiftId = isLateSale ? null : (activeShift?.id || null);
     let invoiceBranchId = activeShift?.branchId ?? activeShift?.branch_id ?? b.branchId ?? b.branch_id ?? ctx.user!.branchId;
-    if (!invoiceBranchId) {
-      const fallbackBr = await ctx.db.one<{ id: string }>(
-        "SELECT id FROM branches WHERE tenant_id = ? AND deleted_at IS NULL ORDER BY (code = 'MAIN') DESC, created_at ASC LIMIT 1",
-        [tenantId],
-      );
-      invoiceBranchId = fallbackBr?.id || null;
+    if (!invoiceBranchId || String(invoiceBranchId).trim().toLowerCase() === 'all') {
+      invoiceBranchId = await ensureDefaultBranchId(ctx.db, tenantId);
     }
     if (!invoiceBranchId) {
       throw bad('Branch is required for bill creation. Please link your shift or account to a branch.', 'BRANCH_REQUIRED');
@@ -316,6 +343,20 @@ export function registerInvoices(r: Router) {
     );
     if (invoiceBranchRow?.id) invoiceBranchId = invoiceBranchRow.id;
     const invoiceBranchCode: string = invoiceBranchRow?.code || String(invoiceBranchId);
+
+    let closedDayRecord: any = null;
+    if (isLateSale) {
+      closedDayRecord = await ctx.db.one<any>(
+        `SELECT id, bdate, status, closed_at, gross_sales_minor, actual_cash_minor
+         FROM day_closings
+         WHERE tenant_id = ? AND (branch_id = ? OR branch_id = ?) AND bdate = ? AND status IN ('closed', 'approved', 'submitted')
+         ORDER BY created_at DESC LIMIT 1`,
+        [tenantId, invoiceBranchId, invoiceBranchCode, effectiveBdate],
+      );
+      if (!closedDayRecord) {
+        throw bad(`No completed Day Close record found for business date ${effectiveBdate}. Late sale entry is only permitted for closed dates.`, 'DAY_NOT_CLOSED');
+      }
+    }
     const linesInput = V.arr(b.lines, 'Bill items', { min: 1 });
     const paymentsInput = V.arr(b.payments ?? [], 'Payments');
     let partyId = V.optStr(b.partyId ?? b.party_id ?? b.customerId ?? b.customer_id, 'Customer party', 50);
@@ -1016,11 +1057,21 @@ export function registerInvoices(r: Router) {
         customerLoyaltyPoints = Number(updatedCust?.loyaltyPoints ?? updatedCust?.loyalty_points ?? 0);
       }
 
+      // Record post-closing adjustment record if this is a Late Sale
+      if (isLateSale && closedDayRecord?.id) {
+        await q.exec(
+          `INSERT INTO day_closing_adjustments (
+            id, tenant_id, day_closing_id, invoice_id, adjustment_type, amount_minor, reason, created_by, created_at
+          ) VALUES (?, ?, ?, ?, 'late_sale', ?, ?, ?, now())`,
+          [newId('dca'), tenantId, closedDayRecord.id, invoiceId, calculated.totalMinor, lateSaleReason || 'Post-closing late sale entry', ctx.user!.id],
+        );
+      }
+
       // Invalidate cache
       invalidateTodayDashboardCache(tenantId);
 
       await audit(q, ctx, {
-        action: 'invoice.create',
+        action: isLateSale ? 'invoice.late_sale_create' : 'invoice.create',
         entity: 'invoice',
         entityId: invoiceId,
         detail: {
@@ -1029,6 +1080,11 @@ export function registerInvoices(r: Router) {
           lines: formattedLines.length,
           earnedLoyaltyPoints,
           redeemedPoints,
+          isLateSale,
+          businessDate: effectiveBdate,
+          lateSaleReason: isLateSale ? (lateSaleReason || null) : undefined,
+          entryDateTime: isLateSale ? new Date().toISOString() : undefined,
+          dayClosingId: closedDayRecord?.id,
         },
       });
     });
@@ -1059,6 +1115,12 @@ export function registerInvoices(r: Router) {
         console.warn(`[SMS Dispatch] Non-fatal error sending invoice SMS for ${assignedNumber}:`, smsErr?.message || smsErr);
       }
     }
+
+    // Record shareToken -> tenant_id mapping in Master DB so public /b/:token resolves across isolated DBs
+    ctx.masterDb.exec(
+      `INSERT INTO master_bill_shares (share_token, tenant_id, invoice_id) VALUES (?, ?, ?) ON CONFLICT (share_token) DO NOTHING`,
+      [shareToken, tenantId, invoiceId]
+    ).catch(() => {});
 
     return {
       id: invoiceId,
@@ -1210,7 +1272,7 @@ export function registerInvoices(r: Router) {
       number: inv.number,
       kind: 'sale',
       invoiceType: isWholesale ? 'wholesale' : 'retail',
-      dateText: new Date(createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' }),
+      dateText: formatInvoiceBillDateText(inv, createdAt),
       shop: {
         name: isWholesale
           ? (wholesaleDisplayName || wholesaleLegalName || shop.wholesaleBusinessName || shop.wholesale_business_name || shop.name)
@@ -1294,7 +1356,24 @@ export function registerInvoices(r: Router) {
 
   // Print Bill (HTML Thermal / A4 receipt) or Download PDF if requested via format=pdf / download=true
   r.get('/api/invoices/:id/print', async (ctx) => {
-    const { printable, isWholesale, paper, shop, inv } = await loadPrintableInvoice(ctx.db, ctx.params.id, ctx.query.paper);
+    let targetDb = ctx.db;
+    if (!ctx.user && targetDb === ctx.masterDb) {
+      const shareEntry = await ctx.masterDb.one<{ tenantId: string }>(
+        'SELECT tenant_id FROM master_bill_shares WHERE invoice_id = ? LIMIT 1',
+        [ctx.params.id],
+      ).catch(() => null);
+      if (shareEntry?.tenantId) {
+        targetDb = await getTenantDb(shareEntry.tenantId, ctx.masterDb).catch(() => ctx.masterDb);
+      }
+    }
+    let loaded: { printable: PrintableBill; isWholesale: boolean; paper: string; shop: any; inv: any };
+    try {
+      loaded = await loadPrintableInvoice(targetDb, ctx.params.id, ctx.query.paper);
+    } catch {
+      const wsLoaded = await loadPrintableWholesaleInvoice(targetDb, ctx.params.id);
+      loaded = { ...wsLoaded, isWholesale: true, paper: 'wholesale_a4' };
+    }
+    const { printable, isWholesale, paper, shop, inv } = loaded;
 
     // Support direct PDF download mode via query parameter
     if (ctx.query.format === 'pdf' || ctx.query.download === 'true') {
@@ -1318,7 +1397,17 @@ export function registerInvoices(r: Router) {
 
   // Dedicated Invoice PDF Download Endpoint (Authenticated via requireUser)
   r.get('/api/invoices/:id/download-pdf', requireUser, async (ctx) => {
-    const { printable, isWholesale } = await loadPrintableInvoice(ctx.db, ctx.params.id, ctx.query.paper);
+    let printable: PrintableBill;
+    let isWholesale = false;
+    try {
+      const res = await loadPrintableInvoice(ctx.db, ctx.params.id, ctx.query.paper);
+      printable = res.printable;
+      isWholesale = res.isWholesale;
+    } catch {
+      const wsRes = await loadPrintableWholesaleInvoice(ctx.db, ctx.params.id);
+      printable = wsRes.printable;
+      isWholesale = true;
+    }
     const pdfBuffer = await generateInvoicePdf(printable);
     const safeNumber = (printable.number || 'INV').replace(/[^a-zA-Z0-9_-]/g, '_');
     const filename = isWholesale ? `Wholesale_Invoice_${safeNumber}.pdf` : `Invoice_${safeNumber}.pdf`;
@@ -1390,13 +1479,32 @@ export function registerInvoices(r: Router) {
 
   // Public Hosted Bill Link (/b/:token)
   r.get('/b/:token', async (ctx) => {
-    const inv = await ctx.db.one('SELECT * FROM invoices WHERE share_token = ?', [ctx.params.token]);
-    if (!inv) throw notFound('Bill not found or link has expired.');
+    let targetDb = ctx.masterDb;
+    const shareEntry = await ctx.masterDb.one<{ tenantId: string }>(
+      'SELECT tenant_id FROM master_bill_shares WHERE share_token = ? LIMIT 1',
+      [ctx.params.token]
+    ).catch(() => null);
+    if (shareEntry?.tenantId) {
+      targetDb = await getTenantDb(shareEntry.tenantId, ctx.masterDb).catch(() => ctx.masterDb);
+    }
 
-    const shop = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [inv.tenantId ?? inv.tenant_id]);
+    const inv = await targetDb.one('SELECT * FROM invoices WHERE share_token = ?', [ctx.params.token]);
+    if (!inv) {
+      const wsInv = await targetDb.one<any>('SELECT id FROM wholesale_invoices WHERE share_token = ?', [ctx.params.token]);
+      if (!wsInv) throw notFound('Bill not found or link has expired.');
+      const { printable: wsPrintable, shop: wsShop } = await loadPrintableWholesaleInvoice(targetDb, wsInv.id);
+      let wsQr = '';
+      const wsUpi = wsShop.upiId ?? wsShop.upi_id;
+      if (wsUpi && wsPrintable.totals.balanceMinor > 0) {
+        wsQr = qrSvg(upiUri({ vpa: wsUpi, name: wsShop.name, amountMinor: wsPrintable.totals.balanceMinor, note: `Invoice ${wsPrintable.number}` }), { size: 120 });
+      }
+      return new HtmlResponse(renderBillDoc(wsPrintable, { ...DEFAULT_CONFIG.template, paper: 'wholesale_a4' }, { qrSvg: wsQr, qrCaption: 'Scan UPI to pay balance', autoPrint: false }));
+    }
+
+    const shop = await targetDb.one('SELECT * FROM tenants WHERE id = ?', [inv.tenantId ?? inv.tenant_id]);
     if (!shop) throw notFound('Shop');
 
-    const lines = await ctx.db.query(
+    const lines = await targetDb.query(
       `SELECT il.*, it.custom AS item_custom
        FROM invoice_lines il
        LEFT JOIN items it ON it.id = il.item_id
@@ -1404,7 +1512,7 @@ export function registerInvoices(r: Router) {
        ORDER BY il.pos ASC`,
       [inv.id],
     );
-    const payments = await ctx.db.query('SELECT * FROM payments WHERE invoice_id = ? ORDER BY created_at ASC', [inv.id]);
+    const payments = await targetDb.query('SELECT * FROM payments WHERE invoice_id = ? ORDER BY created_at ASC', [inv.id]);
 
     const custName = inv.customerName ?? inv.customer_name;
     const custPhone = inv.customerPhone ?? inv.customer_phone;
@@ -1415,7 +1523,7 @@ export function registerInvoices(r: Router) {
     const pId = inv.partyId ?? inv.party_id;
     let partyRow: any = null;
     if (pId) {
-      partyRow = await ctx.db.one(
+      partyRow = await targetDb.one(
         'SELECT name, phone, email, loyalty_points, gstin, address, state_code, custom FROM parties WHERE id = ?',
         [pId]
       );
@@ -1423,7 +1531,7 @@ export function registerInvoices(r: Router) {
     const wcId = inv.wholesaleCustomerId ?? inv.wholesale_customer_id;
     let wholesaleCustomerRow: any = null;
     if (wcId) {
-      wholesaleCustomerRow = await ctx.db.one(
+      wholesaleCustomerRow = await targetDb.one(
         'SELECT name, company_name, phone, email, gstin, state_code, billing_address, shipping_address, contact_person, custom FROM wholesale_customers WHERE id = ?',
         [wcId]
       );
@@ -1474,7 +1582,7 @@ export function registerInvoices(r: Router) {
       number: inv.number,
       kind: 'sale',
       invoiceType: isWholesale ? 'wholesale' : 'retail',
-      dateText: new Date(createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' }),
+      dateText: formatInvoiceBillDateText(inv, createdAt),
       shop: {
         name: isWholesale
           ? (wholesaleDisplayName || wholesaleLegalName || shop.wholesaleBusinessName || shop.wholesale_business_name || shop.name)

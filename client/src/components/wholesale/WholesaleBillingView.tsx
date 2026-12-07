@@ -19,7 +19,7 @@ import {
   Download,
 } from 'lucide-react';
 import type { User, Shop, Item, Party, Branch, WholesaleCustomer } from '../../api';
-import { api, downloadInvoicePdf, triggerBlobDownload, fetchWholesaleCustomers, createWholesaleCustomer } from '../../api';
+import { api, downloadWholesaleInvoicePdf, triggerBlobDownload, fetchWholesaleCustomers, createWholesaleCustomer, createWholesaleInvoice, withAuthToken } from '../../api';
 import { BranchContext } from '../../contexts/BranchContext';
 import { moneyInWords } from '../../../../shared/money.ts';
 import { STATES } from '../../../../shared/states.ts';
@@ -421,7 +421,7 @@ export function WholesaleBillingView({
     if (isDownloadingPdf) return;
     setIsDownloadingPdf(true);
     try {
-      const blob = await downloadInvoicePdf(invoiceId, 'wholesale_a4');
+      const blob = await downloadWholesaleInvoicePdf(invoiceId);
       triggerBlobDownload(blob, `Wholesale_Invoice_${invoiceNumber || 'INV'}.pdf`);
       showToast('Wholesale invoice PDF downloaded successfully', 'success');
     } catch (err: any) {
@@ -752,10 +752,7 @@ export function WholesaleBillingView({
         },
       };
 
-      const res = await api<any>('/api/invoices', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
+      const res = await createWholesaleInvoice(payload);
 
       const invId = res.invoice?.id || res.id || res.invoiceId;
       const invNumber = res.invoice?.number || res.number || 'WH-BILL';
@@ -1742,7 +1739,7 @@ export function WholesaleBillingView({
                   <button
                     type="button"
                     onClick={() => {
-                      window.open(`/api/invoices/${generatedInvoice.id}/print?paper=wholesale_a4&autoprint=true`, '_blank');
+                      window.open(withAuthToken(`/api/wholesale/invoices/${generatedInvoice.id}/print?paper=wholesale_a4&autoprint=true`), '_blank');
                     }}
                     className="btn btn-primary"
                     style={{
@@ -1798,7 +1795,7 @@ export function WholesaleBillingView({
               {/* Live A4 Print Frame */}
               <div style={{ flex: 1, minHeight: '520px', background: '#f8fafc', borderRadius: '8px', overflow: 'hidden', border: '1px solid #e2e8f0' }}>
                 <iframe
-                  src={`/api/invoices/${generatedInvoice.id}/print?paper=wholesale_a4`}
+                  src={withAuthToken(`/api/wholesale/invoices/${generatedInvoice.id}/print?paper=wholesale_a4`)}
                   title="Wholesale Tax Invoice"
                   style={{ width: '100%', height: '100%', minHeight: '520px', border: 'none' }}
                 />

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import './userManagement.css';
 import { DeleteConfirmModal, type DeleteEntityType } from './DeleteConfirmModal.tsx';
 import { MailStatusBadge } from './MailStatusBadge.tsx';
-import { resendBranchUserCredentials } from '../../api.ts';
+import { resendBranchUserCredentials, getSubscriptionLimits, type TenantSubscriptionInfo } from '../../api.ts';
 import {
   fetchBranchUsersSummary,
   fetchBranchCountersNextCode,
@@ -202,9 +202,18 @@ interface ToastMessage {
 
 interface BranchUserManagementViewProps {
   user?: User | null;
+  subscription?: TenantSubscriptionInfo | null;
 }
 
-export const BranchUserManagementView: React.FC<BranchUserManagementViewProps> = ({ user }) => {
+const CrownIcon: React.FC<{ size?: number; color?: string }> = ({ size = 15, color = '#f59e0b' }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0 }}>
+    <path d="M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z" />
+    <path d="M5 21h14" />
+  </svg>
+);
+
+export const BranchUserManagementView: React.FC<BranchUserManagementViewProps> = ({ user, subscription }) => {
+  const limits = useMemo(() => getSubscriptionLimits(subscription), [subscription]);
   // Tabs: 'counters' | 'cashiers'
   const [activeTab, setActiveTab] = useState<'counters' | 'cashiers'>('counters');
 
@@ -286,7 +295,9 @@ export const BranchUserManagementView: React.FC<BranchUserManagementViewProps> =
       setCounters((prev) =>
         prev.map((cnt) => ({
           ...cnt,
-          cashiers: cnt.cashiers.filter((cName) => cName !== name),
+          cashiers: Array.isArray(cnt.cashiers)
+            ? cnt.cashiers.filter((cName) => cName !== name)
+            : [],
         }))
       );
     }
@@ -425,7 +436,22 @@ export const BranchUserManagementView: React.FC<BranchUserManagementViewProps> =
   const [formDirty, setFormDirty] = useState(false);
 
   // Open Drawer: Add Counter
+  const userCountersCount = useMemo(
+    () =>
+      counters.filter((c) => {
+        const up = String(c.code || '').toUpperCase();
+        return up !== 'ADMIN-POS' && !up.endsWith('-MGR');
+      }).length,
+    [counters]
+  );
+  const counterLimit = limits.maxCountersTotal ?? limits.maxCountersPerBranch;
+  const isCounterLimitReached = counterLimit !== null && userCountersCount >= counterLimit;
+
   const openAddCounterDrawer = async () => {
+    if (isCounterLimitReached) {
+      showToast(`Upgrade Plan: Counter limit (${counterLimit}) reached for your branch/plan.`, true);
+      return;
+    }
     setDrawerMode('add_counter');
     setEditingId(null);
     setFormName('');
@@ -444,8 +470,15 @@ export const BranchUserManagementView: React.FC<BranchUserManagementViewProps> =
     setIsDrawerOpen(true);
   };
 
+  const cashierLimit = limits.maxCashiersPerBranch;
+  const isCashierLimitReached = cashierLimit !== null && cashiers.length >= cashierLimit;
+
   // Open Drawer: Add Cashier
   const openAddCashierDrawer = () => {
+    if (isCashierLimitReached) {
+      showToast(`Upgrade Plan: Your plan allows up to ${cashierLimit} cashiers per branch.`, true);
+      return;
+    }
     setDrawerMode('add_cashier');
     setEditingId(null);
     setFormName('');
@@ -915,20 +948,22 @@ export const BranchUserManagementView: React.FC<BranchUserManagementViewProps> =
               <button
                 type="button"
                 className="um-btn-base um-btn-secondary"
+                style={isCounterLimitReached ? { opacity: 0.78, borderStyle: 'dashed' } : undefined}
                 onClick={openAddCounterDrawer}
-                aria-label="Add counter"
+                aria-label={isCounterLimitReached ? 'Upgrade Plan' : 'Add counter'}
               >
-                <Icons.Monitor />
-                <span>Add counter</span>
+                {isCounterLimitReached ? <CrownIcon /> : <Icons.Monitor />}
+                <span>{isCounterLimitReached ? 'Add counter (Upgrade Plan)' : 'Add counter'}</span>
               </button>
               <button
                 type="button"
                 className="um-btn-base um-btn-primary"
+                style={isCashierLimitReached ? { opacity: 0.85 } : undefined}
                 onClick={openAddCashierDrawer}
-                aria-label="Add cashier"
+                aria-label={isCashierLimitReached ? 'Upgrade Plan' : 'Add cashier'}
               >
-                <Icons.UserPlus />
-                <span>Add cashier</span>
+                {isCashierLimitReached ? <CrownIcon color="#fde68a" /> : <Icons.UserPlus />}
+                <span>{isCashierLimitReached ? 'Add cashier (Upgrade Plan)' : 'Add cashier'}</span>
               </button>
             </div>
           </header>

@@ -1,15 +1,22 @@
 // Typed client API wrapper for Adaptive Billing Platform
 import type { StockTransfer, StockTransferLine, CreateStockTransferInput, StockMove } from '../../shared/types.ts';
 import type { RoleModuleAccessConfig } from '../../shared/modules.ts';
-import type {
-  BillingCycle,
-  FeatureKey,
-  PlanFeatureMap,
-  PlanFeatureMeta,
-  SubscriptionPaymentStatus,
-  SubscriptionPlan,
-  SubscriptionStatus,
-  TenantSubscriptionInfo,
+import {
+  getPlanLimits,
+  getSubscriptionLimits,
+  mergePlanLimits,
+  normalizeLimitOverrides,
+  type BillingCycle,
+  type FeatureKey,
+  type PlanFeatureMap,
+  type PlanFeatureMeta,
+  type PlanLimitOverrides,
+  type PlanLimits,
+  type ProStoreOption,
+  type SubscriptionPaymentStatus,
+  type SubscriptionPlan,
+  type SubscriptionStatus,
+  type TenantSubscriptionInfo,
 } from '../../shared/plans.ts';
 
 export const getToken = (): string =>
@@ -1552,6 +1559,9 @@ export interface BulkImportRow {
   matchedItemId?: string | null;
   /** Whether to update the existing product price details */
   updatePrices?: boolean;
+  reconciledReplacementQtyMilli?: number | null;
+  replacementId?: string | null;
+  explicitTempSaleIds?: string[] | null;
 }
 
 export interface BulkImportRowResult {
@@ -1585,7 +1595,10 @@ export const bulkImportItems = (
   branchId?: string | null,
   supplierId?: string | null,
   options?: {
+    supplierName?: string | null;
+    supplierGstin?: string | null;
     supplierInvoiceNumber?: string | null;
+    supplierInvoiceDate?: string | null;
     gstAmountMinor?: number | null;
     purchaseDate?: string | null;
   },
@@ -1597,7 +1610,10 @@ export const bulkImportItems = (
       importBatchId,
       branchId: branchId || undefined,
       supplierId: supplierId || undefined,
+      supplierName: options?.supplierName || undefined,
+      supplierGstin: options?.supplierGstin || undefined,
       supplierInvoiceNumber: options?.supplierInvoiceNumber || undefined,
+      supplierInvoiceDate: options?.supplierInvoiceDate || undefined,
       gstAmountMinor: options?.gstAmountMinor ?? undefined,
       purchaseDate: options?.purchaseDate || undefined,
     }),
@@ -1632,6 +1648,66 @@ export const fetchPendingTemporarySales = (supplierInvoiceNumber?: string) => {
     pendingSales: PendingTemporarySale[];
     summary: { totalPendingCount: number; totalRemainingQty: number };
   }>(`/api/temporary-sales/pending${qs}`);
+};
+
+export const checkTemporarySalesMatch = (supplierInvoiceNumber: string) =>
+  api<{
+    success: boolean;
+    ok?: boolean;
+    supplierInvoiceNumber: string;
+    matches: PendingTemporarySale[];
+    totalUnreconciledQty: number;
+    hasPendingSales: boolean;
+  }>(
+    `/api/temporary-sales/match?supplierInvoiceNumber=${encodeURIComponent(supplierInvoiceNumber.trim().toUpperCase())}`,
+  );
+
+export const reconcileTemporarySaleManual = (
+  id: string,
+  body: { itemId: string; variantId?: string; purchaseId?: string },
+) =>
+  api<{ success: boolean; ok?: boolean; message: string; sale: PendingTemporarySale }>(
+    `/api/temporary-sales/${encodeURIComponent(id)}/reconcile-manual`,
+    { method: 'POST', body: JSON.stringify(body) },
+  );
+
+export interface ClosedBusinessDate {
+  bdate: string;
+  branchId?: string;
+  dayClosingId: string;
+  status: string;
+  closedAt: string;
+  closedByName: string;
+  originalSalesTotalMinor: number;
+  originalNetSalesMinor: number;
+  originalCashMinor: number;
+  invoicesCount: number;
+  lateSalesCount: number;
+  lateSalesTotalMinor: number;
+  cashSalesMinor?: number;
+  upiSalesMinor?: number;
+  cashExpensesMinor?: number;
+  expectedCashMinor?: number;
+  actualCashMinor?: number;
+  revisedSalesTotalMinor?: number;
+}
+
+export const getClosedBusinessDates = (branchId?: string) => {
+  const q = new URLSearchParams();
+  if (branchId) q.set('branchId', branchId);
+  const qs = q.toString();
+  return api<{ success?: boolean; closedDates: ClosedBusinessDate[] }>(
+    `/api/day-closing/closed-dates${qs ? `?${qs}` : ''}`,
+  );
+};
+
+export const getClosedDateDetail = (bdate: string, branchId?: string) => {
+  const q = new URLSearchParams();
+  q.set('bdate', bdate);
+  if (branchId) q.set('branchId', branchId);
+  return api<{ detail: ClosedBusinessDate | null }>(
+    `/api/day-closing/closed-date-detail?${q.toString()}`,
+  );
 };
 
 export const fetchClosedBusinessDates = () =>
@@ -1688,6 +1764,10 @@ export interface TodayWholesaleData {
   totalGstMinor: number;
   outstandingCreditMinor: number;
   paidMinor: number;
+  profitMinor?: number;
+  cogsMinor?: number;
+  marginPct?: number;
+  profitVisible?: boolean;
   compTotalSalesMinor: number;
   compInvoicesCount: number;
   salesChangePct: number | null;
@@ -3279,6 +3359,83 @@ export const extractSupplierInvoice = (payload: {
     body: JSON.stringify(payload),
   });
 
+export interface PurchaseOcrSupplierInfo {
+  name: string;
+  gstin: string;
+  phone: string;
+  email: string;
+  address: string;
+  matchedSupplierId: string | null;
+  matchedSupplierName: string | null;
+  matchConfidence: 'exact' | 'probable' | 'none';
+  uncertainFields: string[];
+}
+
+export interface PurchaseOcrInvoiceInfo {
+  invoiceNumber: string;
+  invoiceDate: string;
+  rawInvoiceDate: string;
+  uncertainFields: string[];
+}
+
+export interface PurchaseOcrProductItem {
+  rowId: string;
+  productName: string;
+  description: string;
+  sizeVariant: string;
+  quantity: number | null;
+  unit: string;
+  purchasePrice: number | null;
+  sellingPrice: number | null;
+  discountAmount: number | null;
+  gstRate: number | null;
+  hsn: string;
+  totalAmount: number | null;
+  matchedItemId: string | null;
+  matchedItemName: string | null;
+  matchedItemUnit: string | null;
+  matchedSellingPrice: number | null;
+  matchedTaxRateBp: number | null;
+  matchConfidence: 'exact' | 'probable' | 'none';
+  rawLine: string;
+  uncertainFields: string[];
+}
+
+export interface PurchaseOcrSummary {
+  subtotal: number | null;
+  discount: number | null;
+  gstAmount: number | null;
+  cgstAmount: number | null;
+  sgstAmount: number | null;
+  igstAmount: number | null;
+  otherCharges: number | null;
+  grandTotal: number | null;
+  calculatedItemsTotal: number;
+  discrepancyWarning: string | null;
+  uncertainFields: string[];
+}
+
+export interface PurchaseInvoiceOcrResult {
+  supplier: PurchaseOcrSupplierInfo;
+  invoice: PurchaseOcrInvoiceInfo;
+  items: PurchaseOcrProductItem[];
+  summary: PurchaseOcrSummary;
+  rawText: string;
+  pages: number;
+  confidence: number | null;
+  warnings: string[];
+}
+
+export const scanPurchaseInvoiceOcr = (payload: {
+  fileName: string;
+  fileData: string;
+  mimeType?: string;
+}) =>
+  api<{ ok: boolean; ocr: PurchaseInvoiceOcrResult }>('/api/purchases/ocr-extract', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
 export const reparseSupplierInvoice = (payload: {
   dataLines: string[];
   headers: string[];
@@ -3352,6 +3509,15 @@ export function triggerBlobDownload(blob: Blob, fallbackFilename: string = 'Invo
 export const exportSupplierInvoiceExcel = async (payload: {
   products: ExtractedSupplierInvoiceItem[];
   invoiceNumber?: string;
+  invoiceMeta?: {
+    supplierName?: string | null;
+    supplierGstin?: string | null;
+    invoiceNumber?: string | null;
+    invoiceDate?: string | null;
+    gstAmount?: number | null;
+    subtotalAmount?: number | null;
+    totalAmount?: number | null;
+  };
 }): Promise<DownloadableExcelBlob> => {
   const invoiceNum = (payload.invoiceNumber || 'INV').replace(/[^\w-]/g, '_');
   const dateStr = new Date().toISOString().slice(0, 10);
@@ -3392,6 +3558,411 @@ export const deleteWholesaleCustomer = (id: string) =>
   api<{ ok: boolean; deleted: boolean }>(`/api/wholesale-customers/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
+
+export interface WholesaleInvoicePayment {
+  id: string;
+  paymentNumber?: string | null;
+  kind: 'receipt' | 'refund';
+  method: 'cash' | 'upi' | 'cheque' | 'bank' | 'card' | string;
+  amountMinor: number;
+  reference?: string | null;
+  note?: string | null;
+  isInitial?: boolean;
+  bdate: string;
+  paymentDate?: string;
+  status: 'posted' | 'reversed' | string;
+  createdByName?: string | null;
+  reversedAt?: string | null;
+  reversalReason?: string | null;
+  reversedByName?: string | null;
+  createdAt?: string;
+}
+
+export interface WholesaleInvoiceCreditNoteSummary {
+  id: string;
+  number: string;
+  status: string;
+  bdate: string;
+  totalMinor: number;
+  profitMinor?: number;
+  refundAmountMinor?: number;
+  refundMode?: string | null;
+  reason?: string | null;
+  createdByName?: string | null;
+  createdAt?: string;
+}
+
+export interface WholesaleInvoiceRow {
+  id: string;
+  tenantId: string;
+  branchId?: string | null;
+  number: string;
+  kind: 'sale' | 'credit_note';
+  status: 'posted' | 'cancelled' | 'voided';
+  bdate: string;
+  createdAt: string;
+  wholesaleCustomerId?: string | null;
+  customerName: string;
+  customerPhone?: string | null;
+  customerGstin?: string | null;
+  placeState?: string;
+  intra?: boolean;
+  billingAddress?: string | null;
+  shippingAddress?: string | null;
+  contactPerson?: string | null;
+  lineCount: number;
+  totalQtyMilli: number;
+  subtotalMinor: number;
+  lineDiscountMinor: number;
+  billDiscountMinor: number;
+  discountMinor: number;
+  taxableMinor: number;
+  cgstMinor: number;
+  sgstMinor: number;
+  igstMinor: number;
+  roundOffMinor: number;
+  totalMinor: number;
+  cogsMinor: number;
+  profitMinor: number;
+  paidMinor: number;
+  balanceMinor: number;
+  returnedMinor: number;
+  paymentStatus: 'paid' | 'partial' | 'unpaid';
+  paymentTerms?: string;
+  linkedInvoiceId?: string | null;
+  refundAmountMinor?: number;
+  refundMode?: string | null;
+  voidReason?: string | null;
+  voidedAt?: string | null;
+  voidedByName?: string | null;
+  shareToken: string;
+  whatsappSendCount?: number;
+  whatsappLastSentAt?: string | null;
+  whatsappLastSentTo?: string | null;
+  whatsappLastLanguage?: string | null;
+  location?: string;
+  payments?: WholesaleInvoicePayment[];
+  creditNotes?: WholesaleInvoiceCreditNoteSummary[];
+  createdByName?: string | null;
+}
+
+export interface WholesaleInvoiceLine {
+  id: string;
+  pos: number;
+  itemId?: string | null;
+  name: string;
+  hsn?: string | null;
+  unit: string;
+  qtyMilli: number;
+  costMinor: number;
+  priceMinor: number;
+  discountMinor: number;
+  taxRateBp: number;
+  inclusive: boolean;
+  taxableMinor: number;
+  cgstMinor: number;
+  sgstMinor: number;
+  igstMinor: number;
+  totalMinor: number;
+  profitMinor: number;
+}
+
+export interface WholesaleInvoiceAuditEntry {
+  id: string;
+  userName: string;
+  action: string;
+  detail: Record<string, any>;
+  reason?: string | null;
+  createdAt: string;
+}
+
+export interface WholesaleInvoiceDetail {
+  invoice: WholesaleInvoiceRow;
+  lines: WholesaleInvoiceLine[];
+  payments: WholesaleInvoicePayment[];
+  creditNotes: WholesaleInvoiceCreditNoteSummary[];
+  auditHistory: WholesaleInvoiceAuditEntry[];
+}
+
+export interface WholesaleInvoicesListResponse {
+  invoices: WholesaleInvoiceRow[];
+  summary: {
+    count: number;
+    validCount: number;
+    totalBilledMinor: number;
+    totalPaidMinor: number;
+    totalOutstandingMinor: number;
+    totalProfitMinor: number;
+  };
+}
+
+export interface WholesaleSalesAnalysisData {
+  period: {
+    isAllTime: boolean;
+    from: string | null;
+    to: string | null;
+  };
+  summary: {
+    totalSalesMinor: number;
+    grossSalesMinor: number;
+    returnsMinor: number;
+    totalProfitMinor: number;
+    totalInvoicesCount: number;
+    totalProductsSold: number;
+    distinctProductsCount: number;
+    totalWholesaleCustomers: number;
+    transactingCustomersCount: number;
+    totalOutstandingMinor: number;
+    totalCollectedMinor: number;
+    avgOrderValueMinor: number;
+    salesGrowthPct: number | null;
+  };
+  profitAnalysis: {
+    grossSubtotalMinor: number;
+    grossRevenueMinor: number;
+    taxableRevenueMinor: number;
+    gstTotalMinor: number;
+    cogsMinor: number;
+    grossProfitMinor: number;
+    discountsMinor: number;
+    returnsAndAdjustmentsMinor: number;
+    returnsMinor: number;
+    netProfitMinor: number;
+    marginPct: number;
+  };
+  salesTrend: Array<{
+    date: string;
+    label: string;
+    invoicesCount: number;
+    salesMinor: number;
+    cogsMinor: number;
+    profitMinor: number;
+  }>;
+  productPerformance: {
+    allProducts: Array<{
+      itemId: string | null;
+      name: string;
+      hsn?: string | null;
+      unit: string;
+      qtySold: number;
+      ordersCount: number;
+      salesMinor: number;
+      cogsMinor: number;
+      profitMinor: number;
+      avgSellingPriceMinor: number;
+      avgCostMinor: number;
+      marginPct: number;
+    }>;
+    bestSelling: Array<{
+      itemId: string | null;
+      name: string;
+      hsn?: string | null;
+      unit: string;
+      qtySold: number;
+      ordersCount: number;
+      salesMinor: number;
+      cogsMinor: number;
+      profitMinor: number;
+      avgSellingPriceMinor: number;
+      avgCostMinor: number;
+      marginPct: number;
+    }>;
+    lowestSelling: Array<{
+      itemId: string | null;
+      name: string;
+      hsn?: string | null;
+      unit: string;
+      qtySold: number;
+      ordersCount: number;
+      salesMinor: number;
+      cogsMinor: number;
+      profitMinor: number;
+      avgSellingPriceMinor: number;
+      avgCostMinor: number;
+      marginPct: number;
+    }>;
+  };
+  customerPerformance: Array<{
+    customerId: string | null;
+    customerName: string;
+    gstin?: string | null;
+    phone?: string | null;
+    invoicesCount: number;
+    totalPurchasesMinor: number;
+    profitMinor: number;
+    paidMinor: number;
+    outstandingMinor: number;
+    lastPurchaseDate?: string | null;
+  }>;
+  paymentAnalysis: {
+    cashMinor: number;
+    upiMinor: number;
+    chequeMinor: number;
+    bankMinor: number;
+    cardMinor: number;
+    creditSalesMinor: number;
+    outstandingReceivablesMinor: number;
+    initialCollectionsMinor: number;
+    subsequentCollectionsMinor: number;
+    totalCollectedMinor: number;
+    methods: Array<{
+      key: string;
+      label: string;
+      amountMinor: number;
+      count: number;
+    }>;
+    subsequentSettlements: Array<{
+      id: string;
+      paymentNumber?: string | null;
+      method: string;
+      amountMinor: number;
+      reference?: string | null;
+      bdate: string;
+      paymentDate: string;
+      invoiceNumber?: string | null;
+      customerName: string;
+      recordedByName?: string | null;
+    }>;
+  };
+  returnsAndCancellations: {
+    returnsCount: number;
+    returnedQty: number;
+    returnsMinor: number;
+    totalRefundAmountMinor: number;
+    profitAdjustmentMinor: number;
+    voidedCount: number;
+    voidedTotalMinor: number;
+    voidedProfitMinor: number;
+    returns: Array<{
+      id: string;
+      number: string;
+      bdate: string;
+      customerName: string;
+      origInvoiceNumber?: string | null;
+      returnedQty: number;
+      totalMinor: number;
+      cogsReversedMinor: number;
+      profitAdjustmentMinor: number;
+      refundAmountMinor: number;
+      refundMode?: string | null;
+      reason?: string | null;
+    }>;
+    voidedInvoices: Array<{
+      id: string;
+      number: string;
+      bdate: string;
+      customerName: string;
+      totalMinor: number;
+      profitMinor: number;
+      voidReason?: string | null;
+      voidedAt?: string | null;
+      voidedByName?: string | null;
+    }>;
+  };
+}
+
+export const fetchWholesaleInvoices = (params?: {
+  from?: string;
+  to?: string;
+  customerId?: string;
+  paymentStatus?: string;
+  status?: string;
+  kind?: string;
+  q?: string;
+  limit?: number;
+}) => {
+  const qs = new URLSearchParams();
+  if (params?.from) qs.set('from', params.from);
+  if (params?.to) qs.set('to', params.to);
+  if (params?.customerId) qs.set('customerId', params.customerId);
+  if (params?.paymentStatus) qs.set('paymentStatus', params.paymentStatus);
+  if (params?.status) qs.set('status', params.status);
+  if (params?.kind) qs.set('kind', params.kind);
+  if (params?.q) qs.set('q', params.q);
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const query = qs.toString() ? `?${qs.toString()}` : '';
+  return api<WholesaleInvoicesListResponse>(`/api/wholesale/invoices${query}`);
+};
+
+export const fetchWholesaleInvoiceDetail = (id: string) =>
+  api<WholesaleInvoiceDetail>(`/api/wholesale/invoices/${encodeURIComponent(id)}`);
+
+export const createWholesaleInvoice = (payload: any) =>
+  api<any>('/api/wholesale/invoices', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+export const recordWholesaleInvoicePayment = (
+  id: string,
+  payload: { amountMinor: number; method: string; reference?: string; note?: string; bdate?: string }
+) =>
+  api<{ invoice: WholesaleInvoiceRow; payment: WholesaleInvoicePayment }>(
+    `/api/wholesale/invoices/${encodeURIComponent(id)}/payments`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+
+export const voidWholesaleInvoice = (id: string, reason: string) =>
+  api<{ invoice: WholesaleInvoiceRow }>(`/api/wholesale/invoices/${encodeURIComponent(id)}/void`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  });
+
+export const createWholesaleInvoiceReturn = (
+  id: string,
+  payload: {
+    lines: Array<{ origLineId: string; qtyMilli: number; restock?: boolean; condition?: 'resellable' | 'damaged' | 'defective' }>;
+    reason: string;
+    refundMode: string;
+    refundReference?: string;
+  }
+) =>
+  api<{ creditNoteId: string; number: string; totalMinor: number }>(
+    `/api/wholesale/invoices/${encodeURIComponent(id)}/returns`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+
+export const trackWholesaleInvoiceWhatsapp = (
+  id: string,
+  payload: { phone: string; language?: 'en' | 'ta'; saveToCustomer?: boolean }
+) =>
+  api<{ success: boolean; sendCount: number; lastSentAt: string; lastSentTo: string; lastLanguage: 'en' | 'ta' }>(
+    `/api/wholesale/invoices/${encodeURIComponent(id)}/whatsapp-track`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+
+export const downloadWholesaleInvoicePdf = async (invoiceId: string): Promise<DownloadableInvoiceBlob> => {
+  const { blob, filename } = await apiBlob(
+    `/api/wholesale/invoices/${encodeURIComponent(invoiceId)}/download-pdf`
+  );
+  const resBlob = blob as DownloadableInvoiceBlob;
+  resBlob.filename = filename || `Wholesale_Invoice_${invoiceId}.pdf`;
+  return resBlob;
+};
+
+export const fetchWholesaleSalesAnalysis = (params?: {
+  from?: string;
+  to?: string;
+  allTime?: boolean;
+  preset?: string;
+}) => {
+  const qs = new URLSearchParams();
+  if (params?.allTime) qs.set('allTime', '1');
+  if (params?.preset) qs.set('preset', params.preset);
+  if (params?.from) qs.set('from', params.from);
+  if (params?.to) qs.set('to', params.to);
+  const query = qs.toString() ? `?${qs.toString()}` : '';
+  return api<WholesaleSalesAnalysisData>(`/api/wholesale/sales-analysis${query}`);
+};
 
 export type { RoleModuleAccessConfig };
 
@@ -3469,12 +4040,16 @@ export async function checkDeveloperStatus(): Promise<boolean> {
 // Subscription Plans & Customer Subscription Management API
 // ============================================================================
 
+export { getPlanLimits, getSubscriptionLimits, mergePlanLimits, normalizeLimitOverrides };
 export type {
   SubscriptionPlan,
   TenantSubscriptionInfo,
   FeatureKey,
   PlanFeatureMap,
   PlanFeatureMeta,
+  PlanLimitOverrides,
+  PlanLimits,
+  ProStoreOption,
   BillingCycle,
   SubscriptionStatus,
   SubscriptionPaymentStatus,
@@ -3503,6 +4078,7 @@ export async function fetchMySubscription() {
 export async function renewMySubscription(payload: {
   planId?: string;
   planCode?: string;
+  proStoreOption?: ProStoreOption | null;
   billingCycle?: BillingCycle;
   paymentRef?: string;
   notes?: string;
@@ -3617,6 +4193,7 @@ export async function manageCustomerTrial(
   payload?: {
     action?: 'start_trial' | 'extend_trial' | 'manage_trial';
     planCode?: string;
+    proStoreOption?: ProStoreOption | null;
     startDate?: string;
     expiryDate?: string;
     durationDays?: number;
@@ -3641,6 +4218,7 @@ export async function updateAdminSubscription(
     action?: string;
     planId?: string;
     planCode?: string;
+    proStoreOption?: ProStoreOption | null;
     billingCycle?: BillingCycle;
     startDate?: string;
     expiryDate?: string;
@@ -3686,6 +4264,7 @@ export async function updateAdminCustomerModules(
   tenantId: string,
   payload: {
     moduleOverrides?: Partial<Record<FeatureKey, boolean | null>>;
+    limitOverrides?: PlanLimitOverrides | null;
     resetToPlanDefaults?: boolean;
     notes?: string;
   }
@@ -3717,6 +4296,705 @@ export async function updateAdminCustomerRoleModules(
     }
   );
 }
+
+// ---------------------------------------------------------------------------
+// Multi-Tenant Billing, Neon Provisioning & Isolated Backup API Helpers
+// ---------------------------------------------------------------------------
+
+export async function fetchPublicPlans() {
+  return api<{ success: boolean; plans: SubscriptionPlan[] }>('/api/plans/public');
+}
+
+export async function createSubscriptionPaymentOrder(payload: {
+  planCode: string;
+  billingCycle: BillingCycle;
+}) {
+  return api<{
+    success: boolean;
+    orderId: string;
+    gatewayOrderId: string | null;
+    gateway: string;
+    keyId: string | null;
+    amountMinor: number;
+    currency: string;
+    planCode: string;
+    billingCycle: BillingCycle;
+  }>('/api/billing/subscription/create-order', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function verifySubscriptionPayment(payload: {
+  orderId?: string;
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+}) {
+  return api<{
+    success: boolean;
+    provisioning: {
+      tenantId: string;
+      databaseName: string;
+      provisioningStatus: string;
+      error?: string;
+    };
+    subscription: TenantSubscriptionInfo;
+  }>('/api/billing/subscription/verify-payment', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchProvisioningStatus() {
+  return api<{
+    success: boolean;
+    tenantId: string;
+    shopName: string;
+    databaseName: string | null;
+    databaseHost: string | null;
+    subscriptionPlan: string;
+    subscriptionStatus: string;
+    paymentStatus: string;
+    provisioningStatus: string;
+    provisioningError: string | null;
+    provisionedAt: string | null;
+  }>('/api/billing/subscription/provisioning-status');
+}
+
+export async function retryTenantProvisioning() {
+  return api<{
+    success: boolean;
+    provisioning: {
+      tenantId: string;
+      databaseName: string;
+      provisioningStatus: string;
+      error?: string;
+    };
+    subscription: TenantSubscriptionInfo;
+  }>('/api/billing/subscription/retry-provisioning', {
+    method: 'POST',
+  });
+}
+
+export async function triggerAdminTenantBackup(tenantId: string) {
+  return api<{
+    success: boolean;
+    backup: {
+      backupId: string;
+      databaseName: string;
+      tableCount: number;
+      totalRows: number;
+    };
+  }>(`/api/admin/tenants/${encodeURIComponent(tenantId)}/backup`, {
+    method: 'POST',
+  });
+}
+
+export interface AdminTenantDbRow {
+  id: string;
+  shopName?: string | null;
+  ownerName?: string | null;
+  email?: string | null;
+  mobileNumber?: string | null;
+  databaseName?: string | null;
+  databaseHost?: string | null;
+  subscriptionPlan?: string | null;
+  subscriptionStatus?: string | null;
+  paymentStatus?: string | null;
+  provisioningStatus?: string | null;
+  provisioningError?: string | null;
+  provisionedAt?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface ActiveTenantPoolRow {
+  tenantId: string;
+  databaseName: string | null;
+  databaseHost: string | null;
+  lastUsedAt: string;
+}
+
+export async function fetchAdminTenants() {
+  return api<{
+    success: boolean;
+    tenants: AdminTenantDbRow[];
+    activePools: ActiveTenantPoolRow[];
+    neonConfigured: boolean;
+    provisionMode: string;
+  }>('/api/admin/tenants');
+}
+
+export async function provisionAdminTenantDb(tenantId: string, forceRetry = false) {
+  return api<{
+    success: boolean;
+    provisioning: {
+      tenantId: string;
+      databaseName: string;
+      databaseHost?: string | null;
+      provisioningStatus: string;
+      alreadyProvisioned?: boolean;
+      error?: string;
+    };
+    subscription: TenantSubscriptionInfo;
+  }>(`/api/admin/tenants/${encodeURIComponent(tenantId)}/provision`, {
+    method: 'POST',
+    body: JSON.stringify({ forceRetry }),
+  });
+}
+
+export async function deleteAdminTenantDb(tenantId: string, deleteTenantRecord = false) {
+  return api<{
+    success: boolean;
+    tenantId: string;
+    databaseName: string | null;
+    deletedFromNeon: boolean;
+    deletedTenantRecord: boolean;
+    message: string;
+  }>(`/api/admin/tenants/${encodeURIComponent(tenantId)}/database`, {
+    method: 'DELETE',
+    body: JSON.stringify({ deleteTenantRecord }),
+  });
+}
+
+// ==========================================
+// DAMAGED & DEFECTIVE STOCK & SUPPLIER RETURNS
+// ==========================================
+
+export interface DamagedStockItem {
+  id: string;
+  tenantId?: string;
+  tenant_id?: string;
+  branchId?: string;
+  branch_id?: string;
+  damageNumber?: string;
+  damage_number?: string;
+  itemId?: string;
+  item_id?: string;
+  itemName?: string;
+  item_name?: string;
+  category?: string;
+  sku?: string;
+  barcode?: string;
+  qtyMilli?: number;
+  qty_milli?: number;
+  unit: string;
+  rollNo?: string;
+  roll_no?: string;
+  batchNo?: string;
+  batch_no?: string;
+  size?: string;
+  colour?: string;
+  design?: string;
+  fabricType?: string;
+  fabric_type?: string;
+  purchaseId?: string;
+  purchase_id?: string;
+  supplierId?: string;
+  supplier_id?: string;
+  supplierName?: string;
+  supplier_name?: string;
+  originalPurchaseNumber?: string;
+  original_purchase_number?: string;
+  supplierReturnNumber?: string;
+  supplier_return_number?: string;
+  supplierReturnDate?: string;
+  supplier_return_date?: string;
+  dispatchDate?: string;
+  dispatch_date?: string;
+  dispatchRef?: string;
+  dispatch_ref?: string;
+  replacementReceivedDate?: string;
+  replacement_received_date?: string;
+  replacementNumber?: string;
+  replacement_number?: string;
+  damageDate?: string;
+  damage_date?: string;
+  damageReason?: string;
+  damage_reason?: string;
+  customReason?: string;
+  custom_reason?: string;
+  notes?: string;
+  photoUrl?: string;
+  photo_url?: string;
+  status: 'DAMAGED' | 'DEFECTIVE' | 'RETURN_PENDING' | 'SENT_TO_SUPPLIER' | 'REPLACEMENT_PENDING' | 'SCRAPPED' | 'RESOLVED';
+  classification: 'DAMAGED' | 'DEFECTIVE';
+  reporterName?: string;
+  reporter_name?: string;
+  createdAt?: string;
+  created_at?: string;
+  updatedAt?: string;
+  updated_at?: string;
+}
+
+export interface DamagedStockStats {
+  damagedCount?: number;
+  damaged_count?: number;
+  damagedQtyMilli?: number;
+  damaged_qty_milli?: number;
+  defectiveCount?: number;
+  defective_count?: number;
+  defectiveQtyMilli?: number;
+  defective_qty_milli?: number;
+  returnPendingCount?: number;
+  return_pending_count?: number;
+  returnPendingQtyMilli?: number;
+  return_pending_qty_milli?: number;
+  sentToSupplierCount?: number;
+  sent_to_supplier_count?: number;
+  sentToSupplierQtyMilli?: number;
+  sent_to_supplier_qty_milli?: number;
+  replacementPendingCount?: number;
+  replacement_pending_count?: number;
+  replacementPendingQtyMilli?: number;
+  replacement_pending_qty_milli?: number;
+  scrappedCount?: number;
+  scrapped_count?: number;
+  scrappedQtyMilli?: number;
+  scrapped_qty_milli?: number;
+  resolvedCount?: number;
+  resolved_count?: number;
+  resolvedQtyMilli?: number;
+  resolved_qty_milli?: number;
+  totalRecords?: number;
+  total_records?: number;
+}
+
+export interface SupplierReturnLine {
+  id: string;
+  returnId?: string;
+  return_id?: string;
+  damagedStockId?: string;
+  damaged_stock_id?: string;
+  damageNumber?: string;
+  damage_number?: string;
+  customerReturnDate?: string;
+  customer_return_date?: string;
+  itemId?: string;
+  item_id?: string;
+  itemName?: string;
+  item_name?: string;
+  sku?: string;
+  barcode?: string;
+  qtyMilli?: number;
+  qty_milli?: number;
+  unit: string;
+  unitCostMinor?: number;
+  unit_cost_minor?: number;
+  rollNo?: string;
+  roll_no?: string;
+  batchNo?: string;
+  batch_no?: string;
+  size?: string;
+  colour?: string;
+  design?: string;
+  fabricType?: string;
+  fabric_type?: string;
+  returnReason?: string;
+  return_reason?: string;
+  replacedQtyMilli?: number;
+  replaced_qty_milli?: number;
+  pendingQtyMilli?: number;
+  pending_qty_milli?: number;
+  notes?: string;
+  createdAt?: string;
+  created_at?: string;
+}
+
+export interface SupplierReturn {
+  id: string;
+  tenantId?: string;
+  tenant_id?: string;
+  branchId?: string;
+  branch_id?: string;
+  returnNumber?: string;
+  return_number?: string;
+  returnDate?: string;
+  return_date?: string;
+  dispatchDate?: string;
+  dispatch_date?: string;
+  dispatchRef?: string;
+  dispatch_ref?: string;
+  customerReturnDate?: string;
+  customer_return_date?: string;
+  damageNumber?: string;
+  damage_number?: string;
+  supplierId?: string;
+  supplier_id?: string;
+  supplierName?: string;
+  supplier_name?: string;
+  supplierGstin?: string;
+  supplier_gstin?: string;
+  supplierPhone?: string;
+  supplier_phone?: string;
+  purchaseId?: string;
+  purchase_id?: string;
+  originalPurchaseNumber?: string;
+  original_purchase_number?: string;
+  replacementReceivedDate?: string;
+  replacement_received_date?: string;
+  replacementNumber?: string;
+  replacement_number?: string;
+  status: 'DRAFT' | 'PENDING_APPROVAL' | 'APPROVED' | 'READY_TO_DISPATCH' | 'SENT_TO_SUPPLIER' | 'PARTIALLY_REPLACED' | 'FULLY_REPLACED' | 'REFUND_PENDING' | 'CREDIT_NOTE_RECEIVED' | 'CLOSED' | 'REJECTED';
+  returnType?: 'REPLACEMENT' | 'REFUND' | 'CREDIT_NOTE' | 'SCRAP';
+  return_type?: 'REPLACEMENT' | 'REFUND' | 'CREDIT_NOTE' | 'SCRAP';
+  totalItems?: number;
+  total_items?: number;
+  totalQtyMilli?: number;
+  total_qty_milli?: number;
+  notes?: string;
+  creatorName?: string;
+  creator_name?: string;
+  createdAt?: string;
+  created_at?: string;
+  lines: SupplierReturnLine[];
+}
+
+export interface SupplierReplacement {
+  id: string;
+  tenantId?: string;
+  tenant_id?: string;
+  branchId?: string;
+  branch_id?: string;
+  replacementNumber?: string;
+  replacement_number?: string;
+  returnId?: string;
+  return_id?: string;
+  returnLineId?: string;
+  return_line_id?: string;
+  returnNumber?: string;
+  return_number?: string;
+  returnDate?: string;
+  return_date?: string;
+  dispatchDate?: string;
+  dispatch_date?: string;
+  dispatchRef?: string;
+  dispatch_ref?: string;
+  customerReturnDate?: string;
+  customer_return_date?: string;
+  damageNumber?: string;
+  damage_number?: string;
+  supplierId?: string;
+  supplier_id?: string;
+  supplierName?: string;
+  supplier_name?: string;
+  challanNo?: string;
+  challan_no?: string;
+  receivedDate?: string;
+  received_date?: string;
+  originalItemId?: string;
+  original_item_id?: string;
+  originalItemName?: string;
+  original_item_name?: string;
+  originalSku?: string;
+  original_sku?: string;
+  replacementItemId?: string;
+  replacement_item_id?: string;
+  replacementItemName?: string;
+  replacement_item_name?: string;
+  replacementSku?: string;
+  replacement_sku?: string;
+  qtyMilli?: number;
+  qty_milli?: number;
+  unit: string;
+  condition: 'GOOD' | 'DAMAGED' | 'DEFECTIVE' | 'SHORT_RECEIVED' | 'WRONG_PRODUCT';
+  batchNo?: string;
+  batch_no?: string;
+  rollNo?: string;
+  roll_no?: string;
+  size?: string;
+  colour?: string;
+  design?: string;
+  fabricType?: string;
+  fabric_type?: string;
+  notes?: string;
+  receiverName?: string;
+  receiver_name?: string;
+  createdAt?: string;
+  created_at?: string;
+  deliveredQtyMilli?: number;
+  delivered_qty_milli?: number;
+  claimedQtyMilli?: number;
+  claimed_qty_milli?: number;
+  extraQtyMilli?: number;
+  extra_qty_milli?: number;
+  extraClassification?: 'NONE' | 'FREE_REPLACEMENT' | 'CLAIM_ADJUSTMENT' | 'PAID_PURCHASE' | 'UNVERIFIED';
+  extra_classification?: string;
+  extraCondition?: 'GOOD' | 'DAMAGED' | 'DEFECTIVE' | 'PENDING_INSPECTION';
+  extra_condition?: string;
+  extraSaleableQtyMilli?: number;
+  extra_saleable_qty_milli?: number;
+  extraDamagedQtyMilli?: number;
+  extra_damaged_qty_milli?: number;
+  extraUnverifiedQtyMilli?: number;
+  extra_unverified_qty_milli?: number;
+  originalDamagedQtyMilli?: number;
+  original_damaged_qty_milli?: number;
+  totalSaleableQtyMilli?: number;
+  total_saleable_qty_milli?: number;
+  totalDamagedQtyMilli?: number;
+  total_damaged_qty_milli?: number;
+  adjustedReturnId?: string;
+  adjusted_return_id?: string;
+  adjustedReturnLineId?: string;
+  adjusted_return_line_id?: string;
+  adjustedReturnNumber?: string;
+  adjusted_return_number?: string;
+  purchaseId?: string;
+  purchase_id?: string;
+  extraPurchaseNumber?: string;
+  extra_purchase_number?: string;
+  extraCostMinor?: number;
+  extra_cost_minor?: number;
+  extraTaxRateBp?: number;
+  extra_tax_rate_bp?: number;
+  supplierInvoiceNo?: string;
+  supplier_invoice_no?: string;
+  supplierInvoiceDate?: string;
+  supplier_invoice_date?: string;
+  supplierConfirmationStatus?: 'CONFIRMED' | 'PENDING_CONFIRMATION' | 'RESOLVED';
+  supplier_confirmation_status?: string;
+  supplierConfirmationNotes?: string;
+  supplier_confirmation_notes?: string;
+  approvedBy?: string;
+  approved_by?: string;
+  approverName?: string;
+  approver_name?: string;
+  approvedAt?: string;
+  approved_at?: string;
+  originalPurchaseNumber?: string;
+  original_purchase_number?: string;
+  originalSupplierInvoiceNumber?: string;
+  original_supplier_invoice_number?: string;
+  originalDefectiveQtyMilli?: number;
+  original_defective_qty_milli?: number;
+  lineReplacedQtyMilli?: number;
+  line_replaced_qty_milli?: number;
+  linePendingQtyMilli?: number;
+  line_pending_qty_milli?: number;
+  returnStatus?: string;
+  return_status?: string;
+  reconciledQtyMilli?: number;
+  reconciled_qty_milli?: number;
+}
+
+export const fetchDamagedStock = (params?: {
+  status?: string;
+  classification?: string;
+  search?: string;
+  from?: string;
+  to?: string;
+  supplierId?: string;
+}) => {
+  const q = new URLSearchParams();
+  if (params?.status && params.status !== 'ALL') q.set('status', params.status);
+  if (params?.classification && params.classification !== 'ALL') q.set('classification', params.classification);
+  if (params?.search) q.set('search', params.search);
+  if (params?.from) q.set('from', params.from);
+  if (params?.to) q.set('to', params.to);
+  if (params?.supplierId) q.set('supplierId', params.supplierId);
+  const qs = q.toString();
+  return api<{ damagedStock: DamagedStockItem[] }>(`/api/inventory/damaged-stock${qs ? `?${qs}` : ''}`);
+};
+
+export const fetchDamagedStockStats = () =>
+  api<{ stats: DamagedStockStats }>(`/api/inventory/damaged-stock/stats`);
+
+export const createDamagedStock = (data: {
+  itemId: string;
+  qtyMilli?: number;
+  qty?: number;
+  classification?: 'DAMAGED' | 'DEFECTIVE';
+  damageReason: string;
+  customReason?: string;
+  unit?: string;
+  rollNo?: string;
+  batchNo?: string;
+  size?: string;
+  colour?: string;
+  design?: string;
+  fabricType?: string;
+  purchaseId?: string;
+  supplierId?: string;
+  damageDate?: string;
+  notes?: string;
+  photoUrl?: string;
+}) =>
+  api<{ success: boolean; damagedStock: DamagedStockItem }>(`/api/inventory/damaged-stock`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+
+export const scrapDamagedStock = (id: string, reason?: string) =>
+  api<{ success: boolean; message: string }>(`/api/inventory/damaged-stock/${id}/scrap`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  });
+
+export const fetchSupplierReturns = (params?: {
+  status?: string;
+  search?: string;
+  supplierId?: string;
+}) => {
+  const q = new URLSearchParams();
+  if (params?.status && params.status !== 'ALL') q.set('status', params.status);
+  if (params?.search) q.set('search', params.search);
+  if (params?.supplierId) q.set('supplierId', params.supplierId);
+  const qs = q.toString();
+  return api<{ supplierReturns: SupplierReturn[] }>(`/api/inventory/supplier-returns${qs ? `?${qs}` : ''}`);
+};
+
+export const createSupplierReturn = (data: {
+  supplierId: string;
+  purchaseId?: string;
+  returnType?: 'REPLACEMENT' | 'REFUND' | 'CREDIT_NOTE' | 'SCRAP';
+  returnDate?: string;
+  notes?: string;
+  lines: Array<{
+    damagedStockId?: string;
+    itemId: string;
+    qtyMilli?: number;
+    qty?: number;
+    unit?: string;
+    rollNo?: string;
+    batchNo?: string;
+    size?: string;
+    colour?: string;
+    design?: string;
+    fabricType?: string;
+    returnReason: string;
+    unitCostMinor?: number;
+    notes?: string;
+  }>;
+}) =>
+  api<{ success: boolean; supplierReturn: SupplierReturn }>(`/api/inventory/supplier-returns`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+
+export const dispatchSupplierReturn = (
+  id: string,
+  data: { dispatchDate?: string; dispatchRef: string; notes?: string },
+) =>
+  api<{ success: boolean; message: string }>(`/api/inventory/supplier-returns/${id}/dispatch`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+
+export const rejectSupplierReturn = (id: string, reason?: string) =>
+  api<{ success: boolean; message: string }>(`/api/inventory/supplier-returns/${id}/reject`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  });
+
+export const fetchSupplierReplacements = (params?: {
+  returnId?: string;
+  supplierId?: string;
+  itemId?: string;
+  from?: string;
+  to?: string;
+  statusFilter?: string;
+  search?: string;
+}) => {
+  const q = new URLSearchParams();
+  if (params?.returnId) q.set('returnId', params.returnId);
+  if (params?.supplierId) q.set('supplierId', params.supplierId);
+  if (params?.itemId) q.set('itemId', params.itemId);
+  if (params?.from) q.set('from', params.from);
+  if (params?.to) q.set('to', params.to);
+  if (params?.statusFilter && params.statusFilter !== 'ALL') q.set('statusFilter', params.statusFilter);
+  if (params?.search) q.set('search', params.search);
+  const qs = q.toString();
+  return api<{ supplierReplacements: SupplierReplacement[] }>(`/api/inventory/supplier-replacements${qs ? `?${qs}` : ''}`);
+};
+
+export const fetchPendingSupplierClaims = (params: {
+  supplierId: string;
+  excludeReturnId?: string;
+  excludeLineId?: string;
+}) => {
+  const q = new URLSearchParams();
+  q.set('supplierId', params.supplierId);
+  if (params.excludeReturnId) q.set('excludeReturnId', params.excludeReturnId);
+  if (params.excludeLineId) q.set('excludeLineId', params.excludeLineId);
+  return api<{ pendingClaims: any[] }>(`/api/inventory/supplier-returns/pending-claims?${q.toString()}`);
+};
+
+export const fetchSupplierReplacementMovements = (id: string) =>
+  api<{ stockMoves: any[] }>(`/api/inventory/supplier-replacements/${id}/movements`);
+
+export const fetchSupplierReplacementsByInvoice = (invoiceNo: string) =>
+  api<{ invoiceNo: string; replacements: any[]; totalAlreadyReceivedMilli: number }>(
+    `/api/inventory/supplier-replacements/by-invoice?invoiceNo=${encodeURIComponent(invoiceNo)}`,
+  );
+
+export const classifyUnverifiedReplacement = (id: string, data: {
+  targetClassification: 'FREE_REPLACEMENT' | 'CLAIM_ADJUSTMENT' | 'PAID_PURCHASE' | 'SCRAP_OR_DEFECTIVE';
+  reason: string;
+  notes?: string;
+  adjustedReturnId?: string;
+  adjustedReturnLineId?: string;
+  extraCostMinor?: number;
+  extraTaxRateBp?: number;
+  supplierInvoiceNo?: string;
+  supplierInvoiceDate?: string;
+}) =>
+  api<{ success: boolean; supplierReplacement: SupplierReplacement }>(
+    `/api/inventory/supplier-replacements/${id}/classify-unverified`,
+    {
+      method: 'POST',
+      body: JSON.stringify(data),
+    },
+  );
+
+export const createSupplierReplacement = (data: {
+  returnId?: string;
+  returnLineId?: string;
+  items?: any[];
+  replacementItemId?: string;
+  deliveredQty?: number;
+  deliveredQtyMilli?: number;
+  claimedQty?: number;
+  claimedQtyMilli?: number;
+  extraQty?: number;
+  extraQtyMilli?: number;
+  extraClassification?: 'NONE' | 'FREE_REPLACEMENT' | 'CLAIM_ADJUSTMENT' | 'PAID_PURCHASE' | 'UNVERIFIED';
+  originalCondition?: 'GOOD' | 'DAMAGED' | 'DEFECTIVE' | 'PENDING_INSPECTION';
+  originalGoodQty?: number;
+  originalDamagedQty?: number;
+  extraCondition?: 'GOOD' | 'DAMAGED' | 'DEFECTIVE' | 'PENDING_INSPECTION';
+  extraGoodQty?: number;
+  extraDamagedQty?: number;
+  adjustedReturnId?: string;
+  adjustedReturnLineId?: string;
+  extraCostMinor?: number;
+  extraTaxRateBp?: number;
+  supplierInvoiceNo?: string;
+  supplierInvoiceDate?: string;
+  supplierConfirmationNotes?: string;
+  qtyMilli?: number;
+  qty?: number;
+  unit?: string;
+  condition?: 'GOOD' | 'DAMAGED' | 'DEFECTIVE' | 'SHORT_RECEIVED' | 'WRONG_PRODUCT';
+  challanNo?: string;
+  receivedDate?: string;
+  batchNo?: string;
+  rollNo?: string;
+  size?: string;
+  colour?: string;
+  design?: string;
+  fabricType?: string;
+  notes?: string;
+  idempotencyKey?: string;
+}) =>
+  api<{ success: boolean; count?: number; supplierReplacement?: SupplierReplacement; supplierReplacements?: SupplierReplacement[]; nextReturnStatus?: string }>(
+    `/api/inventory/supplier-replacements`,
+    {
+      method: 'POST',
+      body: JSON.stringify(data),
+    },
+  );
 
 
 

@@ -15,7 +15,12 @@ import {
   verifyPassword,
 } from '../security.ts';
 import { parseEmail, parseShopFields, shopView } from '../shopFields.ts';
-import { j } from '../db/index.ts';
+import { j, type DB } from '../db/index.ts';
+import {
+  getTenantDb,
+  resolveCandidateTenantsFromDirectory,
+  syncUserToDirectory,
+} from '../db/tenantManager.ts';
 import { enqueuePasswordResetLinkEmail, getMailerConfig } from '../services/mailer.ts';
 import { ensureTenantSubscriptionRow, getTenantSubscription } from '../services/subscriptionService.ts';
 
@@ -57,7 +62,7 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
   const issueToken = (u: any) =>
     signToken({ sub: u.id, tid: u.tenantId, ph: passwordStamp(u.passwordHash), role: u.role, branchId: u.branchId ?? u.branch_id ?? null }, tokens.secret, tokens.ttlSeconds);
 
-  // Create a new shop and its first (owner) user.
+  // Create a new shop and its first (owner) user in Master DB (ready for plan payment & Neon DB provisioning).
   r.post('/api/auth/register', async (ctx) => {
     rateLimit(`reg:${ctx.ip}`, 10, 60 * 60_000);
     const b = ctx.body ?? {};
@@ -65,37 +70,85 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
     const ownerName = V.str(b.ownerName, 'Your name', { required: true, max: 80 });
     const email = parseEmail(b.email);
     weak(b.password);
-    if (await ctx.db.one('SELECT 1 AS x FROM users WHERE lower(email) = ?', [email])) {
+    const existingInUsers = await ctx.masterDb.one('SELECT 1 AS x FROM users WHERE lower(email) = ?', [email]);
+    const existingInDir = await ctx.masterDb.one('SELECT 1 AS x FROM master_user_directory WHERE lower(email) = ?', [email]);
+    if (existingInUsers || existingInDir) {
       throw conflict('An account with this email already exists. Please sign in instead.', 'EMAIL_TAKEN');
     }
     const tenantId = newId('t');
     const userId = newId('u');
     const passwordHash = hashPassword(b.password);
+    const planCode = b.planCode ? String(b.planCode).trim().toUpperCase() : 'STANDARD';
+    const rawProStores = b.proStoreOption ?? b.proStores;
+    const proStoreOption = planCode === 'PRO' ? (Number(rawProStores) === 5 ? 5 : 3) : null;
+    const isTrial = b.startTrial === true;
+    const subStatus = isTrial ? 'trial' : 'pending_payment';
+    const payStatus = isTrial ? 'trial' : 'pending';
+    const provStatus = 'pending_payment';
+
     try {
-      await ctx.db.tx(async (q) => {
+      await ctx.masterDb.tx(async (q) => {
         await q.exec(
-          `INSERT INTO tenants (id, name, business_type, gstin, state_code, address, phone, upi_id, invoice_prefix, language, locations)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb)`,
-          [tenantId, shop.name, shop.businessType, shop.gstin, shop.stateCode, shop.address, shop.phone, shop.upiId, shop.invoicePrefix, shop.language, j(shop.locations)],
+          `INSERT INTO tenants
+            (id, name, shop_name, owner_name, email, owner_email, mobile_number, phone, business_type, gstin, state_code, address, upi_id, invoice_prefix, language, locations, plan, subscription_plan, pro_store_option, subscription_status, payment_status, provisioning_status, pending_admin_password_hash)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            tenantId,
+            shop.name,
+            shop.name,
+            ownerName,
+            email,
+            email,
+            shop.phone,
+            shop.phone,
+            shop.businessType,
+            shop.gstin,
+            shop.stateCode,
+            shop.address,
+            shop.upiId,
+            shop.invoicePrefix,
+            shop.language,
+            j(shop.locations),
+            planCode.toLowerCase(),
+            planCode,
+            proStoreOption,
+            subStatus,
+            payStatus,
+            provStatus,
+            passwordHash,
+          ],
         );
-        await q.exec(`INSERT INTO users (id, tenant_id, name, email, password_hash, role, last_login_at) VALUES (?, ?, ?, ?, ?, 'owner', now())`, [userId, tenantId, ownerName, email, passwordHash]);
+        await q.exec(
+          `INSERT INTO users (id, tenant_id, name, email, password_hash, role, last_login_at)
+           VALUES (?, ?, ?, ?, ?, 'owner', now())`,
+          [userId, tenantId, ownerName, email, passwordHash]
+        );
         await ensureTenantSubscriptionRow(q, tenantId, {
           customerUserId: userId,
           activatedBy: userId,
           activatedByName: ownerName,
-          defaultPlanCode: b.planCode ? String(b.planCode).toUpperCase() : 'STANDARD',
-          status: b.startTrial === true ? 'trial' : 'new',
-          paymentStatus: b.startTrial === true ? 'trial' : 'pending',
-          days: b.startTrial === true ? 14 : 30,
+          defaultPlanCode: planCode,
+          proStoreOption,
+          status: subStatus,
+          paymentStatus: payStatus,
+          days: isTrial ? 14 : 30,
         });
-        await audit(q, ctx, { action: 'shop.create', entity: 'tenant', entityId: tenantId, tenantId, userId, userName: ownerName, detail: { name: shop.name, businessType: shop.businessType } });
+        await audit(q, ctx, { action: 'shop.create', entity: 'tenant', entityId: tenantId, tenantId, userId, userName: ownerName, detail: { name: shop.name, businessType: shop.businessType, planCode, proStoreOption } });
+      });
+      await syncUserToDirectory(ctx.masterDb, {
+        tenantId,
+        userId,
+        email,
+        employeeCode: userId,
+        role: 'owner',
+        active: true,
       });
     } catch (e: any) {
       if (e?.code === '23505' && String(e.constraint ?? '').includes('users_email')) throw conflict('An account with this email already exists. Please sign in instead.', 'EMAIL_TAKEN');
       throw e;
     }
-    const tenant = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [tenantId]);
-    const subscription = await getTenantSubscription(ctx.db, tenantId, { skipCache: true });
+    const tenant = await ctx.masterDb.one('SELECT * FROM tenants WHERE id = ?', [tenantId]);
+    const subscription = await getTenantSubscription(ctx.masterDb, tenantId, { skipCache: true });
     return { token: issueToken({ id: userId, tenantId, passwordHash }), user: { id: userId, name: ownerName, email, role: 'owner' as Role }, shop: shopView(tenant), perms: permsFor('owner'), subscription };
   });
 
@@ -106,28 +159,75 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
       { required: true, max: 254 }
     ).trim();
     const password = V.str(ctx.body?.password, 'Password', { required: true, max: 128 });
+    const explicitTenantId = typeof ctx.body?.tenantId === 'string' && ctx.body.tenantId.trim() ? ctx.body.tenantId.trim() : null;
     const loginLower = rawLogin.toLowerCase();
     const loginUpper = rawLogin.toUpperCase();
     rateLimit(`login:${ctx.ip}:${loginLower}`, 10, 15 * 60_000);
     rateLimit(`login-ip:${ctx.ip}`, 100, 15 * 60_000);
 
     const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawLogin);
-    let u: any;
-    if (isEmail) {
-      u = await ctx.db.one(
+    const cleanUsername = loginLower.startsWith('@') ? loginLower.slice(1) : loginLower;
+
+    const findUserInDb = async (db: DB, tenantIdFilter?: string) => {
+      const tenantClause = tenantIdFilter ? ' AND tenant_id = ?' : '';
+      const tenantArgs = tenantIdFilter ? [tenantIdFilter] : [];
+      if (isEmail) {
+        return db.one(
+          `SELECT id, tenant_id, name, email, username, role, active, status, must_change_password, branch_id, password_hash, assigned_location, assigned_counter, allowed_locations
+           FROM users
+           WHERE lower(email) = ?${tenantClause} AND deleted_at IS NULL
+           LIMIT 1`,
+          [loginLower, ...tenantArgs]
+        );
+      }
+      return db.one(
         `SELECT id, tenant_id, name, email, username, role, active, status, must_change_password, branch_id, password_hash, assigned_location, assigned_counter, allowed_locations
          FROM users
-         WHERE lower(email) = ? AND deleted_at IS NULL`,
-        [loginLower]
+         WHERE (lower(username) = ? OR upper(id) = ? OR lower(id) = ? OR lower(email) = ?)${tenantClause} AND deleted_at IS NULL
+         LIMIT 1`,
+        [cleanUsername, loginUpper, loginLower, `${cleanUsername}@billing.local`, ...tenantArgs]
       );
-    } else {
-      const cleanUsername = loginLower.startsWith('@') ? loginLower.slice(1) : loginLower;
-      u = await ctx.db.one(
-        `SELECT id, tenant_id, name, email, username, role, active, status, must_change_password, branch_id, password_hash, assigned_location, assigned_counter, allowed_locations
-         FROM users
-         WHERE (lower(username) = ? OR upper(id) = ? OR lower(id) = ? OR lower(email) = ?) AND deleted_at IS NULL`,
-        [cleanUsername, loginUpper, loginLower, `${cleanUsername}@billing.local`]
-      );
+    };
+
+    let u: any = null;
+    let userDb: DB = ctx.masterDb;
+
+    // 1. Resolve candidate tenants via Master User Directory and authenticate against the tenant's isolated database
+    const candidates = await resolveCandidateTenantsFromDirectory(ctx.masterDb, rawLogin, explicitTenantId);
+    const seenTenants = new Set<string>();
+
+    for (const cand of candidates) {
+      if (!cand.tenantId || seenTenants.has(cand.tenantId)) continue;
+      seenTenants.add(cand.tenantId);
+
+      const tDb = await getTenantDb(cand.tenantId, ctx.masterDb).catch(() => ctx.masterDb);
+      const found = (await findUserInDb(tDb, cand.tenantId)) || (tDb !== ctx.masterDb ? await findUserInDb(ctx.masterDb, cand.tenantId) : null);
+      if (found) {
+        if (verifyPassword(password, found.passwordHash)) {
+          u = found;
+          userDb = found && tDb !== ctx.masterDb && (await findUserInDb(tDb, cand.tenantId)) ? tDb : ctx.masterDb;
+          break;
+        }
+        // Remember first candidate if no password matches so audit/error handling behaves consistently
+        if (!u) {
+          u = found;
+          userDb = tDb;
+        }
+      }
+    }
+
+    // 2. Legacy fallback: check Master DB directly if directory had no entry
+    if (!u) {
+      u = await findUserInDb(ctx.masterDb, explicitTenantId ?? undefined);
+      if (u) {
+        userDb = await getTenantDb(u.tenantId, ctx.masterDb).catch(() => ctx.masterDb);
+        // Prefer user record inside tenant's dedicated database if already provisioned
+        if (userDb !== ctx.masterDb) {
+          const tenantCopy = await findUserInDb(userDb, u.tenantId).catch(() => null);
+          if (tenantCopy) u = tenantCopy;
+          else userDb = ctx.masterDb;
+        }
+      }
     }
 
     if (!u) {
@@ -135,12 +235,23 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
       throw new HttpError(401, 'BAD_LOGIN', 'Incorrect username/email or password');
     }
     if (!verifyPassword(password, u.passwordHash)) {
-      await audit(ctx.db, ctx, { action: 'auth.login_failed', entity: 'user', entityId: u.id, tenantId: u.tenantId, userId: u.id, userName: u.name });
+      await audit(userDb, ctx, { action: 'auth.login_failed', entity: 'user', entityId: u.id, tenantId: u.tenantId, userId: u.id, userName: u.name });
       throw new HttpError(401, 'BAD_LOGIN', 'Incorrect username/email or password');
     }
     if (u.status === 'DISABLED' || !u.active) {
       throw new HttpError(403, 'ACCOUNT_OFF', 'This account has been switched off. Please contact your Super Admin.');
     }
+
+    // Keep directory synchronized on successful login
+    await syncUserToDirectory(ctx.masterDb, {
+      tenantId: u.tenantId,
+      userId: u.id,
+      email: u.email,
+      username: u.username,
+      employeeCode: u.id,
+      role: u.role,
+      active: u.active,
+    });
 
     const mustChange = Boolean(u.mustChangePassword ?? u.must_change_password);
     if (mustChange) {
@@ -163,22 +274,26 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
     }
 
     const nextStatus = u.status === 'INVITED' ? 'ACTIVE' : (u.status || 'ACTIVE');
-    await ctx.db.exec(
+    await userDb.exec(
       'UPDATE users SET last_login_at = now(), status = ? WHERE id = ?',
       [nextStatus, u.id]
     );
     u.status = nextStatus;
 
-    await audit(ctx.db, ctx, { action: 'auth.login', entity: 'user', entityId: u.id, tenantId: u.tenantId, userId: u.id, userName: u.name });
-    const shop = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId]);
-    const subscription = await getTenantSubscription(ctx.db, u.tenantId, { skipCache: true });
+    await audit(userDb, ctx, { action: 'auth.login', entity: 'user', entityId: u.id, tenantId: u.tenantId, userId: u.id, userName: u.name });
+    const shop =
+      (await userDb.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId])) ||
+      (await ctx.masterDb.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId]));
+    const subscription = await getTenantSubscription(ctx.masterDb, u.tenantId, { skipCache: true });
     const uv = userView(u);
     return { token: issueToken(u), user: uv, shop: shopView(shop), perms: permsFor(u.role), role: uv.role, isDeveloper: u.role === 'developer', branchId: uv.branchId, subscription };
   });
 
   r.get('/api/auth/me', requireUser, async (ctx) => {
-    const shop = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [ctx.user!.tenantId]);
-    const subscription = await getTenantSubscription(ctx.db, ctx.user!.tenantId, { skipCache: true });
+    const shop =
+      (await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [ctx.user!.tenantId])) ||
+      (await ctx.masterDb.one('SELECT * FROM tenants WHERE id = ?', [ctx.user!.tenantId]));
+    const subscription = await getTenantSubscription(ctx.masterDb, ctx.user!.tenantId, { skipCache: true });
     const uv = userView(ctx.user);
     return { user: uv, shop: shopView(shop), perms: permsFor(ctx.user!.role), role: uv.role, isDeveloper: ctx.user!.role === 'developer', branchId: uv.branchId, subscription };
   });
@@ -259,8 +374,10 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
     u.status = nextStatus;
 
     const token = issueToken(u);
-    const shop = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId]);
-    const subscription = await getTenantSubscription(ctx.db, u.tenantId, { skipCache: true });
+    const shop =
+      (await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId])) ||
+      (await ctx.masterDb.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId]));
+    const subscription = await getTenantSubscription(ctx.masterDb, u.tenantId, { skipCache: true });
     const uv = userView(u);
     return {
       token,
@@ -285,36 +402,61 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
     rateLimit(`forgot-pw-id:${rawIdentifier.toLowerCase()}`, 5, 15 * 60_000);
 
     const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawIdentifier);
+    const cleanUsername = rawIdentifier.startsWith('@') ? rawIdentifier.slice(1) : rawIdentifier;
+
+    let targetDb: DB = ctx.masterDb;
     let u: any = null;
-    if (isEmail) {
-      u = await ctx.db.one<any>(
-        'SELECT id, tenant_id, name, email, username FROM users WHERE lower(email) = ? AND deleted_at IS NULL',
-        [rawIdentifier.toLowerCase()]
-      );
-    } else {
-      const cleanUsername = rawIdentifier.startsWith('@') ? rawIdentifier.slice(1) : rawIdentifier;
-      u = await ctx.db.one<any>(
-        'SELECT id, tenant_id, name, email, username FROM users WHERE (lower(username) = ? OR lower(id) = ?) AND deleted_at IS NULL',
-        [cleanUsername.toLowerCase(), rawIdentifier.toLowerCase()]
-      );
+
+    const candidates = await resolveCandidateTenantsFromDirectory(ctx.masterDb, rawIdentifier);
+    for (const cand of candidates) {
+      const tDb = await getTenantDb(cand.tenantId, ctx.masterDb).catch(() => ctx.masterDb);
+      u = isEmail
+        ? await tDb.one<any>(
+            'SELECT id, tenant_id, name, email, username FROM users WHERE lower(email) = ? AND tenant_id = ? AND deleted_at IS NULL',
+            [rawIdentifier.toLowerCase(), cand.tenantId]
+          )
+        : await tDb.one<any>(
+            'SELECT id, tenant_id, name, email, username FROM users WHERE (lower(username) = ? OR lower(id) = ?) AND tenant_id = ? AND deleted_at IS NULL',
+            [cleanUsername.toLowerCase(), rawIdentifier.toLowerCase(), cand.tenantId]
+          );
+      if (u) {
+        targetDb = tDb;
+        break;
+      }
+    }
+
+    if (!u) {
+      if (isEmail) {
+        u = await ctx.masterDb.one<any>(
+          'SELECT id, tenant_id, name, email, username FROM users WHERE lower(email) = ? AND deleted_at IS NULL',
+          [rawIdentifier.toLowerCase()]
+        );
+      } else {
+        u = await ctx.masterDb.one<any>(
+          'SELECT id, tenant_id, name, email, username FROM users WHERE (lower(username) = ? OR lower(id) = ?) AND deleted_at IS NULL',
+          [cleanUsername.toLowerCase(), rawIdentifier.toLowerCase()]
+        );
+      }
     }
 
     if (u && u.email) {
+      const tenantId = u.tenantId ?? u.tenant_id;
       const rawToken = crypto.randomBytes(32).toString('hex');
       const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
       const tokenId = newId('rst');
+      const combinedToken = `${tenantId}.${rawToken}`;
 
-      await ctx.db.exec(
+      await targetDb.exec(
         `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, created_at)
          VALUES (?, ?, ?, now() + interval '30 minutes', now())`,
         [tokenId, u.id, tokenHash]
       );
 
       const config = getMailerConfig();
-      const resetUrl = `${config.appLoginUrl || 'http://localhost:3000'}/reset-password?token=${rawToken}`;
+      const resetUrl = `${config.appLoginUrl || 'http://localhost:3000'}/reset-password?token=${encodeURIComponent(combinedToken)}`;
 
-      enqueuePasswordResetLinkEmail(ctx.db, {
-        tenantId: u.tenant_id,
+      enqueuePasswordResetLinkEmail(targetDb, {
+        tenantId,
         userId: u.id,
         toEmail: u.email,
         userName: u.name,
@@ -338,8 +480,18 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
     const valErr = validateNewPassword(next);
     if (valErr) throw bad(valErr, 'VALIDATION', { field: 'New password' });
 
-    const tokenHash = crypto.createHash('sha256').update(token.trim()).digest('hex');
-    const record = await ctx.db.one<any>(
+    const trimmed = token.trim();
+    const dotIdx = trimmed.indexOf('.');
+    let targetDb: DB = ctx.masterDb;
+    let rawToken = trimmed;
+    if (dotIdx > 0) {
+      const tid = trimmed.slice(0, dotIdx);
+      rawToken = trimmed.slice(dotIdx + 1);
+      targetDb = await getTenantDb(tid, ctx.masterDb).catch(() => ctx.masterDb);
+    }
+
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const record = await targetDb.one<any>(
       `SELECT t.id, t.user_id, t.expires_at, t.used_at, u.tenant_id, u.name
        FROM password_reset_tokens t
        JOIN users u ON u.id = t.user_id
@@ -352,7 +504,7 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
     }
 
     const passwordHash = hashPassword(next);
-    await ctx.db.tx(async (q) => {
+    await targetDb.tx(async (q) => {
       await q.exec(
         `UPDATE users
          SET password_hash = ?,
@@ -373,9 +525,9 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
   // Return ONLY public demo businesses (t_demo_*) for preview and sandbox exploration.
   // Real registered customer businesses are NEVER leaked here!
   r.get('/api/auth/demo-businesses', async (ctx) => {
-    const rows = await ctx.db.query(
+    const rows = await ctx.masterDb.query(
       `SELECT t.id, t.name, t.business_type as "businessType", t.gstin, t.phone, t.address, t.invoice_prefix as "invoicePrefix",
-              u.email as "ownerEmail", u.name as "ownerName"
+              COALESCE(u.email, t.email, t.owner_email) as "ownerEmail", COALESCE(u.name, t.owner_name) as "ownerName"
        FROM tenants t
        LEFT JOIN users u ON u.tenant_id = t.id AND u.role = 'owner'
        WHERE t.id LIKE 't_demo_%'
@@ -391,33 +543,36 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
     if (!String(tenantId).startsWith('t_demo_')) {
       throw new HttpError(403, 'FORBIDDEN', 'Access denied: Cannot switch to private customer business');
     }
-    const u = await ctx.db.one(
+    const targetDb = await getTenantDb(tenantId, ctx.masterDb).catch(() => ctx.masterDb);
+    const u = await targetDb.one(
       `SELECT u.id, u.tenant_id, u.name, u.email, u.role, u.active, u.password_hash 
        FROM users u 
        WHERE u.tenant_id = ? AND u.role = 'owner' LIMIT 1`,
       [tenantId]
     );
     if (!u) throw new HttpError(404, 'NOT_FOUND', 'Demo business account not found');
-    const shop = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId]);
-    const subscription = await getTenantSubscription(ctx.db, u.tenantId, { skipCache: true });
+    const shop = await targetDb.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId]);
+    const subscription = await getTenantSubscription(ctx.masterDb, u.tenantId, { skipCache: true });
     return { token: issueToken(u), user: userView(u), shop: shopView(shop), perms: permsFor(u.role), subscription };
   });
 
   // Return ONLY the businesses belonging to the current authenticated user
   r.get('/api/auth/my-businesses', requireUser, async (ctx) => {
     const user = ctx.user!;
-    const rows = await ctx.db.query(
-      `SELECT t.id, t.name, t.business_type as "businessType", t.gstin, t.phone, t.address, t.invoice_prefix as "invoicePrefix",
-              u.email as "ownerEmail", u.name as "ownerName"
+    const rows = await ctx.masterDb.query(
+      `SELECT DISTINCT t.id, t.name, t.business_type as "businessType", t.gstin, t.phone, t.address, t.invoice_prefix as "invoicePrefix",
+              COALESCE(d.email, t.email, t.owner_email) as "ownerEmail", COALESCE(t.owner_name, ?) as "ownerName", t.created_at
        FROM tenants t
-       JOIN users u ON u.tenant_id = t.id
-       WHERE u.id = ? OR (lower(u.email) = lower(?) AND u.role = 'owner')
+       JOIN master_user_directory d ON d.tenant_id = t.id
+       WHERE d.user_id = ? OR (lower(d.email) = lower(?) AND d.role = 'owner')
        ORDER BY t.created_at ASC`,
-      [user.id, user.email]
+      [user.name, user.id, user.email]
     );
 
     if (rows.length === 0) {
-      const currentShop = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [user.tenantId]);
+      const currentShop =
+        (await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [user.tenantId])) ||
+        (await ctx.masterDb.one('SELECT * FROM tenants WHERE id = ?', [user.tenantId]));
       if (currentShop) {
         rows.push({
           id: currentShop.id,
@@ -441,18 +596,27 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
     const tenantId = ctx.body?.tenantId;
     if (!tenantId) throw bad('tenantId is required', 'VALIDATION');
     const user = ctx.user!;
-    const u = await ctx.db.one(
+    const dirMatch = await ctx.masterDb.one(
+      `SELECT user_id FROM master_user_directory
+       WHERE tenant_id = ? AND (user_id = ? OR (lower(email) = lower(?) AND role = 'owner'))
+       LIMIT 1`,
+      [tenantId, user.id, user.email]
+    );
+    const targetDb = await getTenantDb(tenantId, ctx.masterDb).catch(() => ctx.masterDb);
+    const u = await targetDb.one(
       `SELECT u.id, u.tenant_id, u.name, u.email, u.role, u.active, u.password_hash 
        FROM users u 
        WHERE u.tenant_id = ? AND (u.id = ? OR (lower(u.email) = lower(?) AND u.role = 'owner'))
        LIMIT 1`,
-      [tenantId, user.id, user.email]
+      [tenantId, dirMatch?.userId || user.id, user.email]
     );
     if (!u) {
       throw new HttpError(403, 'FORBIDDEN', 'Access denied: You do not have permission to access this business.');
     }
-    const shop = await ctx.db.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId]);
-    const subscription = await getTenantSubscription(ctx.db, u.tenantId, { skipCache: true });
+    const shop =
+      (await targetDb.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId])) ||
+      (await ctx.masterDb.one('SELECT * FROM tenants WHERE id = ?', [u.tenantId]));
+    const subscription = await getTenantSubscription(ctx.masterDb, u.tenantId, { skipCache: true });
     return { token: issueToken(u), user: userView(u), shop: shopView(shop), perms: permsFor(u.role), subscription };
   });
 }

@@ -1,7 +1,7 @@
 import { requirePerm, requireUser } from '../auth.ts';
 import { getTenantSubscription } from '../services/subscriptionService.ts';
 import { checkSubscriptionFeature } from '../../../shared/plans.ts';
-import { resolveBranchScope } from '../branchScope.ts';
+import { resolveBranchScope, resolveWriteBranchId } from '../branchScope.ts';
 import { bad, notFound, forbidden, V, type Router } from '../http.ts';
 import { newId } from '../security.ts';
 import { j } from '../db/index.ts';
@@ -331,8 +331,7 @@ export function registerPromotions(r: Router) {
     const tenantId = ctx.user!.tenantId;
     const role = ctx.user!.role;
     const b = ctx.body ?? {};
-    const scope = await resolveBranchScope(ctx);
-    const branchId = V.optStr(b.branchId ?? b.branch_id, 'branchId') || scope.branchId;
+    const branchId = await resolveWriteBranchId(ctx, V.optStr(b.branchId ?? b.branch_id, 'branchId'));
     if (!branchId) throw bad('Branch is required for promotion creation', 'BRANCH_REQUIRED');
 
     const name = V.str(b.name, 'Promotion name', { required: true, max: 120 });
@@ -575,7 +574,7 @@ export function registerPromotions(r: Router) {
   // 8. Authoritative POS promotion evaluation
   r.post('/api/promotions/evaluate', requireUser, async (ctx) => {
     const tenantId = ctx.user!.tenantId;
-    const sub = await getTenantSubscription(ctx.db, tenantId);
+    const sub = await getTenantSubscription(ctx.masterDb, tenantId);
     if (!checkSubscriptionFeature(sub, 'promotions').allowed) {
       return { applied: [], totalDiscountMinor: 0, freeItems: [] };
     }

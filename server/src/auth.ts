@@ -3,8 +3,9 @@ import { forbidden, unauthorized, type AuthUser, type Ctx, type Handler } from '
 import { passwordStamp, verifyToken } from './security.ts';
 import { getTenantModuleAccess } from './routes/moduleManagement.ts';
 import { isModuleEnabledForRole } from '../../shared/modules.ts';
-import { checkSubscriptionFeature, type FeatureKey } from '../../shared/plans.ts';
+import { checkSubscriptionFeature, getSubscriptionLimits, type FeatureKey } from '../../shared/plans.ts';
 import { getTenantSubscription } from './services/subscriptionService.ts';
+import { DEVELOPER_PLATFORM_TENANT_ID, getTenantDb, getTenantDbMetadata } from './db/tenantManager.ts';
 
 export const PERM_TO_MODULE: Partial<Record<Perm, string | string[]>> = {
   sell: 'pos',
@@ -71,7 +72,7 @@ export const PERM_TO_FEATURE: Partial<Record<Perm, FeatureKey | FeatureKey[]>> =
  */
 export async function assertAnyFeatureAccess(ctx: Ctx, featureKeys: FeatureKey | FeatureKey[]) {
   if (!ctx.user) throw unauthorized();
-  const sub = await getTenantSubscription(ctx.db, ctx.user.tenantId);
+  const sub = await getTenantSubscription(ctx.masterDb, ctx.user.tenantId);
   if (ctx.user.role === 'developer') return sub;
   if (sub.tenantId !== ctx.user.tenantId) {
     throw forbidden('Subscription ownership mismatch.', 'FORBIDDEN');
@@ -111,6 +112,19 @@ export const requireFeature = (featureKeys: FeatureKey | FeatureKey[]): Handler 
 };
 
 /**
+ * Fetches current tenant subscription limits (Standard / Pro 3-store / Pro 5-store / Premium).
+ */
+export async function getTenantPlanLimits(ctx: Ctx) {
+  if (!ctx.user) throw unauthorized();
+  const sub = await getTenantSubscription(ctx.masterDb, ctx.user.tenantId);
+  return {
+    subscription: sub,
+    limits: getSubscriptionLimits(sub),
+    isDeveloper: ctx.user.role === 'developer',
+  };
+}
+
+/**
  * Reads the "Authorization: Bearer <token>" header. Returns null (never throws) when there is no valid session,
  * so public routes keep working even if the browser still holds an old token.
  * The user is re-read from the database on every request, so switching a user off or changing a role
@@ -128,11 +142,33 @@ export function makeAuthenticator(secret: string) {
     if (!tokenStr) return null;
     const p = verifyToken(tokenStr, secret);
     if (!p) return null;
-    const u = await ctx.db.one<any>(
+
+    // Resolve tenant-specific isolated database pool (or Master DB for developer / pending-provisioning owner)
+    let targetDb = ctx.masterDb;
+    if (p.tid && p.tid !== DEVELOPER_PLATFORM_TENANT_ID) {
+      const meta = await getTenantDbMetadata(p.tid, ctx.masterDb).catch(() => null);
+      if (meta && meta.encryptedDatabaseUrl) {
+        targetDb = await getTenantDb(p.tid, ctx.masterDb);
+      } else {
+        targetDb = await getTenantDb(p.tid, ctx.masterDb).catch(() => ctx.masterDb);
+      }
+    }
+
+    let u = await targetDb.one<any>(
       'SELECT * FROM users WHERE id = ? AND tenant_id = ?',
       [p.sub, p.tid],
     );
+    // Fallback to Master DB only if tenant DB isn't provisioned yet (e.g., pending payment owner completing checkout)
+    if (!u && targetDb !== ctx.masterDb) {
+      u = await ctx.masterDb.one<any>(
+        'SELECT * FROM users WHERE id = ? AND tenant_id = ?',
+        [p.sub, p.tid],
+      );
+    }
     if (!u || !u.active || passwordStamp(u.passwordHash) !== p.ph) return null;
+
+    // Bind ctx.db dynamically to the authenticated tenant's isolated database pool
+    ctx.db = targetDb;
     const parseAllowed = (v: any): string[] | null => {
       if (Array.isArray(v)) return v;
       if (typeof v === 'string') {

@@ -2,7 +2,7 @@ import { requirePerm } from '../auth.ts';
 import { bad, conflict, notFound, FileResponse, V, type Router } from '../http.ts';
 import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
-import { resolveBranchScope } from '../branchScope.ts';
+import { isMultiBranchEnabled, resolveBranchScope, resolveWriteBranchId } from '../branchScope.ts';
 import {
   CATEGORY_SAMPLE_TEMPLATE_CSV,
   parseCategoryCsv,
@@ -173,8 +173,8 @@ export function registerCategories(r: Router) {
   r.post('/api/categories', requirePerm('items.write'), async (ctx) => {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
-    const scope = await resolveBranchScope(ctx);
-    const branchId = b.branchId || b.branch_id || scope.branchId;
+    const multiBranch = await isMultiBranchEnabled(ctx);
+    const branchId = await resolveWriteBranchId(ctx, b.branchId ?? b.branch_id);
     if (!branchId) {
       throw bad('Branch ID is required to create a category.', 'BRANCH_REQUIRED');
     }
@@ -183,12 +183,17 @@ export function registerCategories(r: Router) {
     const description = V.optStr(b.description, 'Description', 200);
     const parentId = V.optStr(b.parentId ?? b.parent_id, 'Parent category', 60);
 
-    // Validate parent ownership and hierarchy depth in this branch
+    // Validate parent ownership and hierarchy depth
     if (parentId) {
-      const parent = await ctx.db.one<{ id: string; name: string; parent_id: string | null }>(
-        'SELECT id, name, parent_id FROM categories WHERE id = ? AND tenant_id = ? AND branch_id = ?',
-        [parentId, tenantId, branchId],
-      );
+      const parent = multiBranch
+        ? await ctx.db.one<{ id: string; name: string; parent_id: string | null }>(
+            'SELECT id, name, parent_id FROM categories WHERE id = ? AND tenant_id = ? AND branch_id = ?',
+            [parentId, tenantId, branchId],
+          )
+        : await ctx.db.one<{ id: string; name: string; parent_id: string | null }>(
+            'SELECT id, name, parent_id FROM categories WHERE id = ? AND tenant_id = ?',
+            [parentId, tenantId],
+          );
       if (!parent) {
         throw bad('Parent category not found.', 'VALIDATION', { field: 'parentId' });
       }
@@ -197,11 +202,16 @@ export function registerCategories(r: Router) {
       }
     }
 
-    // Case-insensitive duplicate check within same branch
-    const existing = await ctx.db.one(
-      'SELECT id FROM categories WHERE tenant_id = ? AND branch_id = ? AND lower(name) = lower(?)',
-      [tenantId, branchId, name],
-    );
+    // Case-insensitive duplicate check (branch-scoped when multi-branch, tenant-wide for single-shop)
+    const existing = multiBranch
+      ? await ctx.db.one(
+          'SELECT id FROM categories WHERE tenant_id = ? AND branch_id = ? AND lower(name) = lower(?)',
+          [tenantId, branchId, name],
+        )
+      : await ctx.db.one(
+          'SELECT id FROM categories WHERE tenant_id = ? AND lower(name) = lower(?)',
+          [tenantId, name],
+        );
     if (existing) {
       throw conflict(`Category "${name}" already exists in this branch.`);
     }
@@ -248,6 +258,7 @@ export function registerCategories(r: Router) {
   r.patch('/api/categories/:id', requirePerm('items.write'), async (ctx) => {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
+    const multiBranch = await isMultiBranchEnabled(ctx);
     const scope = await resolveBranchScope(ctx);
     const user = ctx.user!;
     const isSuperAdmin = user.role === 'owner' || String(user.role).toUpperCase() === 'SUPER_ADMIN';
@@ -268,12 +279,17 @@ export function registerCategories(r: Router) {
     const rawParentId = parentIdProvided ? (b.parentId ?? b.parent_id) : (cat.parentId ?? cat.parent_id ?? null);
     const parentId = rawParentId && String(rawParentId).trim() ? String(rawParentId).trim() : null;
 
-    // Check unique name if name changed within branch
+    // Check unique name if name changed
     if (name.toLowerCase() !== String(cat.name).toLowerCase()) {
-      const dup = await ctx.db.one(
-        'SELECT id FROM categories WHERE tenant_id = ? AND branch_id = ? AND lower(name) = lower(?) AND id <> ?',
-        [tenantId, branchId, name, cat.id],
-      );
+      const dup = multiBranch && branchId
+        ? await ctx.db.one(
+            'SELECT id FROM categories WHERE tenant_id = ? AND branch_id = ? AND lower(name) = lower(?) AND id <> ?',
+            [tenantId, branchId, name, cat.id],
+          )
+        : await ctx.db.one(
+            'SELECT id FROM categories WHERE tenant_id = ? AND lower(name) = lower(?) AND id <> ?',
+            [tenantId, name, cat.id],
+          );
       if (dup) throw conflict(`Category "${name}" already exists in this branch.`);
     }
 
@@ -282,10 +298,15 @@ export function registerCategories(r: Router) {
       if (parentId === cat.id) {
         throw bad('A category cannot be its own parent.', 'VALIDATION', { field: 'parentId' });
       }
-      const parent = await ctx.db.one<{ id: string; name: string; parent_id: string | null }>(
-        'SELECT id, name, parent_id FROM categories WHERE id = ? AND tenant_id = ? AND branch_id = ?',
-        [parentId, tenantId, branchId],
-      );
+      const parent = multiBranch && branchId
+        ? await ctx.db.one<{ id: string; name: string; parent_id: string | null }>(
+            'SELECT id, name, parent_id FROM categories WHERE id = ? AND tenant_id = ? AND branch_id = ?',
+            [parentId, tenantId, branchId],
+          )
+        : await ctx.db.one<{ id: string; name: string; parent_id: string | null }>(
+            'SELECT id, name, parent_id FROM categories WHERE id = ? AND tenant_id = ?',
+            [parentId, tenantId],
+          );
       if (!parent) {
         throw bad('Parent category not found.', 'VALIDATION', { field: 'parentId' });
       }
@@ -309,12 +330,19 @@ export function registerCategories(r: Router) {
         [name, description, parentId, active, cat.id, tenantId],
       );
 
-      // If category was renamed, also update products in this branch
+      // If category was renamed, also update products
       if (name !== cat.name) {
-        await q.exec(
-          `UPDATE items SET category = ? WHERE tenant_id = ? AND branch_id = ? AND category = ?`,
-          [name, tenantId, branchId, cat.name],
-        );
+        if (multiBranch && branchId) {
+          await q.exec(
+            `UPDATE items SET category = ? WHERE tenant_id = ? AND branch_id = ? AND category = ?`,
+            [name, tenantId, branchId, cat.name],
+          );
+        } else {
+          await q.exec(
+            `UPDATE items SET category = ? WHERE tenant_id = ? AND category = ?`,
+            [name, tenantId, cat.name],
+          );
+        }
       }
 
       await audit(q, ctx, { action: 'category.update', entity: 'category', entityId: cat.id, detail: { name, active } });
@@ -347,6 +375,7 @@ export function registerCategories(r: Router) {
   // 5. Permanent Delete category
   r.delete('/api/categories/:id', requirePerm('items.write'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
+    const multiBranch = await isMultiBranchEnabled(ctx);
     const scope = await resolveBranchScope(ctx);
     let checkSql = 'SELECT id, name, branch_id FROM categories WHERE id = ? AND tenant_id = ?';
     const checkParams: unknown[] = [ctx.params.id, tenantId];
@@ -359,17 +388,26 @@ export function registerCategories(r: Router) {
     const branchId = cat.branchId ?? cat.branch_id;
 
     await ctx.db.tx(async (q) => {
-      // 1. Unlink products in this branch
-      await q.exec(
-        "UPDATE items SET category = '' WHERE tenant_id = ? AND branch_id = ? AND (lower(category) = lower(?) OR category LIKE ? OR category LIKE ?)",
-        [tenantId, branchId, cat.name, `%→ ${cat.name}`, `${cat.name} →%`],
-      );
-
-      // 2. Unlink child categories
-      await q.exec(
-        'UPDATE categories SET parent_id = NULL WHERE tenant_id = ? AND branch_id = ? AND parent_id = ?',
-        [tenantId, branchId, cat.id],
-      );
+      // 1. Unlink products
+      if (multiBranch && branchId) {
+        await q.exec(
+          "UPDATE items SET category = '' WHERE tenant_id = ? AND branch_id = ? AND (lower(category) = lower(?) OR category LIKE ? OR category LIKE ?)",
+          [tenantId, branchId, cat.name, `%→ ${cat.name}`, `${cat.name} →%`],
+        );
+        await q.exec(
+          'UPDATE categories SET parent_id = NULL WHERE tenant_id = ? AND branch_id = ? AND parent_id = ?',
+          [tenantId, branchId, cat.id],
+        );
+      } else {
+        await q.exec(
+          "UPDATE items SET category = '' WHERE tenant_id = ? AND (lower(category) = lower(?) OR category LIKE ? OR category LIKE ?)",
+          [tenantId, cat.name, `%→ ${cat.name}`, `${cat.name} →%`],
+        );
+        await q.exec(
+          'UPDATE categories SET parent_id = NULL WHERE tenant_id = ? AND parent_id = ?',
+          [tenantId, cat.id],
+        );
+      }
 
       // 3. Delete category
       await q.exec(
@@ -387,8 +425,8 @@ export function registerCategories(r: Router) {
   r.post('/api/categories/import', requirePerm('items.write'), async (ctx) => {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
-    const scope = await resolveBranchScope(ctx);
-    const branchId = b.branchId || b.branch_id || scope.branchId;
+    const multiBranch = await isMultiBranchEnabled(ctx);
+    const branchId = await resolveWriteBranchId(ctx, b.branchId ?? b.branch_id);
     if (!branchId) {
       throw bad('Branch ID is required to import categories.', 'BRANCH_REQUIRED');
     }
@@ -419,10 +457,15 @@ export function registerCategories(r: Router) {
       );
     }
 
-    const existing = await ctx.db.query<{ id: string; name: string; parent_id: string | null; active: boolean }>(
-      'SELECT id, name, parent_id, active FROM categories WHERE tenant_id = ? AND branch_id = ?',
-      [tenantId, branchId],
-    );
+    const existing = multiBranch
+      ? await ctx.db.query<{ id: string; name: string; parent_id: string | null; active: boolean }>(
+          'SELECT id, name, parent_id, active FROM categories WHERE tenant_id = ? AND branch_id = ?',
+          [tenantId, branchId],
+        )
+      : await ctx.db.query<{ id: string; name: string; parent_id: string | null; active: boolean }>(
+          'SELECT id, name, parent_id, active FROM categories WHERE tenant_id = ?',
+          [tenantId],
+        );
 
     const plan = validateAndPlanCategoryImport(
       rawRows,
@@ -484,10 +527,17 @@ export function registerCategories(r: Router) {
 
         if (existingId) {
           if (updateExisting) {
-            await q.exec(
-              'UPDATE categories SET description = COALESCE(?, description), active = ? WHERE id = ? AND tenant_id = ? AND branch_id = ?',
-              [item.description, item.active, existingId, tenantId, branchId],
-            );
+            if (multiBranch) {
+              await q.exec(
+                'UPDATE categories SET description = COALESCE(?, description), active = ? WHERE id = ? AND tenant_id = ? AND branch_id = ?',
+                [item.description, item.active, existingId, tenantId, branchId],
+              );
+            } else {
+              await q.exec(
+                'UPDATE categories SET description = COALESCE(?, description), active = ? WHERE id = ? AND tenant_id = ?',
+                [item.description, item.active, existingId, tenantId],
+              );
+            }
             updated++;
           } else {
             skipped++;
@@ -515,10 +565,17 @@ export function registerCategories(r: Router) {
 
         if (existingId) {
           if (updateExisting) {
-            await q.exec(
-              'UPDATE categories SET parent_id = ?, description = COALESCE(?, description), active = ? WHERE id = ? AND tenant_id = ? AND branch_id = ?',
-              [parentId, item.description, item.active, existingId, tenantId, branchId],
-            );
+            if (multiBranch) {
+              await q.exec(
+                'UPDATE categories SET parent_id = ?, description = COALESCE(?, description), active = ? WHERE id = ? AND tenant_id = ? AND branch_id = ?',
+                [parentId, item.description, item.active, existingId, tenantId, branchId],
+              );
+            } else {
+              await q.exec(
+                'UPDATE categories SET parent_id = ?, description = COALESCE(?, description), active = ? WHERE id = ? AND tenant_id = ?',
+                [parentId, item.description, item.active, existingId, tenantId],
+              );
+            }
             updated++;
           } else {
             skipped++;

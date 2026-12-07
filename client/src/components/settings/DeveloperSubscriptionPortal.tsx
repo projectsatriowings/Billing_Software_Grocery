@@ -22,6 +22,10 @@ import {
   Phone,
   Mail,
   Building2,
+  Database,
+  Trash2,
+  Server,
+  HardDriveDownload,
 } from 'lucide-react';
 import {
   fetchAdminPlans,
@@ -33,7 +37,13 @@ import {
   fetchAdminSubscriptionHistory,
   updateAdminSubscription,
   manageCustomerTrial,
+  fetchAdminTenants,
+  provisionAdminTenantDb,
+  deleteAdminTenantDb,
+  triggerAdminTenantBackup,
   type AdminCustomerSubscriptionRow,
+  type AdminTenantDbRow,
+  type ActiveTenantPoolRow,
   type BillingCycle,
   type GlobalSubscriptionHistoryRow,
   type PlanFeatureMap,
@@ -44,6 +54,7 @@ import {
   type TenantSubscriptionInfo,
 } from '../../api';
 import { PLAN_FEATURES } from '../../../../shared/plans.ts';
+import { Tooltip } from '../common/Tooltip';
 
 export type DeveloperSection =
   | 'dashboard'
@@ -51,8 +62,8 @@ export type DeveloperSection =
   | 'trial_customers'
   | 'active_customers'
   | 'plans'
-  | 'payments'
-  | 'history';
+  | 'history'
+  | 'databases';
 
 interface DeveloperSubscriptionPortalProps {
   section?: DeveloperSection;
@@ -83,6 +94,53 @@ const fmtDateTime = (iso?: string | null) => {
   });
 };
 
+function renderDevActionBtn({
+  label,
+  icon,
+  onClick,
+  variant = 'secondary',
+  disabled = false,
+}: {
+  label: string;
+  icon: React.ReactNode;
+  onClick: () => void;
+  variant?: 'primary' | 'secondary' | 'plum' | 'success' | 'danger';
+  disabled?: boolean;
+}) {
+  const variantStyles: Record<string, React.CSSProperties> = {
+    primary: { border: 'none', background: '#3B1E36', color: '#ffffff' },
+    plum: { border: '1px solid #D8CBD8', background: '#FAF8FA', color: '#3B1E36' },
+    success: { border: 'none', background: '#059669', color: '#ffffff' },
+    danger: { border: '1px solid #fecaca', background: '#fef2f2', color: '#b91c1c' },
+    secondary: { border: '1px solid #cbd5e1', background: '#ffffff', color: '#334155' },
+  };
+  return (
+    <Tooltip label={label} position="top">
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={onClick}
+        aria-label={label}
+        style={{
+          width: '32px',
+          height: '32px',
+          padding: 0,
+          borderRadius: '8px',
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          cursor: disabled ? 'wait' : 'pointer',
+          transition: 'all 0.15s ease',
+          flexShrink: 0,
+          ...variantStyles[variant],
+        }}
+      >
+        {icon}
+      </button>
+    </Tooltip>
+  );
+}
+
 const toDateInput = (iso?: string | null) => {
   if (!iso) return '';
   const d = new Date(iso);
@@ -94,8 +152,9 @@ function statusBadgeStyle(status: string): React.CSSProperties {
   const s = String(status || '').toLowerCase();
   if (s === 'active') return { background: '#dcfce7', color: '#15803d', border: '1px solid #bbf7d0' };
   if (s === 'trial') return { background: '#dbeafe', color: '#1d4ed8', border: '1px solid #bfdbfe' };
-  if (s === 'new') return { background: '#f3e8ff', color: '#7e22ce', border: '1px solid #e9d5ff' };
-  if (s === 'expired') return { background: '#fee2e2', color: '#b91c1c', border: '1px solid #fecaca' };
+  if (s === 'new' || s === 'pending_payment') return { background: '#f3e8ff', color: '#7e22ce', border: '1px solid #e9d5ff' };
+  if (s === 'payment_verified' || s === 'provisioning') return { background: '#e0e7ff', color: '#3730a3', border: '1px solid #c7d2fe' };
+  if (s === 'expired' || s === 'provisioning_failed') return { background: '#fee2e2', color: '#b91c1c', border: '1px solid #fecaca' };
   if (s === 'suspended' || s === 'cancelled') return { background: '#fef3c7', color: '#92400e', border: '1px solid #fde68a' };
   return { background: '#f1f5f9', color: '#475569', border: '1px solid #e2e8f0' };
 }
@@ -138,6 +197,17 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
   const [featureCatalog, setFeatureCatalog] = useState<PlanFeatureMeta[]>(PLAN_FEATURES);
   const [historyRows, setHistoryRows] = useState<GlobalSubscriptionHistoryRow[]>([]);
 
+  // Tenant Databases Control Plane State
+  const [tenantDbs, setTenantDbs] = useState<AdminTenantDbRow[]>([]);
+  const [activePools, setActivePools] = useState<ActiveTenantPoolRow[]>([]);
+  const [neonConfigured, setNeonConfigured] = useState(false);
+  const [provisionMode, setProvisionMode] = useState('database');
+  const [dbBusyTenantId, setDbBusyTenantId] = useState<string | null>(null);
+  const [deletingDbTarget, setDeletingDbTarget] = useState<AdminTenantDbRow | null>(null);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deleteTenantRecord, setDeleteTenantRecord] = useState(false);
+  const [deletingDbBusy, setDeletingDbBusy] = useState(false);
+
   // Search & filters
   const [searchQ, setSearchQ] = useState('');
   const [planFilter, setPlanFilter] = useState('ALL');
@@ -150,8 +220,9 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
 
   // Manage / Activate Subscription Modal (Payment-Based Activation)
   const [managingCustomer, setManagingCustomer] = useState<AdminCustomerSubscriptionRow | null>(null);
-  const [manageMode, setManageMode] = useState<'subscription' | 'trial' | 'payment'>('subscription');
+  const [manageMode, setManageMode] = useState<'subscription' | 'trial'>('subscription');
   const [formPlanCode, setFormPlanCode] = useState('STANDARD');
+  const [formProStoreOption, setFormProStoreOption] = useState<3 | 5>(3);
   const [formCycle, setFormCycle] = useState<BillingCycle>('monthly');
   const [formStartDate, setFormStartDate] = useState('');
   const [formExpiryDate, setFormExpiryDate] = useState('');
@@ -181,10 +252,11 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [subsRes, plansRes, histRes] = await Promise.all([
+      const [subsRes, plansRes, histRes, tenantsRes] = await Promise.all([
         fetchAdminSubscriptions(),
         fetchAdminPlans(),
         fetchAdminSubscriptionHistory({ limit: 120 }),
+        fetchAdminTenants().catch(() => null),
       ]);
       setCustomers(subsRes.subscriptions || []);
       setPlans(plansRes.plans || []);
@@ -192,6 +264,12 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
         setFeatureCatalog(subsRes.featureCatalog || plansRes.featureCatalog);
       }
       setHistoryRows(histRes.history || []);
+      if (tenantsRes) {
+        setTenantDbs(tenantsRes.tenants || []);
+        setActivePools(tenantsRes.activePools || []);
+        setNeonConfigured(Boolean(tenantsRes.neonConfigured));
+        setProvisionMode(tenantsRes.provisionMode || 'database');
+      }
     } catch (err: any) {
       showToastRef.current(err?.message || 'Failed to load Developer Dashboard data', 'error');
     } finally {
@@ -203,14 +281,19 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
     loadAll();
   }, [loadAll]);
 
+  const isPendingOnboardingStatus = (s: string) =>
+    ['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(s);
+  const isNewPendingCustomer = (c: AdminCustomerSubscriptionRow) =>
+    !c.databaseProvisioned && isPendingOnboardingStatus(c.effectiveStatus);
+
   // Derived metrics cleanly computed from live DB customer list
   const metrics = useMemo(() => {
     const totalCustomers = customers.length;
-    const newCustomers = customers.filter((c) => c.effectiveStatus === 'new').length;
+    const newCustomers = customers.filter((c) => isNewPendingCustomer(c)).length;
     const trialCustomers = customers.filter((c) => c.effectiveStatus === 'trial').length;
     const activeCustomers = customers.filter((c) => c.effectiveStatus === 'active').length;
     const expiredCustomers = customers.filter((c) => c.effectiveStatus === 'expired').length;
-    const pendingPayments = customers.filter((c) => c.paymentStatus === 'pending' || c.paymentStatus === 'failed').length;
+    const pendingPayments = customers.filter((c) => c.paymentStatus === 'pending' || c.paymentStatus === 'failed' || Boolean(c.hasPendingUpgrade)).length;
     const activeSubscriptions = customers.filter((c) => c.effectiveStatus === 'active' && c.paymentStatus === 'paid').length;
     return {
       totalCustomers,
@@ -236,9 +319,15 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
     const q = searchQ.trim().toLowerCase();
     return customers.filter((c) => {
       const matchesCategory =
-        activeCategoryFilter === 'all' || c.effectiveStatus === activeCategoryFilter;
-      const matchesPlan = planFilter === 'ALL' || c.planCode === planFilter;
-      const matchesPayment = paymentFilter === 'all' || c.paymentStatus === paymentFilter;
+        activeCategoryFilter === 'all' ||
+        (activeCategoryFilter === 'new'
+          ? isNewPendingCustomer(c)
+          : c.effectiveStatus === activeCategoryFilter);
+      const matchesPlan = planFilter === 'ALL' || c.planCode === planFilter || (c.hasPendingUpgrade && c.requestedPlanCode === planFilter);
+      const matchesPayment =
+        paymentFilter === 'all' ||
+        c.paymentStatus === paymentFilter ||
+        (paymentFilter === 'pending' && Boolean(c.hasPendingUpgrade));
       const matchesSearch =
         !q ||
         (c.tenantName || '').toLowerCase().includes(q) ||
@@ -283,18 +372,21 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
 
   const openManageModal = (
     cust: AdminCustomerSubscriptionRow,
-    mode: 'subscription' | 'trial' | 'payment' = 'subscription',
+    mode: 'subscription' | 'trial' = 'subscription',
     opts?: { presetPlanCode?: string; presetPaymentStatus?: SubscriptionPaymentStatus }
   ) => {
     setManagingCustomer(cust);
     setManageMode(mode);
-    const chosenCode = opts?.presetPlanCode || cust.planCode || 'STANDARD';
+    const hasPendingReq = Boolean(cust.hasPendingUpgrade && cust.requestedPlanCode);
+    const chosenCode = opts?.presetPlanCode || (hasPendingReq ? cust.requestedPlanCode! : cust.planCode) || 'STANDARD';
     setFormPlanCode(chosenCode);
-    const cycle = (cust.billingCycle || 'monthly') as BillingCycle;
+    const chosenProOpt = hasPendingReq && cust.requestedProStoreOption ? cust.requestedProStoreOption : cust.proStoreOption;
+    setFormProStoreOption(chosenProOpt === 5 ? 5 : 3);
+    const cycle = ((hasPendingReq && cust.requestedBillingCycle ? cust.requestedBillingCycle : cust.billingCycle) || 'monthly') as BillingCycle;
     setFormCycle(cycle);
 
     const todayStr = new Date().toISOString().slice(0, 10);
-    const startStr = cust.effectiveStatus === 'new' || cust.isExpired ? todayStr : (toDateInput(cust.startDate) || todayStr);
+    const startStr = isNewPendingCustomer(cust) || cust.isExpired ? todayStr : (toDateInput(cust.startDate) || todayStr);
     setFormStartDate(startStr);
 
     const planObj = plans.find((p) => p.code === chosenCode);
@@ -307,14 +399,14 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
     } else {
       const days = cycle === 'yearly' ? 365 : Math.max(1, planObj?.durationDays || 30);
       const computedExp = new Date(new Date(startStr).getTime() + days * 86400_000).toISOString().slice(0, 10);
-      setFormExpiryDate(cust.effectiveStatus === 'active' && !opts?.presetPlanCode ? (toDateInput(cust.expiryDate) || computedExp) : computedExp);
-      setFormPaymentStatus(opts?.presetPaymentStatus || cust.paymentStatus || 'pending');
+      setFormExpiryDate(cust.effectiveStatus === 'active' && !opts?.presetPlanCode && !hasPendingReq ? (toDateInput(cust.expiryDate) || computedExp) : computedExp);
+      setFormPaymentStatus(opts?.presetPaymentStatus || (hasPendingReq ? 'pending' : cust.paymentStatus) || 'pending');
       const amt = planObj ? (cycle === 'yearly' ? planObj.yearlyPriceMinor : planObj.monthlyPriceMinor) : 0;
       setFormAmountRupees(String(amt / 100));
     }
 
-    setFormPaymentRef('');
-    setFormNotes(cust.notes || '');
+    setFormPaymentRef(hasPendingReq && cust.requestedPaymentRef ? cust.requestedPaymentRef : '');
+    setFormNotes((hasPendingReq && cust.requestNotes) || cust.notes || '');
   };
 
   const recalcDatesForPlanChange = (nextCode: string, nextCycle: BillingCycle, nextStart: string) => {
@@ -344,6 +436,7 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
         await manageCustomerTrial(managingCustomer.tenantId, {
           action: isExtending ? 'extend_trial' : 'start_trial',
           planCode: formPlanCode,
+          proStoreOption: formPlanCode === 'PRO' ? formProStoreOption : null,
           startDate: formStartDate ? new Date(formStartDate + 'T00:00:00Z').toISOString() : undefined,
           expiryDate: formExpiryDate ? new Date(formExpiryDate + 'T23:59:59Z').toISOString() : undefined,
           durationDays: Math.max(1, Number(formTrialDays || 14)),
@@ -358,6 +451,7 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
       } else {
         const res = await updateAdminSubscription(managingCustomer.tenantId, {
           planCode: formPlanCode,
+          proStoreOption: formPlanCode === 'PRO' ? formProStoreOption : null,
           billingCycle: formCycle,
           startDate: formStartDate ? new Date(formStartDate + 'T00:00:00Z').toISOString() : undefined,
           expiryDate: formExpiryDate ? new Date(formExpiryDate + 'T23:59:59Z').toISOString() : undefined,
@@ -445,6 +539,56 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
     }
   };
 
+  const handleProvisionDb = async (row: AdminTenantDbRow, forceRetry = false) => {
+    setDbBusyTenantId(row.id);
+    try {
+      const res = await provisionAdminTenantDb(row.id, forceRetry);
+      if (res.success) {
+        showToast(`Database "${res.provisioning.databaseName}" provisioned and active for ${row.shopName || row.id}`, 'success');
+      } else {
+        showToast(res.provisioning?.error || 'Database provisioning failed', 'error');
+      }
+      await loadAll();
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to provision tenant database', 'error');
+    } finally {
+      setDbBusyTenantId(null);
+    }
+  };
+
+  const handleBackupDb = async (row: AdminTenantDbRow) => {
+    setDbBusyTenantId(row.id);
+    try {
+      const res = await triggerAdminTenantBackup(row.id);
+      showToast(
+        `Backup created (${res.backup.databaseName}): ${res.backup.tableCount} tables, ${res.backup.totalRows} rows`,
+        'success'
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Backup failed', 'error');
+    } finally {
+      setDbBusyTenantId(null);
+    }
+  };
+
+  const handleConfirmDeleteDb = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deletingDbTarget) return;
+    setDeletingDbBusy(true);
+    try {
+      const res = await deleteAdminTenantDb(deletingDbTarget.id, deleteTenantRecord);
+      showToast(res.message || 'Tenant database deleted successfully.', 'success');
+      setDeletingDbTarget(null);
+      setDeleteConfirmText('');
+      setDeleteTenantRecord(false);
+      await loadAll();
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to delete tenant database', 'error');
+    } finally {
+      setDeletingDbBusy(false);
+    }
+  };
+
   const isCustomerTableView =
     activeSection === 'dashboard' ||
     activeSection === 'new_customers' ||
@@ -456,8 +600,8 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
     if (activeSection === 'trial_customers') return { title: 'Trial Customers', sub: 'Customers using a trial subscription — extend trial or convert to paid upon payment' };
     if (activeSection === 'active_customers') return { title: 'Active Customers', sub: 'Customers with active Paid subscriptions — upgrade, downgrade, or renew' };
     if (activeSection === 'plans') return { title: 'Plan Management (Standard, Pro & Premium)', sub: 'Configure monthly/yearly pricing, duration, status, and centralized feature permissions' };
-    if (activeSection === 'payments') return { title: 'Payment Status Management', sub: 'Verify payment statuses across all customers — paid plans activate only when Payment Status is Paid' };
     if (activeSection === 'history') return { title: 'Customer Subscription History', sub: 'Complete customer plan assignment, payment verification, renewal, and expiry audit log' };
+    if (activeSection === 'databases') return { title: 'Tenant Databases (Neon Control Plane)', sub: 'Inspect isolated per-customer Neon databases, active connection pools, backups, or delete databases for offboarded clients' };
     return { title: 'Developer Dashboard', sub: 'Manage your clients, plans, payment verification, and subscriptions' };
   })();
 
@@ -753,18 +897,35 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                         </div>
                       </td>
                       <td style={{ padding: '0.75rem 0.6rem' }}>
-                        <span
-                          style={{
-                            ...planBadgeStyle(c.planCode),
-                            padding: '3px 10px',
-                            borderRadius: '999px',
-                            fontSize: '0.74rem',
-                            fontWeight: 700,
-                            display: 'inline-block',
-                          }}
-                        >
-                          {c.planName}
-                        </span>
+                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '3px' }}>
+                          <span
+                            style={{
+                              ...planBadgeStyle(c.planCode),
+                              padding: '3px 10px',
+                              borderRadius: '999px',
+                              fontSize: '0.74rem',
+                              fontWeight: 700,
+                              display: 'inline-block',
+                            }}
+                          >
+                            {c.planName}{c.planCode === 'PRO' && c.proStoreOption ? ` (${c.proStoreOption} Stores)` : ''}
+                          </span>
+                          {c.hasPendingUpgrade && c.requestedPlanName && (
+                            <span
+                              style={{
+                                fontSize: '0.68rem',
+                                fontWeight: 700,
+                                padding: '2px 7px',
+                                borderRadius: '6px',
+                                background: '#fef3c7',
+                                color: '#92400e',
+                                border: '1px solid #fde68a',
+                              }}
+                            >
+                              Upgrade Req: {c.requestedPlanName}{c.requestedPlanCode === 'PRO' && c.requestedProStoreOption ? ` (${c.requestedProStoreOption} Stores)` : ''}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td style={{ padding: '0.75rem 0.6rem' }}>
                         <span
@@ -797,10 +958,16 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                         </span>
                       </td>
                       <td style={{ padding: '0.75rem 0.6rem', fontSize: '0.76rem', color: '#334155' }}>
-                        {c.effectiveStatus === 'new' ? (
+                        {isNewPendingCustomer(c) ? (
                           <div>
                             <div style={{ color: '#64748b' }}>Reg: {fmtDate(c.registeredAt || c.startDate)}</div>
-                            <div style={{ fontWeight: 600, color: '#7e22ce' }}>Awaiting Payment</div>
+                            <div style={{ fontWeight: 600, color: c.effectiveStatus === 'provisioning_failed' ? '#dc2626' : '#7e22ce' }}>
+                              {c.effectiveStatus === 'provisioning'
+                                ? 'Provisioning DB...'
+                                : c.effectiveStatus === 'provisioning_failed'
+                                ? 'DB Provisioning Failed'
+                                : 'Awaiting Payment'}
+                            </div>
                           </div>
                         ) : (
                           <div>
@@ -814,108 +981,55 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                         )}
                       </td>
                       <td style={{ padding: '0.75rem 0.6rem', textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        <div style={{ display: 'inline-flex', gap: '0.35rem', flexWrap: 'nowrap', alignItems: 'center', justifyContent: 'flex-end' }}>
-                          {c.effectiveStatus === 'new' && (
+                        <div style={{ display: 'inline-flex', gap: '0.4rem', flexWrap: 'nowrap', alignItems: 'center', justifyContent: 'flex-end' }}>
+                          {isNewPendingCustomer(c) && (
                             <>
-                              <button
-                                type="button"
-                                onClick={() => openManageModal(c, 'subscription', { presetPaymentStatus: 'paid' })}
-                                style={{
-                                  padding: '0.36rem 0.72rem',
-                                  borderRadius: '7px',
-                                  border: 'none',
-                                  background: '#3B1E36',
-                                  color: '#ffffff',
-                                  fontSize: '0.75rem',
-                                  fontWeight: 700,
-                                  cursor: 'pointer',
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                }}
-                              >
-                                <Check size={13} />
-                                Activate Plan
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-secondary"
-                                onClick={() => openManageModal(c, 'trial')}
-                                style={{ padding: '0.34rem 0.62rem', fontSize: '0.75rem' }}
-                              >
-                                Start Trial
-                              </button>
+                              {renderDevActionBtn({
+                                label: 'Activate Plan',
+                                variant: 'primary',
+                                icon: <Check size={15} strokeWidth={2.3} />,
+                                onClick: () => openManageModal(c, 'subscription', { presetPaymentStatus: 'paid' }),
+                              })}
+                              {renderDevActionBtn({
+                                label: 'Start Trial',
+                                variant: 'secondary',
+                                icon: <Hourglass size={15} strokeWidth={2.1} />,
+                                onClick: () => openManageModal(c, 'trial'),
+                              })}
                             </>
                           )}
 
                           {c.effectiveStatus === 'trial' && (
                             <>
-                              <button
-                                type="button"
-                                onClick={() => openManageModal(c, 'subscription', { presetPaymentStatus: 'paid' })}
-                                style={{
-                                  padding: '0.36rem 0.72rem',
-                                  borderRadius: '7px',
-                                  border: 'none',
-                                  background: '#059669',
-                                  color: '#ffffff',
-                                  fontSize: '0.75rem',
-                                  fontWeight: 700,
-                                  cursor: 'pointer',
-                                }}
-                              >
-                                Convert to Paid
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-secondary"
-                                onClick={() => openManageModal(c, 'trial')}
-                                style={{ padding: '0.34rem 0.62rem', fontSize: '0.75rem' }}
-                              >
-                                Extend Trial
-                              </button>
+                              {renderDevActionBtn({
+                                label: 'Convert to Paid',
+                                variant: 'success',
+                                icon: <CheckCircle2 size={15} strokeWidth={2.2} />,
+                                onClick: () => openManageModal(c, 'subscription', { presetPaymentStatus: 'paid' }),
+                              })}
+                              {renderDevActionBtn({
+                                label: 'Extend Trial',
+                                variant: 'secondary',
+                                icon: <Clock size={15} strokeWidth={2.1} />,
+                                onClick: () => openManageModal(c, 'trial'),
+                              })}
                             </>
                           )}
 
-                          {(c.effectiveStatus === 'active' || c.effectiveStatus === 'expired') && (
-                            <button
-                              type="button"
-                              onClick={() => openManageModal(c, 'subscription')}
-                              style={{
-                                padding: '0.36rem 0.72rem',
-                                borderRadius: '7px',
-                                border: '1px solid #D8CBD8',
-                                background: '#FAF8FA',
-                                color: '#3B1E36',
-                                fontSize: '0.75rem',
-                                fontWeight: 700,
-                                cursor: 'pointer',
-                                whiteSpace: 'nowrap',
-                              }}
-                            >
-                              {c.isExpired || c.effectiveStatus === 'expired' ? 'Renew / Manage' : 'Manage / Upgrade'}
-                            </button>
-                          )}
+                          {(c.effectiveStatus === 'active' || c.effectiveStatus === 'expired') &&
+                            renderDevActionBtn({
+                              label: c.isExpired || c.effectiveStatus === 'expired' ? 'Renew / Manage' : 'Manage / Upgrade',
+                              variant: 'plum',
+                              icon: <Sliders size={15} strokeWidth={2.1} />,
+                              onClick: () => openManageModal(c, 'subscription'),
+                            })}
 
-                          <button
-                            type="button"
-                            className="btn btn-secondary"
-                            onClick={() => openManageModal(c, 'payment')}
-                            style={{ padding: '0.34rem 0.62rem', fontSize: '0.75rem' }}
-                            title="Update Payment Status"
-                          >
-                            Payment
-                          </button>
-
-                          <button
-                            type="button"
-                            className="btn btn-secondary"
-                            onClick={() => openViewCustomer(c)}
-                            style={{ padding: '0.34rem 0.62rem', fontSize: '0.75rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                          >
-                            <Eye size={13} />
-                            View
-                          </button>
+                          {renderDevActionBtn({
+                            label: 'View Details',
+                            variant: 'secondary',
+                            icon: <Eye size={15} strokeWidth={2.1} />,
+                            onClick: () => openViewCustomer(c),
+                          })}
                         </div>
                       </td>
                     </tr>
@@ -1023,20 +1137,18 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                     </div>
                   </div>
 
-                  <div style={{ display: 'flex', gap: '0.5rem', borderTop: '1px solid #f1f5f9', paddingTop: '0.85rem' }}>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => openPlanEditor(plan)}
-                      style={{ flex: 1, fontSize: '0.82rem', padding: '0.5rem', background: '#3B1E36' }}
-                    >
-                      <Edit3 size={14} style={{ marginRight: '5px' }} />
-                      Configure Plan
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={async () => {
+                  <div style={{ display: 'flex', gap: '0.45rem', justifyContent: 'flex-end', alignItems: 'center', borderTop: '1px solid #f1f5f9', paddingTop: '0.85rem' }}>
+                    {renderDevActionBtn({
+                      label: 'Configure Plan',
+                      variant: 'primary',
+                      icon: <Edit3 size={15} strokeWidth={2.1} />,
+                      onClick: () => openPlanEditor(plan),
+                    })}
+                    {renderDevActionBtn({
+                      label: plan.active ? 'Deactivate Plan' : 'Activate Plan',
+                      variant: plan.active ? 'danger' : 'success',
+                      icon: plan.active ? <XCircle size={15} strokeWidth={2.1} /> : <CheckCircle2 size={15} strokeWidth={2.1} />,
+                      onClick: async () => {
                         try {
                           await toggleAdminPlanStatus(plan.id, !plan.active);
                           showToast(`${plan.name} plan ${!plan.active ? 'activated' : 'deactivated'}`, 'success');
@@ -1044,116 +1156,12 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                         } catch (err: any) {
                           showToast(err?.message || 'Failed to update plan status', 'error');
                         }
-                      }}
-                      style={{ fontSize: '0.82rem', padding: '0.5rem 0.85rem' }}
-                    >
-                      {plan.active ? 'Deactivate' : 'Activate'}
-                    </button>
+                      },
+                    })}
                   </div>
                 </div>
               );
             })}
-          </div>
-        </div>
-      )}
-
-      {/* =====================================================================
-          PAYMENT STATUS MANAGEMENT SECTION
-         ===================================================================== */}
-      {activeSection === 'payments' && (
-        <div className="card" style={{ padding: '1.15rem 1.25rem', borderRadius: '14px', border: '1px solid #EBE5EB' }}>
-          <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'center', marginBottom: '0.9rem' }}>
-            <div style={{ position: 'relative', flex: '1 1 260px' }}>
-              <Search size={15} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: '#94a3b8' }} />
-              <input
-                type="text"
-                className="form-input"
-                placeholder="Search business, owner, or email..."
-                value={searchQ}
-                onChange={(e) => setSearchQ(e.target.value)}
-                style={{ paddingLeft: '36px', width: '100%' }}
-              />
-            </div>
-            <select
-              className="form-input"
-              value={paymentFilter}
-              onChange={(e) => setPaymentFilter(e.target.value)}
-              style={{ width: 'auto', minWidth: '175px' }}
-            >
-              <option value="all">All Payment Status</option>
-              <option value="pending">Pending</option>
-              <option value="paid">Paid</option>
-              <option value="failed">Failed</option>
-              <option value="refunded">Refunded</option>
-              <option value="trial">Trial</option>
-            </select>
-          </div>
-
-          <div style={{ overflowX: 'auto' }}>
-            <table className="table" style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead>
-                <tr style={{ borderBottom: '1.5px solid #e9e2e9', background: '#faf8fa', textAlign: 'left', fontSize: '0.74rem', color: '#64748b', textTransform: 'uppercase' }}>
-                  <th style={{ padding: '0.7rem 0.6rem' }}>Business Name</th>
-                  <th style={{ padding: '0.7rem 0.6rem' }}>Owner &amp; Contact</th>
-                  <th style={{ padding: '0.7rem 0.6rem' }}>Selected Plan</th>
-                  <th style={{ padding: '0.7rem 0.6rem' }}>Cycle &amp; Amount</th>
-                  <th style={{ padding: '0.7rem 0.6rem' }}>Payment Status</th>
-                  <th style={{ padding: '0.7rem 0.6rem' }}>Customer Status</th>
-                  <th style={{ padding: '0.7rem 0.6rem', textAlign: 'right' }}>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredCustomers.map((c) => {
-                  const amt = c.billingCycle === 'yearly' ? c.yearlyPriceMinor : c.monthlyPriceMinor;
-                  return (
-                    <tr key={c.tenantId} style={{ borderBottom: '1px solid #f1eef1', fontSize: '0.84rem' }}>
-                      <td style={{ padding: '0.72rem 0.6rem', fontWeight: 700 }}>{c.tenantName}</td>
-                      <td style={{ padding: '0.72rem 0.6rem' }}>
-                        <div style={{ fontWeight: 600 }}>{c.customerName}</div>
-                        <div style={{ fontSize: '0.74rem', color: '#64748b' }}>{c.phone || c.customerEmail}</div>
-                      </td>
-                      <td style={{ padding: '0.72rem 0.6rem' }}>
-                        <span style={{ ...planBadgeStyle(c.planCode), padding: '3px 9px', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700 }}>
-                          {c.planName}
-                        </span>
-                      </td>
-                      <td style={{ padding: '0.72rem 0.6rem', fontWeight: 700 }}>
-                        {fmtINR(amt)}{' '}
-                        <span style={{ fontWeight: 500, color: '#64748b', textTransform: 'capitalize' }}>({c.billingCycle})</span>
-                      </td>
-                      <td style={{ padding: '0.72rem 0.6rem' }}>
-                        <span style={{ ...paymentBadgeStyle(c.paymentStatus), padding: '3px 10px', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700, textTransform: 'capitalize' }}>
-                          {c.paymentStatus}
-                        </span>
-                      </td>
-                      <td style={{ padding: '0.72rem 0.6rem' }}>
-                        <span style={{ ...statusBadgeStyle(c.effectiveStatus), padding: '3px 10px', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700, textTransform: 'capitalize' }}>
-                          {c.effectiveStatus}
-                        </span>
-                      </td>
-                      <td style={{ padding: '0.72rem 0.6rem', textAlign: 'right' }}>
-                        <button
-                          type="button"
-                          onClick={() => openManageModal(c, 'payment')}
-                          style={{
-                            padding: '0.36rem 0.78rem',
-                            borderRadius: '7px',
-                            border: 'none',
-                            background: '#3B1E36',
-                            color: '#ffffff',
-                            fontSize: '0.75rem',
-                            fontWeight: 700,
-                            cursor: 'pointer',
-                          }}
-                        >
-                          Update Payment Status
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
           </div>
         </div>
       )}
@@ -1252,6 +1260,209 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
       )}
 
       {/* =====================================================================
+          SECTION 5: TENANT DATABASES (NEON CONTROL PLANE)
+         ===================================================================== */}
+      {activeSection === 'databases' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          {/* Status Banner */}
+          <div
+            className="card"
+            style={{
+              padding: '1rem 1.25rem',
+              borderRadius: '14px',
+              border: '1px solid #EBE5EB',
+              background: '#FFFFFF',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '0.85rem',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+              <div
+                style={{
+                  width: '40px',
+                  height: '40px',
+                  borderRadius: '10px',
+                  background: neonConfigured ? '#dcfce7' : '#fef3c7',
+                  color: neonConfigured ? '#15803d' : '#b45309',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Server size={20} />
+              </div>
+              <div>
+                <div style={{ fontSize: '0.92rem', fontWeight: 800, color: '#1F1620' }}>
+                  {neonConfigured
+                    ? `Neon API Provisioning Active (${provisionMode} mode)`
+                    : 'Neon API Key Not Configured (Legacy Shared Fallback)'}
+                </div>
+                <div style={{ fontSize: '0.78rem', color: '#64748b', marginTop: '2px' }}>
+                  {tenantDbs.length} registered shop{tenantDbs.length === 1 ? '' : 's'} •{' '}
+                  {tenantDbs.filter((t) => Boolean(t.databaseName)).length} isolated DB
+                  {tenantDbs.filter((t) => Boolean(t.databaseName)).length === 1 ? '' : 's'} •{' '}
+                  {activePools.length} active connection pool{activePools.length === 1 ? '' : 's'}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ position: 'relative', minWidth: '260px', flex: '0 1 320px' }}>
+              <Search size={15} style={{ position: 'absolute', left: '11px', top: '50%', transform: 'translateY(-50%)', color: '#94a3b8' }} />
+              <input
+                className="form-input"
+                placeholder="Search shop, database name, email..."
+                value={searchQ}
+                onChange={(e) => setSearchQ(e.target.value)}
+                style={{ paddingLeft: '34px' }}
+              />
+            </div>
+          </div>
+
+          {/* Tenant Databases Table */}
+          <div
+            className="card"
+            style={{
+              padding: '1.1rem 1.25rem',
+              borderRadius: '14px',
+              border: '1px solid #EBE5EB',
+              background: '#FFFFFF',
+            }}
+          >
+            <div style={{ overflowX: 'auto' }}>
+              <table className="table" style={{ width: '100%', borderCollapse: 'collapse' }}>
+                <thead>
+                  <tr style={{ borderBottom: '1.5px solid #e9e2e9', background: '#faf8fa', textAlign: 'left', fontSize: '0.74rem', color: '#64748b', textTransform: 'uppercase' }}>
+                    <th style={{ padding: '0.68rem 0.6rem' }}>Shop / Tenant ID</th>
+                    <th style={{ padding: '0.68rem 0.6rem' }}>Owner Contact</th>
+                    <th style={{ padding: '0.68rem 0.6rem' }}>Neon Database & Host</th>
+                    <th style={{ padding: '0.68rem 0.6rem' }}>Provisioning</th>
+                    <th style={{ padding: '0.68rem 0.6rem' }}>Plan / Payment</th>
+                    <th style={{ padding: '0.68rem 0.6rem', textAlign: 'right' }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {tenantDbs
+                    .filter((t) => {
+                      const q = searchQ.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        (t.shopName || '').toLowerCase().includes(q) ||
+                        (t.id || '').toLowerCase().includes(q) ||
+                        (t.databaseName || '').toLowerCase().includes(q) ||
+                        (t.email || '').toLowerCase().includes(q)
+                      );
+                    })
+                    .map((t) => {
+                      const poolInfo = activePools.find((p) => p.tenantId === t.id);
+                      const prov = String(t.provisioningStatus || 'legacy_shared').toLowerCase();
+                      const isBusy = dbBusyTenantId === t.id;
+                      return (
+                        <tr key={t.id} style={{ borderBottom: '1px solid #f1eef1', fontSize: '0.82rem' }}>
+                          <td style={{ padding: '0.72rem 0.6rem' }}>
+                            <div style={{ fontWeight: 700, color: '#1F1620' }}>{t.shopName || t.id}</div>
+                            <div style={{ fontSize: '0.71rem', color: '#64748b', fontFamily: 'monospace' }}>{t.id}</div>
+                          </td>
+                          <td style={{ padding: '0.72rem 0.6rem' }}>
+                            <div style={{ fontWeight: 600, color: '#334155' }}>{t.ownerName || 'Owner'}</div>
+                            <div style={{ fontSize: '0.72rem', color: '#64748b' }}>{t.email || '—'}</div>
+                            {t.mobileNumber && <div style={{ fontSize: '0.71rem', color: '#94a3b8' }}>{t.mobileNumber}</div>}
+                          </td>
+                          <td style={{ padding: '0.72rem 0.6rem' }}>
+                            {t.databaseName ? (
+                              <div>
+                                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontWeight: 700, color: '#0f172a', fontFamily: 'monospace', fontSize: '0.78rem' }}>
+                                  <Database size={13} style={{ color: '#4f46e5' }} />
+                                  <span>{t.databaseName}</span>
+                                </div>
+                                <div style={{ fontSize: '0.7rem', color: '#64748b', maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={t.databaseHost || ''}>
+                                  {t.databaseHost || 'Neon Host'}
+                                </div>
+                                {poolInfo && (
+                                  <span style={{ display: 'inline-block', marginTop: '3px', fontSize: '0.67rem', fontWeight: 700, background: '#dcfce7', color: '#15803d', padding: '1px 7px', borderRadius: '999px' }}>
+                                    ● Live Pool
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span style={{ fontSize: '0.74rem', color: '#94a3b8', fontStyle: 'italic' }}>
+                                Not provisioned (Shared / Pending)
+                              </span>
+                            )}
+                          </td>
+                          <td style={{ padding: '0.72rem 0.6rem' }}>
+                            <span
+                              style={{
+                                ...statusBadgeStyle(prov === 'deleted' ? 'cancelled' : prov === 'legacy_shared' ? 'trial' : prov),
+                                padding: '3px 9px',
+                                borderRadius: '999px',
+                                fontSize: '0.71rem',
+                                fontWeight: 700,
+                                textTransform: 'capitalize',
+                              }}
+                            >
+                              {prov.replace(/_/g, ' ')}
+                            </span>
+                            {t.provisioningError && (
+                              <div style={{ fontSize: '0.69rem', color: '#dc2626', marginTop: '3px', maxWidth: '200px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={t.provisioningError}>
+                                {t.provisioningError}
+                              </div>
+                            )}
+                          </td>
+                          <td style={{ padding: '0.72rem 0.6rem' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                              <span style={{ ...planBadgeStyle(t.subscriptionPlan || 'STANDARD'), padding: '2px 8px', borderRadius: '999px', fontSize: '0.7rem', fontWeight: 700 }}>
+                                {t.subscriptionPlan || 'STANDARD'}
+                              </span>
+                              <span style={{ ...paymentBadgeStyle(t.paymentStatus || 'pending'), padding: '2px 8px', borderRadius: '999px', fontSize: '0.7rem', fontWeight: 700, textTransform: 'capitalize' }}>
+                                {t.paymentStatus || 'pending'}
+                              </span>
+                            </div>
+                          </td>
+                          <td style={{ padding: '0.72rem 0.6rem', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                            <div style={{ display: 'inline-flex', gap: '0.4rem', alignItems: 'center', justifyContent: 'flex-end' }}>
+                              {(!t.databaseName || prov === 'provisioning_failed' || prov === 'deleted') &&
+                                renderDevActionBtn({
+                                  label: isBusy ? 'Working...' : prov === 'provisioning_failed' ? 'Retry Provision' : 'Provision DB',
+                                  variant: 'primary',
+                                  disabled: isBusy,
+                                  icon: isBusy ? <RefreshCw size={15} className="spin" /> : <Database size={15} strokeWidth={2.1} />,
+                                  onClick: () => handleProvisionDb(t, prov === 'provisioning_failed'),
+                                })}
+                              {t.databaseName &&
+                                renderDevActionBtn({
+                                  label: 'Export Isolated DB Backup',
+                                  variant: 'secondary',
+                                  disabled: isBusy,
+                                  icon: <HardDriveDownload size={15} strokeWidth={2.1} />,
+                                  onClick: () => handleBackupDb(t),
+                                })}
+                              {renderDevActionBtn({
+                                label: 'Delete Customer DB',
+                                variant: 'danger',
+                                disabled: isBusy,
+                                icon: <Trash2 size={15} strokeWidth={2.1} />,
+                                onClick: () => {
+                                  setDeletingDbTarget(t);
+                                  setDeleteConfirmText('');
+                                  setDeleteTenantRecord(false);
+                                },
+                              })}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
           MODAL 1: VIEW CUSTOMER & SUBSCRIPTION DETAILS
          ===================================================================== */}
       {viewingCustomer && (
@@ -1292,7 +1503,7 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                     {viewingCustomer.tenantName || viewingCustomer.tenantId}
                   </h3>
                   <span style={{ ...planBadgeStyle(viewingCustomer.planCode), padding: '3px 10px', borderRadius: '999px', fontSize: '0.72rem', fontWeight: 700 }}>
-                    {viewingCustomer.planName}
+                    {viewingCustomer.planName}{viewingCustomer.planCode === 'PRO' && viewingCustomer.proStoreOption ? ` (${viewingCustomer.proStoreOption} Stores)` : ''}
                   </span>
                   <span style={{ ...statusBadgeStyle(viewingCustomer.effectiveStatus), padding: '3px 10px', borderRadius: '999px', fontSize: '0.72rem', fontWeight: 700, textTransform: 'capitalize' }}>
                     {viewingCustomer.effectiveStatus}
@@ -1488,8 +1699,6 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                   <h3 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800, color: '#1F1620' }}>
                     {manageMode === 'trial'
                       ? `Manage Trial: ${managingCustomer.tenantName}`
-                      : manageMode === 'payment'
-                      ? `Update Payment Status: ${managingCustomer.tenantName}`
                       : `Manage Subscription: ${managingCustomer.tenantName}`}
                   </h3>
                   <div style={{ fontSize: '0.79rem', color: '#64748b', marginTop: '3px', overflowWrap: 'anywhere' }}>
@@ -1513,7 +1722,6 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                   [
                     { id: 'subscription', label: 'Paid Plan & Activation' },
                     { id: 'trial', label: 'Trial Subscription' },
-                    { id: 'payment', label: 'Payment Status' },
                   ] as const
                 ).map((m) => (
                   <button
@@ -1578,6 +1786,38 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                       ))}
                     </select>
                   </div>
+
+                  {formPlanCode === 'PRO' && (
+                    <div style={{ gridColumn: '1 / -1', background: '#faf5fb', border: '1px solid #dccae0', borderRadius: '10px', padding: '0.75rem 0.9rem' }}>
+                      <label className="form-label" style={{ marginBottom: '0.45rem', display: 'block' }}>Pro Store Option</label>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
+                        {([3, 5] as const).map((stores) => {
+                          const selected = formProStoreOption === stores;
+                          return (
+                            <button
+                              key={stores}
+                              type="button"
+                              onClick={() => setFormProStoreOption(stores)}
+                              style={{
+                                textAlign: 'left',
+                                padding: '0.6rem 0.75rem',
+                                borderRadius: '9px',
+                                border: selected ? '1.5px solid #4a284b' : '1px solid #cbd5e1',
+                                background: selected ? '#3a203b' : '#ffffff',
+                                color: selected ? '#ffffff' : '#1e293b',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              <div style={{ fontWeight: 800, fontSize: '0.84rem' }}>{stores} Stores</div>
+                              <div style={{ fontSize: '0.72rem', opacity: 0.85, marginTop: '2px' }}>
+                                {stores} Branches · {stores} Managers · {stores === 5 ? 7 : 5} Counters/Branch · 15,000 Products
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   {manageMode === 'trial' ? (
                     <div>
@@ -1713,7 +1953,7 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                     {formPaymentStatus === 'paid' ? (
                       <>
                         <strong>Payment is Paid:</strong> Saving will immediately activate{' '}
-                        <strong>{formPlanCode}</strong> ({formCycle}) for{' '}
+                        <strong>{formPlanCode}{formPlanCode === 'PRO' ? ` (${formProStoreOption} Stores)` : ''}</strong> ({formCycle}) for{' '}
                         <strong>{managingCustomer.tenantName}</strong> only, set status to{' '}
                         <strong>Active</strong> through <strong>{formExpiryDate || 'computed date'}</strong>, and unlock plan features for this customer.
                       </>
@@ -1931,6 +2171,98 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={savingPlan} style={{ background: '#3B1E36' }}>
                   {savingPlan ? 'Saving...' : 'Save Plan Configuration'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          MODAL 4: DELETE TENANT DATABASE CONFIRMATION (OFFBOARDING)
+         ===================================================================== */}
+      {deletingDbTarget && (
+        <div className="modal-backdrop" onClick={() => !deletingDbBusy && setDeletingDbTarget(null)} style={{ zIndex: 1350 }}>
+          <div
+            className="modal-card"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              maxWidth: '490px',
+              width: '94%',
+              background: '#ffffff',
+              borderRadius: '18px',
+              overflow: 'hidden',
+              boxShadow: '0 25px 60px -15px rgba(15, 23, 42, 0.35)',
+              border: '1px solid #fecaca',
+              padding: 0,
+            }}
+          >
+            <div style={{ padding: '1.15rem 1.35rem', borderBottom: '1px solid #fee2e2', background: '#fef2f2', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#b91c1c' }}>
+                <Trash2 size={19} />
+                <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 800 }}>Delete Customer Database</h3>
+              </div>
+              <button type="button" className="btn btn-secondary" onClick={() => setDeletingDbTarget(null)} disabled={deletingDbBusy} style={{ padding: '0.25rem 0.6rem' }}>
+                ✕
+              </button>
+            </div>
+            <form onSubmit={handleConfirmDeleteDb} style={{ padding: '1.25rem 1.35rem', display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              <div style={{ fontSize: '0.84rem', color: '#334155', lineHeight: 1.5 }}>
+                You are about to permanently delete the isolated Neon PostgreSQL database for{' '}
+                <strong>{deletingDbTarget.shopName || deletingDbTarget.id}</strong>
+                {deletingDbTarget.databaseName ? (
+                  <>
+                    {' '}
+                    (<code style={{ background: '#f1f5f9', padding: '1px 5px', borderRadius: '4px' }}>{deletingDbTarget.databaseName}</code>)
+                  </>
+                ) : null}
+                . All invoices, products, customers, and stock records inside that database will be permanently removed.
+              </div>
+
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', padding: '0.65rem 0.75rem', borderRadius: '10px', background: '#f8fafc', border: '1px solid #e2e8f0', cursor: 'pointer', fontSize: '0.8rem', color: '#334155' }}>
+                <input
+                  type="checkbox"
+                  checked={deleteTenantRecord}
+                  onChange={(e) => setDeleteTenantRecord(e.target.checked)}
+                  style={{ marginTop: '2px' }}
+                />
+                <span>
+                  <strong>Also delete shop account from Master Database</strong> (removes login directory & subscription history; leave unchecked to keep an audit trail as Cancelled)
+                </span>
+              </label>
+
+              <div>
+                <label className="form-label" style={{ fontSize: '0.79rem', color: '#475569' }}>
+                  Type <strong>DELETE</strong> to confirm permanent deletion:
+                </label>
+                <input
+                  className="form-input"
+                  value={deleteConfirmText}
+                  onChange={(e) => setDeleteConfirmText(e.target.value)}
+                  placeholder="DELETE"
+                  required
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem', marginTop: '0.25rem' }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setDeletingDbTarget(null)} disabled={deletingDbBusy}>
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={deletingDbBusy || deleteConfirmText.trim().toUpperCase() !== 'DELETE'}
+                  style={{
+                    padding: '0.55rem 1rem',
+                    borderRadius: '9px',
+                    border: 'none',
+                    background: deleteConfirmText.trim().toUpperCase() === 'DELETE' ? '#dc2626' : '#fca5a5',
+                    color: '#ffffff',
+                    fontSize: '0.83rem',
+                    fontWeight: 700,
+                    cursor: deleteConfirmText.trim().toUpperCase() === 'DELETE' && !deletingDbBusy ? 'pointer' : 'not-allowed',
+                  }}
+                >
+                  {deletingDbBusy ? 'Deleting...' : 'Delete Database Permanently'}
                 </button>
               </div>
             </form>

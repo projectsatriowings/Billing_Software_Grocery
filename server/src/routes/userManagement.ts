@@ -1,11 +1,13 @@
-import { requireUser } from '../auth.ts';
+import { getTenantPlanLimits, requireUser } from '../auth.ts';
 import { audit } from '../audit.ts';
-import { bad, conflict, HttpError, notFound, V, type Router, type Ctx } from '../http.ts';
+import { bad, conflict, forbidden, HttpError, notFound, V, type Router, type Ctx } from '../http.ts';
 import { hashPassword, newId, verifyPassword } from '../security.ts';
 import { parseEmail } from '../shopFields.ts';
 import { j, type DB } from '../db/index.ts';
+import { removeUserFromDirectory, syncUserToDirectory } from '../db/tenantManager.ts';
 import { enqueueUserEmail, sendTestEmail, getOwnerEmailForTenant, enqueueDeletionAlertEmail } from '../services/mailer.ts';
 import { ensureDedicatedCounters } from './branches.ts';
+import { resolveWriteBranchId } from '../branchScope.ts';
 
 /**
  * Super Admin check: only 'owner' or 'super_admin' roles have access.
@@ -251,6 +253,10 @@ export function registerUserManagement(r: Router) {
     requireSuperAdmin(ctx);
     const tenantId = ctx.user!.tenantId;
 
+    const { limits: sumLimits, isDeveloper: sumIsDev } = await getTenantPlanLimits(ctx);
+    const allowManagerCounter = sumIsDev || (sumLimits.allowBranchCreation && sumLimits.maxManagers !== 0);
+    await ensureDedicatedCounters(ctx.db, tenantId, { allowManagerCounter });
+
     // 1. Branches total, active, inactive, branchesWithoutManager
     const branchStats = await ctx.db.one<any>(
       `SELECT
@@ -307,7 +313,8 @@ export function registerUserManagement(r: Router) {
          COUNT(*) FILTER (WHERE status = 'ACTIVE')::int AS active,
          COUNT(DISTINCT branch_id)::int AS branches
        FROM counters
-       WHERE tenant_id = ?`,
+       WHERE tenant_id = ?
+         ${!allowManagerCounter ? "AND upper(code) NOT LIKE '%-MGR' AND lower(name) NOT LIKE 'manager counter%'" : ''}`,
       [tenantId]
     );
 
@@ -495,6 +502,31 @@ export function registerUserManagement(r: Router) {
     const tenantId = ctx.user!.tenantId;
     const b = ctx.body ?? {};
 
+    const { subscription, limits, isDeveloper } = await getTenantPlanLimits(ctx);
+    if (!isDeveloper) {
+      if (limits.maxManagers === 0) {
+        throw forbidden(
+          'Upgrade Plan: Store Manager creation is not available on the Standard plan. Upgrade to Pro or Premium to add store managers.',
+          'PLAN_LIMIT_REACHED',
+          { upgradeRequired: true, recommendedPlan: 'PRO', currentPlan: subscription.planCode, limitType: 'managers', maxAllowed: 0 }
+        );
+      }
+      if (limits.maxManagers !== null) {
+        const cntRow = await ctx.db.one<{ cnt: number }>(
+          "SELECT count(*)::int AS cnt FROM users WHERE tenant_id = ? AND role = 'manager' AND deleted_at IS NULL",
+          [tenantId]
+        );
+        const currentManagers = Number(cntRow?.cnt ?? 0);
+        if (currentManagers >= limits.maxManagers) {
+          throw forbidden(
+            `Upgrade Plan: Your ${subscription.planName}${limits.proStoreOption ? ` (${limits.proStoreOption} Stores)` : ''} plan allows up to ${limits.maxManagers} store manager${limits.maxManagers === 1 ? '' : 's'}. Upgrade Plan to add more store managers.`,
+            'PLAN_LIMIT_REACHED',
+            { upgradeRequired: true, recommendedPlan: 'PREMIUM', currentPlan: subscription.planCode, limitType: 'managers', maxAllowed: limits.maxManagers, currentCount: currentManagers }
+          );
+        }
+      }
+    }
+
     const name = V.str(b.name, 'Full name', { required: true, max: 80 }).trim();
     if (name.length < 2) throw bad('Full name must be at least 2 characters.', 'VALIDATION');
 
@@ -572,7 +604,7 @@ export function registerUserManagement(r: Router) {
       let mgrCounterId: string | null = null;
       let mgrCounterCode: string | null = null;
       if (branchId) {
-        await ensureDedicatedCounters(q, tenantId);
+        await ensureDedicatedCounters(q, tenantId, { allowManagerCounter: true });
         const mgrCounter = await q.one<any>(
           "SELECT id, code FROM counters WHERE tenant_id = ? AND branch_id = ? AND upper(code) LIKE '%-MGR' LIMIT 1",
           [tenantId, branchId],
@@ -596,6 +628,15 @@ export function registerUserManagement(r: Router) {
         entityId: managerId,
         detail: { name, username, email, branchId, sendEmail },
       });
+    });
+    await syncUserToDirectory(ctx.masterDb, {
+      tenantId,
+      userId: managerId,
+      email,
+      username,
+      employeeCode: managerId,
+      role: 'manager',
+      active: true,
     });
 
     if (sendEmail && email) {
@@ -729,6 +770,15 @@ export function registerUserManagement(r: Router) {
         detail: { name, username, email, phone, branchId },
       });
     });
+    await syncUserToDirectory(ctx.masterDb, {
+      tenantId,
+      userId: managerId,
+      email,
+      username,
+      employeeCode: managerId,
+      role: 'manager',
+      active: true,
+    });
 
     return { ok: true, id: managerId, name, username, email, phone, branchId };
   });
@@ -829,6 +879,10 @@ export function registerUserManagement(r: Router) {
       'UPDATE users SET status = ?, active = ?, updated_at = now() WHERE id = ?',
       [finalStatus, active, managerId],
     );
+    await ctx.masterDb.exec(
+      'UPDATE master_user_directory SET active = ?, updated_at = now() WHERE tenant_id = ? AND user_id = ?',
+      [active, tenantId, managerId],
+    ).catch(() => {});
 
     await audit(ctx.db, ctx, {
       action: active ? 'user.enable' : 'user.disable',
@@ -877,8 +931,10 @@ export function registerUserManagement(r: Router) {
         }
 
         // Assign manager to branch
+        const { limits: branchLimits, isDeveloper: branchIsDev } = await getTenantPlanLimits(ctx);
+        const allowMgrCounter = branchIsDev || (branchLimits.allowBranchCreation && branchLimits.maxManagers !== 0);
         await q.exec('UPDATE branches SET manager_id = ?, updated_at = now() WHERE id = ?', [managerId, branchId]);
-        await ensureDedicatedCounters(q, tenantId);
+        await ensureDedicatedCounters(q, tenantId, { allowManagerCounter: allowMgrCounter });
         const branchMgrCounter = await q.one<any>(
           "SELECT id, code FROM counters WHERE tenant_id = ? AND branch_id = ? AND upper(code) LIKE '%-MGR' LIMIT 1",
           [tenantId, branchId],
@@ -914,6 +970,10 @@ export function registerUserManagement(r: Router) {
     requireSuperAdmin(ctx);
     const tenantId = ctx.user!.tenantId;
 
+    const { limits, isDeveloper } = await getTenantPlanLimits(ctx);
+    const allowManagerCounter = isDeveloper || (limits.allowBranchCreation && limits.maxManagers !== 0);
+    await ensureDedicatedCounters(ctx.db, tenantId, { allowManagerCounter });
+
     const search = ctx.query.search ? String(ctx.query.search).trim().toLowerCase() : '';
     const branchId = ctx.query.branchId ? String(ctx.query.branchId).trim() : '';
     const status = ctx.query.status ? String(ctx.query.status).trim().toUpperCase() : '';
@@ -926,6 +986,7 @@ export function registerUserManagement(r: Router) {
        JOIN branches b ON b.id = c.branch_id
        LEFT JOIN users u ON u.id = b.manager_id
        WHERE c.tenant_id = ?
+         ${!allowManagerCounter ? "AND upper(c.code) NOT LIKE '%-MGR' AND lower(c.name) NOT LIKE 'manager counter%'" : ''}
        ORDER BY b.name ASC, c.name ASC`,
       [tenantId],
     );
@@ -1008,11 +1069,43 @@ export function registerUserManagement(r: Router) {
 
     const name = V.str(b.name, 'Counter name', { required: true, max: 80 }).trim();
     const code = V.str(b.code, 'Counter code', { required: true, max: 30 }).trim().toUpperCase();
-    const branchId = V.str(b.branchId, 'Branch ID', { required: true });
+    const branchId = await resolveWriteBranchId(ctx, b.branchId ?? b.branch_id);
+    if (!branchId) throw bad('Branch ID is required', 'BRANCH_REQUIRED');
     const loginUsername = b.loginUsername ? String(b.loginUsername).trim().toLowerCase() : null;
 
     const branch = await ctx.db.one('SELECT id FROM branches WHERE id = ? AND tenant_id = ?', [branchId, tenantId]);
     if (!branch) throw notFound('Branch');
+
+    const { subscription, limits, isDeveloper } = await getTenantPlanLimits(ctx);
+    if (!isDeveloper) {
+      if (limits.maxCountersTotal !== null) {
+        const cntRow = await ctx.db.one<{ cnt: number }>(
+          "SELECT count(*)::int AS cnt FROM counters WHERE tenant_id = ? AND upper(code) <> 'ADMIN-POS' AND upper(code) NOT LIKE '%-MGR'",
+          [tenantId]
+        );
+        const currentTotal = Number(cntRow?.cnt ?? 0);
+        if (currentTotal >= limits.maxCountersTotal) {
+          throw forbidden(
+            `Upgrade Plan: Standard plan allows up to ${limits.maxCountersTotal} billing counters. Upgrade Plan to create more counters.`,
+            'PLAN_LIMIT_REACHED',
+            { upgradeRequired: true, recommendedPlan: 'PRO', currentPlan: subscription.planCode, limitType: 'counters', maxAllowed: limits.maxCountersTotal, currentCount: currentTotal }
+          );
+        }
+      } else if (limits.maxCountersPerBranch !== null) {
+        const cntRow = await ctx.db.one<{ cnt: number }>(
+          "SELECT count(*)::int AS cnt FROM counters WHERE tenant_id = ? AND branch_id = ? AND upper(code) <> 'ADMIN-POS' AND upper(code) NOT LIKE '%-MGR'",
+          [tenantId, branchId]
+        );
+        const branchCount = Number(cntRow?.cnt ?? 0);
+        if (branchCount >= limits.maxCountersPerBranch) {
+          throw forbidden(
+            `Upgrade Plan: Your ${subscription.planName}${limits.proStoreOption ? ` (${limits.proStoreOption} Stores)` : ''} plan allows up to ${limits.maxCountersPerBranch} counters per branch. Upgrade Plan to add more counters.`,
+            'PLAN_LIMIT_REACHED',
+            { upgradeRequired: true, recommendedPlan: 'PREMIUM', currentPlan: subscription.planCode, limitType: 'counters', maxAllowed: limits.maxCountersPerBranch, currentCount: branchCount }
+          );
+        }
+      }
+    }
 
     const existingCode = await ctx.db.one(
       'SELECT id FROM counters WHERE tenant_id = ? AND code = ?',
@@ -1060,6 +1153,15 @@ export function registerUserManagement(r: Router) {
          VALUES (?, ?, ?, ?, ?, ?, 'counter', 'INVITED', true, ?, ?, ?, now(), now())`,
         [uId, tenantId, name, loginUsername, email, passwordHash, branchId, counterId, mustChangePassword]
       );
+      await syncUserToDirectory(ctx.masterDb, {
+        tenantId,
+        userId: uId,
+        email,
+        username: loginUsername,
+        employeeCode: uId,
+        role: 'counter',
+        active: true,
+      });
       if (sendEmail && email) {
         const brInfo = await ctx.db.one<any>('SELECT name, code FROM branches WHERE id = ?', [branchId]);
         await enqueueUserEmail(ctx.db, {
@@ -1179,19 +1281,57 @@ export function registerUserManagement(r: Router) {
       // 2. Unassign from branches
       await q.exec('UPDATE branches SET manager_id = NULL WHERE manager_id = ? OR id = ?', [mgr.id, mgr.branchId ?? mgr.branch_id]);
 
-      // 3. Clear non-cascading user references
+      // 3. Snapshot manager name & clear nullable FK references
+      await q.exec('UPDATE invoices SET cashier_name_snapshot = COALESCE(cashier_name_snapshot, ?) WHERE created_by = ?', [mgr.name, mgr.id]);
+      await q.exec('UPDATE payments SET cashier_name_snapshot = COALESCE(cashier_name_snapshot, ?) WHERE created_by = ? OR received_by = ?', [mgr.name, mgr.id, mgr.id]);
+      await q.exec('UPDATE shifts SET cashier_name_snapshot = COALESCE(cashier_name_snapshot, ?) WHERE user_id = ?', [mgr.name, mgr.id]);
+      await q.exec('UPDATE invoices SET created_by = NULL WHERE created_by = ?', [mgr.id]);
+      await q.exec('UPDATE invoices SET voided_by = NULL WHERE voided_by = ?', [mgr.id]);
       await q.exec('UPDATE invoices SET whatsapp_last_sent_by = NULL WHERE whatsapp_last_sent_by = ?', [mgr.id]);
-      await q.exec('UPDATE stock_adjustments SET created_by = NULL WHERE created_by = ?', [mgr.id]);
+      await q.exec('UPDATE payments SET created_by = NULL WHERE created_by = ?', [mgr.id]);
+      await q.exec('UPDATE payments SET received_by = NULL WHERE received_by = ?', [mgr.id]);
+      await q.exec('UPDATE payments SET reversed_by = NULL WHERE reversed_by = ?', [mgr.id]);
       await q.exec('UPDATE stock_counts SET created_by = NULL WHERE created_by = ?', [mgr.id]);
       await q.exec('UPDATE stock_counts SET finalized_by = NULL WHERE finalized_by = ?', [mgr.id]);
       await q.exec('UPDATE shifts SET closed_by = NULL WHERE closed_by = ?', [mgr.id]);
       await q.exec('UPDATE shifts SET reviewed_by = NULL WHERE reviewed_by = ?', [mgr.id]);
+      await q.exec('UPDATE day_closings SET cashier_id = NULL WHERE cashier_id = ?', [mgr.id]);
+      await q.exec('UPDATE day_closings SET submitted_by = NULL WHERE submitted_by = ?', [mgr.id]);
+      await q.exec('UPDATE day_closings SET verified_by = NULL WHERE verified_by = ?', [mgr.id]);
+      await q.exec('UPDATE day_closings SET approved_by = NULL WHERE approved_by = ?', [mgr.id]);
+      await q.exec('UPDATE day_closings SET reopened_by = NULL WHERE reopened_by = ?', [mgr.id]);
+      await q.exec('UPDATE expenses SET created_by = NULL WHERE created_by = ?', [mgr.id]);
+      await q.exec('UPDATE expenses SET voided_by = NULL WHERE voided_by = ?', [mgr.id]);
+      await q.exec('UPDATE purchases SET created_by = NULL WHERE created_by = ?', [mgr.id]);
+      await q.exec('UPDATE purchases SET voided_by = NULL WHERE voided_by = ?', [mgr.id]);
       await q.exec('UPDATE promotions SET created_by = NULL WHERE created_by = ?', [mgr.id]);
+      await q.exec('UPDATE store_credits SET created_by = NULL WHERE created_by = ?', [mgr.id]);
+      await q.exec('UPDATE temporary_product_sales SET created_by = NULL WHERE created_by = ?', [mgr.id]);
       await q.exec('DELETE FROM email_logs WHERE user_id = ?', [mgr.id]);
 
-      // 4. Delete user
-      await q.exec('DELETE FROM users WHERE id = ? AND tenant_id = ?', [mgr.id, tenantId]);
+      // 4. Hard-delete if no NOT NULL shift/audit references remain; otherwise soft-delete preserving history
+      const blockingRef = await q.one<{ x: number }>(
+        `SELECT 1 AS x WHERE EXISTS (SELECT 1 FROM shifts WHERE user_id = ?)
+           OR EXISTS (SELECT 1 FROM day_closings WHERE closed_by = ?)
+           OR EXISTS (SELECT 1 FROM refund_transactions WHERE processed_by = ?)
+           OR EXISTS (SELECT 1 FROM cash_movements WHERE created_by = ?)
+           OR EXISTS (SELECT 1 FROM day_closing_adjustments WHERE created_by = ?)
+           OR EXISTS (SELECT 1 FROM stock_adjustments WHERE created_by = ?)
+           OR EXISTS (SELECT 1 FROM stock_transfers WHERE requested_by = ?)`,
+        [mgr.id, mgr.id, mgr.id, mgr.id, mgr.id, mgr.id, mgr.id],
+      );
+      if (blockingRef) {
+        await q.exec(
+          `UPDATE users
+           SET active = false, status = 'DISABLED', deleted_at = now(), branch_id = NULL, counter_id = NULL, username = NULL, email = NULL, updated_at = now()
+           WHERE id = ? AND tenant_id = ?`,
+          [mgr.id, tenantId],
+        );
+      } else {
+        await q.exec('DELETE FROM users WHERE id = ? AND tenant_id = ?', [mgr.id, tenantId]);
+      }
     });
+    await removeUserFromDirectory(ctx.masterDb, tenantId, mgr.id);
 
     // Send alert email to store owner
     try {
@@ -1401,18 +1541,54 @@ export function registerUserManagement(r: Router) {
 
       // 2. Snapshot cashier name into bills, payments, and shifts
       await q.exec('UPDATE invoices SET cashier_name_snapshot = COALESCE(cashier_name_snapshot, ?) WHERE created_by = ?', [csh.name, csh.id]);
-      await q.exec('UPDATE payments SET cashier_name_snapshot = COALESCE(cashier_name_snapshot, ?) WHERE created_by = ? OR user_id = ?', [csh.name, csh.id, csh.id]);
+      await q.exec('UPDATE payments SET cashier_name_snapshot = COALESCE(cashier_name_snapshot, ?) WHERE created_by = ? OR received_by = ?', [csh.name, csh.id, csh.id]);
       await q.exec('UPDATE shifts SET cashier_name_snapshot = COALESCE(cashier_name_snapshot, ?) WHERE user_id = ?', [csh.name, csh.id]);
 
-      // 3. Clear non-cascading references
+      // 3. Clear nullable non-cascading FK references
+      await q.exec('UPDATE invoices SET created_by = NULL WHERE created_by = ?', [csh.id]);
+      await q.exec('UPDATE invoices SET voided_by = NULL WHERE voided_by = ?', [csh.id]);
       await q.exec('UPDATE invoices SET whatsapp_last_sent_by = NULL WHERE whatsapp_last_sent_by = ?', [csh.id]);
+      await q.exec('UPDATE payments SET created_by = NULL WHERE created_by = ?', [csh.id]);
+      await q.exec('UPDATE payments SET received_by = NULL WHERE received_by = ?', [csh.id]);
+      await q.exec('UPDATE payments SET reversed_by = NULL WHERE reversed_by = ?', [csh.id]);
       await q.exec('UPDATE shifts SET closed_by = NULL WHERE closed_by = ?', [csh.id]);
       await q.exec('UPDATE shifts SET reviewed_by = NULL WHERE reviewed_by = ?', [csh.id]);
+      await q.exec('UPDATE day_closings SET cashier_id = NULL WHERE cashier_id = ?', [csh.id]);
+      await q.exec('UPDATE day_closings SET submitted_by = NULL WHERE submitted_by = ?', [csh.id]);
+      await q.exec('UPDATE day_closings SET verified_by = NULL WHERE verified_by = ?', [csh.id]);
+      await q.exec('UPDATE day_closings SET approved_by = NULL WHERE approved_by = ?', [csh.id]);
+      await q.exec('UPDATE day_closings SET reopened_by = NULL WHERE reopened_by = ?', [csh.id]);
+      await q.exec('UPDATE expenses SET created_by = NULL WHERE created_by = ?', [csh.id]);
+      await q.exec('UPDATE expenses SET voided_by = NULL WHERE voided_by = ?', [csh.id]);
+      await q.exec('UPDATE purchases SET created_by = NULL WHERE created_by = ?', [csh.id]);
+      await q.exec('UPDATE purchases SET voided_by = NULL WHERE voided_by = ?', [csh.id]);
+      await q.exec('UPDATE store_credits SET created_by = NULL WHERE created_by = ?', [csh.id]);
+      await q.exec('UPDATE temporary_product_sales SET created_by = NULL WHERE created_by = ?', [csh.id]);
       await q.exec('DELETE FROM email_logs WHERE user_id = ?', [csh.id]);
 
-      // 4. Delete cashier
-      await q.exec('DELETE FROM users WHERE id = ? AND tenant_id = ?', [csh.id, tenantId]);
+      // 4. Hard-delete if no NOT NULL audit/shift references remain; otherwise soft-delete preserving history
+      const blockingRef = await q.one<{ x: number }>(
+        `SELECT 1 AS x WHERE EXISTS (SELECT 1 FROM shifts WHERE user_id = ?)
+           OR EXISTS (SELECT 1 FROM day_closings WHERE closed_by = ?)
+           OR EXISTS (SELECT 1 FROM refund_transactions WHERE processed_by = ?)
+           OR EXISTS (SELECT 1 FROM cash_movements WHERE created_by = ?)
+           OR EXISTS (SELECT 1 FROM day_closing_adjustments WHERE created_by = ?)
+           OR EXISTS (SELECT 1 FROM stock_adjustments WHERE created_by = ?)
+           OR EXISTS (SELECT 1 FROM stock_transfers WHERE requested_by = ?)`,
+        [csh.id, csh.id, csh.id, csh.id, csh.id, csh.id, csh.id],
+      );
+      if (blockingRef) {
+        await q.exec(
+          `UPDATE users
+           SET active = false, status = 'DISABLED', deleted_at = now(), username = NULL, email = NULL, updated_at = now()
+           WHERE id = ? AND tenant_id = ?`,
+          [csh.id, tenantId],
+        );
+      } else {
+        await q.exec('DELETE FROM users WHERE id = ? AND tenant_id = ?', [csh.id, tenantId]);
+      }
     });
+    await removeUserFromDirectory(ctx.masterDb, tenantId, csh.id);
 
     // Send alert email to store owner
     try {

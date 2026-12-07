@@ -7,10 +7,16 @@ import { audit } from '../audit.ts';
 import { env } from '../env.ts';
 import {
   PLAN_FEATURES,
+  getPlanLimits,
+  mergePlanLimits,
+  normalizeLimitOverrides,
   normalizePlanFeatures,
+  normalizeProStoreOption,
   type BillingCycle,
   type FeatureKey,
   type PlanFeatureMap,
+  type PlanLimitOverrides,
+  type ProStoreOption,
   type SubscriptionHistoryEntry,
   type SubscriptionPaymentStatus,
   type SubscriptionPlan,
@@ -172,8 +178,20 @@ function normalizeModuleOverrides(raw: unknown): Partial<PlanFeatureMap> {
 
 function computeSubscriptionInfo(row: any): TenantSubscriptionInfo {
   const planCode = String(row.planCode ?? row.plan_code ?? 'STANDARD').toUpperCase();
+  const proStoreOption: ProStoreOption | null =
+    planCode === 'PRO'
+      ? normalizeProStoreOption(
+          row.proStoreOption ??
+            row.pro_store_option ??
+            row.tenantProStoreOption ??
+            row.tenant_pro_store_option
+        )
+      : null;
+  const baseLimits = getPlanLimits(planCode, proStoreOption);
   const planFeatures = normalizePlanFeatures(row.planFeatures ?? row.plan_features, planCode);
   const moduleOverrides = normalizeModuleOverrides(row.moduleOverrides ?? row.module_overrides);
+  const limitOverrides = normalizeLimitOverrides(row.limitOverrides ?? row.limit_overrides);
+  const limits = mergePlanLimits(baseLimits, limitOverrides);
   const planActive = row.planActive !== false && row.plan_active !== false;
   const rawStatus = String(row.status || 'new') as SubscriptionStatus;
   const paymentStatus = String(row.paymentStatus ?? row.payment_status ?? 'pending') as SubscriptionPaymentStatus;
@@ -181,13 +199,18 @@ function computeSubscriptionInfo(row: any): TenantSubscriptionInfo {
   const expiryDate = row.expiryDate ? new Date(row.expiryDate) : new Date(Date.now() + 30 * 86400_000);
   const nowMs = Date.now();
   const isTimeExpired = expiryDate.getTime() <= nowMs;
-  const isNew = rawStatus === 'new';
+  const isNew =
+    rawStatus === 'new' ||
+    rawStatus === 'pending_payment' ||
+    rawStatus === 'payment_verified' ||
+    rawStatus === 'provisioning' ||
+    rawStatus === 'provisioning_failed';
   const isExpired = rawStatus === 'expired' || ((rawStatus === 'active' || rawStatus === 'trial') && isTimeExpired);
   const isSuspended = rawStatus === 'suspended' || rawStatus === 'cancelled';
 
   let effectiveStatus: SubscriptionStatus = rawStatus;
   if (isNew) {
-    effectiveStatus = 'new';
+    effectiveStatus = rawStatus;
   } else if (isSuspended) {
     effectiveStatus = rawStatus;
   } else if (isExpired) {
@@ -213,6 +236,14 @@ function computeSubscriptionInfo(row: any): TenantSubscriptionInfo {
     effectiveFeatures = merged;
   }
 
+  const requestedPlanId = row.requestedPlanId ?? row.requested_plan_id ?? null;
+  const requestedPlanCode = row.requestedPlanCode ?? row.requested_plan_code ?? null;
+  const requestedPlanName = row.requestedPlanName ?? row.requested_plan_name ?? null;
+  const requestedProStoreOption: ProStoreOption | null =
+    String(requestedPlanCode || '').toUpperCase() === 'PRO'
+      ? normalizeProStoreOption(row.requestedProStoreOption ?? row.requested_pro_store_option)
+      : null;
+
   return {
     id: row.id,
     tenantId: row.tenantId ?? row.tenant_id,
@@ -229,6 +260,8 @@ function computeSubscriptionInfo(row: any): TenantSubscriptionInfo {
     planId: row.planId ?? row.plan_id,
     planCode,
     planName: row.planName ?? row.plan_name ?? planCode,
+    proStoreOption,
+    limits,
     planDescription: row.planDescription ?? row.plan_description ?? '',
     planActive,
     monthlyPriceMinor: Number(row.monthlyPriceMinor ?? row.monthly_price_minor ?? 0),
@@ -250,7 +283,24 @@ function computeSubscriptionInfo(row: any): TenantSubscriptionInfo {
     notes: row.notes ?? null,
     planFeatures,
     moduleOverrides,
+    limitOverrides,
     effectiveFeatures,
+    provisioningStatus: row.provisioningStatus ?? row.provisioning_status ?? null,
+    databaseName: row.databaseName ?? row.database_name ?? null,
+    databaseProvisioned: Boolean(row.databaseProvisioned ?? row.database_provisioned ?? false),
+    hasPendingUpgrade: Boolean(requestedPlanId),
+    requestedPlanId,
+    requestedPlanCode,
+    requestedPlanName,
+    requestedProStoreOption,
+    requestedBillingCycle: (row.requestedBillingCycle ?? row.requested_billing_cycle ?? null) as BillingCycle | null,
+    requestedPaymentRef: row.requestedPaymentRef ?? row.requested_payment_ref ?? null,
+    requestedAt: row.requestedAt
+      ? new Date(row.requestedAt).toISOString()
+      : row.requested_at
+      ? new Date(row.requested_at).toISOString()
+      : null,
+    requestNotes: row.requestNotes ?? row.request_notes ?? null,
   };
 }
 
@@ -386,13 +436,14 @@ export async function updatePlan(
 export async function ensureTenantSubscriptionRow(
   q: Queryable,
   tenantId: string,
-  opts?: { customerUserId?: string | null; activatedBy?: string | null; activatedByName?: string | null; defaultPlanCode?: string; status?: SubscriptionStatus; paymentStatus?: SubscriptionPaymentStatus; days?: number }
+  opts?: { customerUserId?: string | null; activatedBy?: string | null; activatedByName?: string | null; defaultPlanCode?: string; proStoreOption?: number | null; status?: SubscriptionStatus; paymentStatus?: SubscriptionPaymentStatus; days?: number }
 ): Promise<void> {
   if (!tenantId || tenantId === DEVELOPER_PLATFORM_TENANT_ID) return;
   const existing = await q.one('SELECT id FROM customer_subscriptions WHERE tenant_id = ?', [tenantId]);
   if (existing) return;
 
   const targetCode = (opts?.defaultPlanCode || 'STANDARD').toUpperCase();
+  const proStoreOption = targetCode === 'PRO' ? normalizeProStoreOption(opts?.proStoreOption) : null;
   const plan =
     (await q.one<any>('SELECT * FROM subscription_plans WHERE upper(code) = ? LIMIT 1', [targetCode])) ||
     (await q.one<any>('SELECT * FROM subscription_plans ORDER BY sort_order ASC LIMIT 1'));
@@ -412,14 +463,15 @@ export async function ensureTenantSubscriptionRow(
 
   await q.exec(
     `INSERT INTO customer_subscriptions
-      (id, tenant_id, customer_user_id, plan_id, billing_cycle, start_date, expiry_date, status, payment_status, activated_by, activated_by_name, activated_at, notes)
-     VALUES (?, ?, ?, ?, 'monthly', now(), ?::timestamptz, ?, ?, ?, ?, now(), ?)
+      (id, tenant_id, customer_user_id, plan_id, pro_store_option, billing_cycle, start_date, expiry_date, status, payment_status, activated_by, activated_by_name, activated_at, notes)
+     VALUES (?, ?, ?, ?, ?, 'monthly', now(), ?::timestamptz, ?, ?, ?, ?, now(), ?)
      ON CONFLICT (tenant_id) DO NOTHING`,
     [
       subId,
       tenantId,
       customerUserId,
       plan.id,
+      proStoreOption,
       expiryDate,
       status,
       paymentStatus,
@@ -448,7 +500,7 @@ export async function ensureTenantSubscriptionRow(
     ]
   );
 
-  await q.exec('UPDATE tenants SET plan = ? WHERE id = ?', [String(plan.code).toLowerCase(), tenantId]).catch(() => {});
+  await q.exec('UPDATE tenants SET plan = ?, pro_store_option = ? WHERE id = ?', [String(plan.code).toLowerCase(), proStoreOption, tenantId]).catch(() => {});
 }
 
 const SUB_SELECT_SQL = `
@@ -456,8 +508,12 @@ const SUB_SELECT_SQL = `
          t.name AS tenant_name,
          t.phone,
          t.created_at AS registered_at,
-         COALESCE(u.name, 'Business Owner') AS customer_name,
-         COALESCE(u.email, t.owner_email) AS customer_email,
+         t.pro_store_option AS tenant_pro_store_option,
+         t.database_name,
+         t.provisioning_status,
+         (t.encrypted_database_url IS NOT NULL AND t.encrypted_database_url <> '') AS database_provisioned,
+         COALESCE(u.name, t.owner_name, 'Business Owner') AS customer_name,
+         COALESCE(u.email, t.email, t.owner_email) AS customer_email,
          sp.code AS plan_code,
          sp.name AS plan_name,
          sp.description AS plan_description,
@@ -465,10 +521,13 @@ const SUB_SELECT_SQL = `
          sp.active AS plan_active,
          sp.monthly_price_minor,
          sp.yearly_price_minor,
-         sp.duration_days
+         sp.duration_days,
+         req_sp.code AS requested_plan_code,
+         req_sp.name AS requested_plan_name
   FROM customer_subscriptions cs
   JOIN tenants t ON t.id = cs.tenant_id
   JOIN subscription_plans sp ON sp.id = cs.plan_id
+  LEFT JOIN subscription_plans req_sp ON req_sp.id = cs.requested_plan_id
   LEFT JOIN users u ON u.id = cs.customer_user_id
   WHERE cs.tenant_id = ?
   LIMIT 1
@@ -515,6 +574,10 @@ export async function getTenantSubscription(
          RETURNING id`,
         [row.id]
       );
+      await q.exec(
+        `UPDATE tenants SET subscription_status = 'expired', updated_at = now() WHERE id = ? AND subscription_status IN ('active', 'trial')`,
+        [tenantId]
+      ).catch(() => {});
       if (updated) {
         await q.exec(
           `INSERT INTO subscription_history
@@ -621,9 +684,13 @@ export async function listAllCustomerSubscriptions(
             t.phone,
             t.gstin,
             t.owner_email,
+            t.pro_store_option AS tenant_pro_store_option,
+            t.database_name,
+            t.provisioning_status,
+            (t.encrypted_database_url IS NOT NULL AND t.encrypted_database_url <> '') AS database_provisioned,
             t.created_at AS registered_at,
-            COALESCE(u.name, 'Business Owner') AS customer_name,
-            COALESCE(u.email, t.owner_email) AS customer_email,
+            COALESCE(u.name, t.owner_name, 'Business Owner') AS customer_name,
+            COALESCE(u.email, t.email, t.owner_email) AS customer_email,
             sp.code AS plan_code,
             sp.name AS plan_name,
             sp.description AS plan_description,
@@ -632,11 +699,14 @@ export async function listAllCustomerSubscriptions(
             sp.monthly_price_minor,
             sp.yearly_price_minor,
             sp.duration_days,
-            (SELECT count(*)::int FROM users ux WHERE ux.tenant_id = t.id AND ux.deleted_at IS NULL) AS users_count,
+            req_sp.code AS requested_plan_code,
+            req_sp.name AS requested_plan_name,
+            (SELECT count(*)::int FROM master_user_directory mud WHERE mud.tenant_id = t.id) AS users_count,
             (SELECT count(*)::int FROM branches bx WHERE bx.tenant_id = t.id AND bx.deleted_at IS NULL) AS branches_count
      FROM customer_subscriptions cs
      JOIN tenants t ON t.id = cs.tenant_id
      JOIN subscription_plans sp ON sp.id = cs.plan_id
+     LEFT JOIN subscription_plans req_sp ON req_sp.id = cs.requested_plan_id
      LEFT JOIN users u ON u.id = COALESCE(
        cs.customer_user_id,
        (SELECT u2.id FROM users u2 WHERE u2.tenant_id = t.id AND u2.role = 'owner' ORDER BY u2.created_at ASC LIMIT 1)
@@ -670,7 +740,13 @@ export async function listAllCustomerSubscriptions(
 
   const statusFilter = (filters?.status || '').trim().toLowerCase();
   if (statusFilter && statusFilter !== 'all') {
-    list = list.filter((item) => item.effectiveStatus === statusFilter);
+    if (statusFilter === 'new') {
+      list = list.filter((item) =>
+        ['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(item.effectiveStatus)
+      );
+    } else {
+      list = list.filter((item) => item.effectiveStatus === statusFilter);
+    }
   }
 
   const planFilter = (filters?.planCode || '').trim().toUpperCase();
@@ -762,6 +838,7 @@ export async function manageCustomerSubscription(
     action?: string;
     planId?: string;
     planCode?: string;
+    proStoreOption?: number | null;
     billingCycle?: BillingCycle;
     startDate?: string;
     expiryDate?: string;
@@ -795,6 +872,10 @@ export async function manageCustomerSubscription(
   }
   if (!targetPlanRow) throw notFound('Subscription plan');
   const targetPlan = mapPlanRow(targetPlanRow);
+  const nextProStoreOption: ProStoreOption | null =
+    targetPlan.code === 'PRO'
+      ? normalizeProStoreOption(payload.proStoreOption ?? current.proStoreOption ?? 3)
+      : null;
 
   const cycle: BillingCycle = payload.billingCycle || current.billingCycle || 'monthly';
   const isTrialAction =
@@ -829,7 +910,8 @@ export async function manageCustomerSubscription(
       (cycle === 'yearly' ? 365 : Math.max(1, targetPlan.durationDays || 30));
     nextExpiryDate = new Date(baseMs + addDays * 86400_000);
   } else if (payload.planId || payload.planCode || payload.billingCycle || payload.durationDays || payload.action === 'activate' || payload.action === 'convert_to_paid') {
-    if (!payload.startDate && (current.isExpired || current.effectiveStatus === 'new' || current.effectiveStatus === 'trial' || payload.action === 'activate' || payload.action === 'convert_to_paid')) {
+    const isPendingInit = ['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(current.effectiveStatus);
+    if (!payload.startDate && (current.isExpired || isPendingInit || current.effectiveStatus === 'trial' || payload.action === 'activate' || payload.action === 'convert_to_paid')) {
       nextStartDate = new Date();
     }
     const addDays =
@@ -885,7 +967,7 @@ export async function manageCustomerSubscription(
       actionLabel = 'trial_started';
     } else if (nextPaymentStatus === 'paid' && current.effectiveStatus === 'trial') {
       actionLabel = 'converted_to_paid';
-    } else if (nextPaymentStatus === 'paid' && current.effectiveStatus === 'new') {
+    } else if (nextPaymentStatus === 'paid' && ['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(current.effectiveStatus)) {
       actionLabel = 'activated';
     } else if (targetPlan.id !== current.planId) {
       const rank = (code: string) => (code === 'STANDARD' ? 1 : code === 'PRO' ? 2 : 3);
@@ -918,6 +1000,7 @@ export async function manageCustomerSubscription(
     await q.exec(
       `UPDATE customer_subscriptions
        SET plan_id = ?,
+           pro_store_option = ?,
            billing_cycle = ?,
            start_date = ?::timestamptz,
            expiry_date = ?::timestamptz,
@@ -927,10 +1010,17 @@ export async function manageCustomerSubscription(
            activated_by_name = CASE WHEN ? THEN ? ELSE activated_by_name END,
            activated_at = CASE WHEN ? THEN now() ELSE activated_at END,
            notes = COALESCE(?, notes),
+           requested_plan_id = NULL,
+           requested_pro_store_option = NULL,
+           requested_billing_cycle = NULL,
+           requested_payment_ref = NULL,
+           requested_at = NULL,
+           request_notes = NULL,
            updated_at = now()
        WHERE tenant_id = ?`,
       [
         targetPlan.id,
+        nextProStoreOption,
         cycle,
         nextStartDate.toISOString(),
         nextExpiryDate.toISOString(),
@@ -972,7 +1062,17 @@ export async function manageCustomerSubscription(
       ]
     );
 
-    await q.exec('UPDATE tenants SET plan = ? WHERE id = ?', [targetPlan.code.toLowerCase(), targetTenantId]);
+    await q.exec(
+      `UPDATE tenants
+       SET plan = ?,
+           subscription_plan = ?,
+           pro_store_option = ?,
+           subscription_status = ?,
+           payment_status = ?,
+           updated_at = now()
+       WHERE id = ?`,
+      [targetPlan.code.toLowerCase(), targetPlan.code, nextProStoreOption, nextStatus, nextPaymentStatus, targetTenantId]
+    );
 
     await audit(q, ctx, {
       action: `subscription.${actionLabel}`,
@@ -983,6 +1083,7 @@ export async function manageCustomerSubscription(
         targetTenantId,
         previousPlan: current.planCode,
         newPlan: targetPlan.code,
+        proStoreOption: nextProStoreOption,
         previousStatus: current.status,
         newStatus: nextStatus,
         paymentStatus: nextPaymentStatus,
@@ -996,6 +1097,164 @@ export async function manageCustomerSubscription(
   // Invalidate cache ONLY for this specific target customer/business
   invalidateSubscriptionCache(targetTenantId);
 
+  // If payment was just verified/activated by Developer and Neon provisioning is configured, ensure dedicated tenant DB is provisioned
+  if (isActivating) {
+    const tMeta = await db.one<any>(
+      'SELECT provisioning_status, encrypted_database_url FROM tenants WHERE id = ?',
+      [targetTenantId]
+    ).catch(() => null);
+    const needsProvisioning =
+      tMeta &&
+      !tMeta.encryptedDatabaseUrl &&
+      !tMeta.encrypted_database_url &&
+      ['pending_payment', 'payment_verified', 'provisioning_failed', 'new'].includes(
+        String(tMeta.provisioningStatus ?? tMeta.provisioning_status ?? '')
+      );
+    if (needsProvisioning) {
+      const { isNeonProvisioningConfigured } = await import('./neonService.ts');
+      if (isNeonProvisioningConfigured()) {
+        const { provisionTenantDatabase } = await import('./tenantProvisioningService.ts');
+        await provisionTenantDatabase(db, targetTenantId, {
+          actorId: actorId || undefined,
+          actorName,
+        }).catch(() => {});
+      }
+    }
+  }
+
+  return getTenantSubscription(db, targetTenantId, { skipCache: true, includeHistory: true });
+}
+
+/**
+ * Handles self-service plan upgrade / renewal requests from business owners.
+ * For existing customers (already provisioned / active / trial / expired), keeps their
+ * live subscription status, active plan, and modules intact while queueing the upgrade request
+ * for Developer payment verification—never reverting an existing client to "New".
+ */
+export async function requestCustomerPlanChange(
+  db: DB,
+  ctx: Ctx,
+  targetTenantId: string,
+  payload: {
+    planId?: string;
+    planCode?: string;
+    proStoreOption?: number | null;
+    billingCycle?: BillingCycle;
+    paymentRef?: string;
+    notes?: string;
+  }
+): Promise<TenantSubscriptionInfo> {
+  if (!targetTenantId || targetTenantId === DEVELOPER_PLATFORM_TENANT_ID) {
+    throw bad('Invalid target customer business', 'VALIDATION');
+  }
+
+  await ensureTenantSubscriptionRow(db, targetTenantId);
+  const current = await getTenantSubscription(db, targetTenantId, { skipCache: true });
+
+  const isBrandNewUnactivated =
+    !current.databaseProvisioned &&
+    ['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(
+      current.status
+    );
+
+  if (isBrandNewUnactivated) {
+    return manageCustomerSubscription(db, ctx, targetTenantId, {
+      action: 'renewal_requested',
+      planId: payload.planId,
+      planCode: payload.planCode,
+      proStoreOption: payload.proStoreOption,
+      billingCycle: payload.billingCycle || 'monthly',
+      paymentStatus: 'pending',
+      paymentRef: payload.paymentRef,
+      notes: payload.notes || 'Plan change requested prior to initial activation.',
+    });
+  }
+
+  let targetPlanRow: any = null;
+  if (payload.planId) {
+    targetPlanRow = await db.one<any>('SELECT * FROM subscription_plans WHERE id = ?', [payload.planId]);
+  } else if (payload.planCode) {
+    targetPlanRow = await db.one<any>('SELECT * FROM subscription_plans WHERE upper(code) = ?', [
+      String(payload.planCode).trim().toUpperCase(),
+    ]);
+  } else {
+    targetPlanRow = await db.one<any>('SELECT * FROM subscription_plans WHERE id = ?', [current.planId]);
+  }
+  if (!targetPlanRow) throw notFound('Subscription plan');
+  const targetPlan = mapPlanRow(targetPlanRow);
+
+  const cycle: BillingCycle = payload.billingCycle || current.billingCycle || 'monthly';
+  const reqProStores: ProStoreOption | null =
+    targetPlan.code === 'PRO'
+      ? normalizeProStoreOption(payload.proStoreOption ?? current.proStoreOption ?? 3)
+      : null;
+  const amountMinor =
+    cycle === 'yearly' ? targetPlan.yearlyPriceMinor : targetPlan.monthlyPriceMinor;
+  const actorId = ctx.user?.id || null;
+  const actorName = ctx.user?.name || 'Business Owner';
+  const isRenewal = targetPlan.id === current.planId;
+  const actionLabel = isRenewal ? 'renewal_requested' : 'upgrade_requested';
+  const noteText =
+    payload.notes ||
+    (isRenewal
+      ? `Renewal requested for ${targetPlan.name} (${cycle}); awaiting Developer payment verification.`
+      : `Upgrade requested from ${current.planName} to ${targetPlan.name}${reqProStores ? ` (${reqProStores} Stores)` : ''} (${cycle}); current plan remains active pending verification.`);
+
+  await db.tx(async (q) => {
+    await q.exec(
+      `UPDATE customer_subscriptions
+       SET requested_plan_id = ?,
+           requested_pro_store_option = ?,
+           requested_billing_cycle = ?,
+           requested_payment_ref = ?,
+           requested_at = now(),
+           request_notes = ?,
+           updated_at = now()
+       WHERE tenant_id = ?`,
+      [targetPlan.id, reqProStores, cycle, payload.paymentRef || null, noteText, targetTenantId]
+    );
+
+    await q.exec(
+      `INSERT INTO subscription_history
+        (id, subscription_id, tenant_id, customer_user_id, action, previous_plan_id, new_plan_id, previous_status, new_status, billing_cycle, amount_minor, payment_status, payment_ref, start_date, expiry_date, performed_by, performed_by_name, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?::timestamptz, ?::timestamptz, ?, ?, ?)`,
+      [
+        newId('subh'),
+        current.id,
+        targetTenantId,
+        current.customerUserId ?? null,
+        actionLabel,
+        current.planId,
+        targetPlan.id,
+        current.status,
+        current.status,
+        cycle,
+        amountMinor,
+        payload.paymentRef || null,
+        current.startDate,
+        current.expiryDate,
+        actorId,
+        actorName,
+        noteText,
+      ]
+    );
+
+    await audit(q, ctx, {
+      action: `subscription.${actionLabel}`,
+      entity: 'customer_subscription',
+      entityId: current.id,
+      tenantId: targetTenantId,
+      detail: {
+        currentPlan: current.planCode,
+        requestedPlan: targetPlan.code,
+        requestedProStoreOption: reqProStores,
+        billingCycle: cycle,
+        statusPreserved: current.status,
+      },
+    });
+  });
+
+  invalidateSubscriptionCache(targetTenantId);
   return getTenantSubscription(db, targetTenantId, { skipCache: true, includeHistory: true });
 }
 
@@ -1009,6 +1268,7 @@ export async function updateCustomerModuleOverrides(
   targetTenantId: string,
   payload: {
     moduleOverrides?: Partial<Record<FeatureKey, boolean | null>>;
+    limitOverrides?: Partial<Record<keyof PlanLimitOverrides, number | boolean | null>> | null;
     resetToPlanDefaults?: boolean;
     notes?: string;
   }
@@ -1023,35 +1283,60 @@ export async function updateCustomerModuleOverrides(
   const current = await getTenantSubscription(db, targetTenantId, { skipCache: true });
 
   let nextOverrides: Partial<PlanFeatureMap> = {};
-  if (!payload.resetToPlanDefaults && payload.moduleOverrides && typeof payload.moduleOverrides === 'object') {
+  if (!payload.resetToPlanDefaults) {
     const baseOverrides: Record<string, boolean | undefined> = { ...(current.moduleOverrides || {}) };
-    for (const f of PLAN_FEATURES) {
-      const incoming = (payload.moduleOverrides as Record<string, unknown>)[f.key];
-      if (incoming === null) {
-        delete baseOverrides[f.key];
-      } else if (typeof incoming === 'boolean') {
-        const planDefault = Boolean(current.planFeatures?.[f.key]);
-        if (incoming === planDefault) {
+    if (payload.moduleOverrides && typeof payload.moduleOverrides === 'object') {
+      for (const f of PLAN_FEATURES) {
+        const incoming = (payload.moduleOverrides as Record<string, unknown>)[f.key];
+        if (incoming === null) {
           delete baseOverrides[f.key];
-        } else {
-          baseOverrides[f.key] = incoming;
+        } else if (typeof incoming === 'boolean') {
+          const planDefault = Boolean(current.planFeatures?.[f.key]);
+          if (incoming === planDefault) {
+            delete baseOverrides[f.key];
+          } else {
+            baseOverrides[f.key] = incoming;
+          }
         }
       }
     }
     nextOverrides = baseOverrides as Partial<PlanFeatureMap>;
   }
 
+  let nextLimitOverrides: PlanLimitOverrides = {};
+  if (!payload.resetToPlanDefaults) {
+    const baseLimits = getPlanLimits(current.planCode, current.proStoreOption);
+    const mergedRaw: Record<string, unknown> = { ...(current.limitOverrides || {}) };
+    if (payload.limitOverrides && typeof payload.limitOverrides === 'object') {
+      for (const [k, val] of Object.entries(payload.limitOverrides)) {
+        if (val === undefined) {
+          delete mergedRaw[k];
+        } else {
+          mergedRaw[k] = val;
+        }
+      }
+    }
+    const clean = normalizeLimitOverrides(mergedRaw);
+    for (const [k, val] of Object.entries(clean)) {
+      if ((baseLimits as any)[k] === val) {
+        delete (clean as any)[k];
+      }
+    }
+    nextLimitOverrides = clean;
+  }
+
   const actorId = ctx.user?.id || null;
   const actorName = ctx.user?.name || 'Developer Admin';
-  const overrideCount = Object.keys(nextOverrides).length;
+  const overrideCount = Object.keys(nextOverrides).length + Object.keys(nextLimitOverrides).length;
 
   await db.tx(async (q) => {
     await q.exec(
       `UPDATE customer_subscriptions
        SET module_overrides = ?::jsonb,
+           limit_overrides = ?::jsonb,
            updated_at = now()
        WHERE tenant_id = ?`,
-      [JSON.stringify(nextOverrides), targetTenantId]
+      [JSON.stringify(nextOverrides), JSON.stringify(nextLimitOverrides), targetTenantId]
     );
 
     await q.exec(
@@ -1075,8 +1360,8 @@ export async function updateCustomerModuleOverrides(
         actorName,
         payload.notes ||
           (payload.resetToPlanDefaults
-            ? `Reset customer modules to ${current.planName} defaults`
-            : `Updated customer-specific module permissions (${overrideCount} override${overrideCount === 1 ? '' : 's'})`),
+            ? `Reset customer modules & limits to ${current.planName} defaults`
+            : `Updated customer-specific access & limits (${overrideCount} override${overrideCount === 1 ? '' : 's'})`),
       ]
     );
 
@@ -1090,6 +1375,7 @@ export async function updateCustomerModuleOverrides(
         planCode: current.planCode,
         resetToPlanDefaults: Boolean(payload.resetToPlanDefaults),
         moduleOverrides: nextOverrides,
+        limitOverrides: nextLimitOverrides,
       },
     });
   });

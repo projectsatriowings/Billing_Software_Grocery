@@ -16,6 +16,7 @@ import {
   listGlobalSubscriptionHistory,
   listPlans,
   manageCustomerSubscription,
+  requestCustomerPlanChange,
   updateCustomerModuleOverrides,
   updatePlan,
 } from '../services/subscriptionService.ts';
@@ -43,7 +44,7 @@ export function registerSubscriptions(r: Router) {
 
   // Available active subscription plans + centralized feature metadata
   r.get('/api/subscription/plans', requireUser, async (ctx) => {
-    const plans = await listPlans(ctx.db, false);
+    const plans = await listPlans(ctx.masterDb, false);
     return {
       success: true,
       plans,
@@ -53,7 +54,7 @@ export function registerSubscriptions(r: Router) {
 
   // Current logged-in business subscription + effective permissions + renewal history
   r.get('/api/subscription/me', requireUser, async (ctx) => {
-    const subscription = await getTenantSubscription(ctx.db, ctx.user!.tenantId, {
+    const subscription = await getTenantSubscription(ctx.masterDb, ctx.user!.tenantId, {
       skipCache: true,
       includeHistory: true,
     });
@@ -64,31 +65,33 @@ export function registerSubscriptions(r: Router) {
     };
   });
 
-  // Self-service renewal / upgrade request by Business Owner (never auto-activates paid features without Developer payment verification)
+  // Self-service renewal / upgrade request by Business Owner (preserves existing active plan & keeps out of New Customers)
   r.post('/api/subscription/me/renew', requireUser, async (ctx) => {
     assertCustomerOwner(ctx.user);
     const body = (ctx.body ?? {}) as {
       planId?: string;
       planCode?: string;
+      proStoreOption?: number | null;
       billingCycle?: BillingCycle;
       paymentRef?: string;
       notes?: string;
     };
 
-    const subscription = await manageCustomerSubscription(ctx.db, ctx, ctx.user!.tenantId, {
-      action: 'renewal_requested',
+    const subscription = await requestCustomerPlanChange(ctx.masterDb, ctx, ctx.user!.tenantId, {
       planId: body.planId,
       planCode: body.planCode,
+      proStoreOption: body.proStoreOption,
       billingCycle: body.billingCycle || 'monthly',
-      paymentStatus: 'pending',
       paymentRef: body.paymentRef,
-      notes: body.notes || 'Plan change / renewal requested; awaiting payment verification and Developer activation.',
+      notes: body.notes,
     });
 
     return {
       success: true,
       subscription,
-      message: `Renewal/plan request submitted for ${subscription.planName}. Access activates once payment is marked Paid by Developer.`,
+      message: subscription.hasPendingUpgrade
+        ? `Upgrade request submitted for ${subscription.requestedPlanName || subscription.planName}. Your existing ${subscription.planName} plan remains active while Developer verifies payment.`
+        : `Plan request submitted for ${subscription.planName}. Access activates once payment is marked Paid by Developer.`,
     };
   });
 
@@ -98,7 +101,7 @@ export function registerSubscriptions(r: Router) {
 
   r.get('/api/admin/plans', requireUser, async (ctx) => {
     assertDeveloper(ctx.user);
-    const plans = await listPlans(ctx.db, true);
+    const plans = await listPlans(ctx.masterDb, true);
     return {
       success: true,
       plans,
@@ -119,7 +122,7 @@ export function registerSubscriptions(r: Router) {
       active?: boolean;
       sortOrder?: number;
     };
-    const plan = await createPlan(ctx.db, ctx, body);
+    const plan = await createPlan(ctx.masterDb, ctx, body);
     return { success: true, plan };
   });
 
@@ -136,7 +139,7 @@ export function registerSubscriptions(r: Router) {
       active?: boolean;
       sortOrder?: number;
     };
-    const plan = await updatePlan(ctx.db, ctx, ctx.params.id, body);
+    const plan = await updatePlan(ctx.masterDb, ctx, ctx.params.id, body);
     return { success: true, plan };
   });
 
@@ -144,7 +147,7 @@ export function registerSubscriptions(r: Router) {
     assertDeveloper(ctx.user);
     const active = ctx.body?.active;
     if (typeof active !== 'boolean') throw bad('Boolean "active" field is required', 'VALIDATION');
-    const plan = await updatePlan(ctx.db, ctx, ctx.params.id, { active });
+    const plan = await updatePlan(ctx.masterDb, ctx, ctx.params.id, { active });
     return { success: true, plan };
   });
 
@@ -155,13 +158,13 @@ export function registerSubscriptions(r: Router) {
   // View all registered customers and businesses with search & filter
   r.get('/api/admin/subscriptions', requireUser, async (ctx) => {
     assertDeveloper(ctx.user);
-    const subscriptions = await listAllCustomerSubscriptions(ctx.db, {
+    const subscriptions = await listAllCustomerSubscriptions(ctx.masterDb, {
       q: ctx.query?.q,
       status: ctx.query?.status,
       planCode: ctx.query?.planCode,
       paymentStatus: ctx.query?.paymentStatus,
     });
-    const plans = await listPlans(ctx.db, true);
+    const plans = await listPlans(ctx.masterDb, true);
     return {
       success: true,
       subscriptions,
@@ -173,7 +176,7 @@ export function registerSubscriptions(r: Router) {
   // Global activity / history log for Developer Dashboard & Customer Subscription History
   r.get('/api/admin/subscription-history', requireUser, async (ctx) => {
     assertDeveloper(ctx.user);
-    const history = await listGlobalSubscriptionHistory(ctx.db, {
+    const history = await listGlobalSubscriptionHistory(ctx.masterDb, {
       q: ctx.query?.q,
       action: ctx.query?.action,
       paymentStatus: ctx.query?.paymentStatus,
@@ -189,7 +192,7 @@ export function registerSubscriptions(r: Router) {
   // View specific customer subscription + full renewal & payment history
   r.get('/api/admin/subscriptions/:tenantId', requireUser, async (ctx) => {
     assertDeveloper(ctx.user);
-    const subscription = await getTenantSubscription(ctx.db, ctx.params.tenantId, {
+    const subscription = await getTenantSubscription(ctx.masterDb, ctx.params.tenantId, {
       skipCache: true,
       includeHistory: true,
     });
@@ -206,6 +209,7 @@ export function registerSubscriptions(r: Router) {
       action?: string;
       planId?: string;
       planCode?: string;
+      proStoreOption?: number | null;
       billingCycle?: BillingCycle;
       startDate?: string;
       expiryDate?: string;
@@ -216,7 +220,7 @@ export function registerSubscriptions(r: Router) {
       paymentRef?: string;
       notes?: string;
     };
-    const subscription = await manageCustomerSubscription(ctx.db, ctx, ctx.params.tenantId, b);
+    const subscription = await manageCustomerSubscription(ctx.masterDb, ctx, ctx.params.tenantId, b);
     return {
       success: true,
       subscription,
@@ -232,21 +236,22 @@ export function registerSubscriptions(r: Router) {
     assertDeveloper(ctx.user);
     const b = (ctx.body ?? {}) as {
       moduleOverrides?: Partial<Record<FeatureKey, boolean | null>>;
+      limitOverrides?: Record<string, number | boolean | null> | null;
       resetToPlanDefaults?: boolean;
       notes?: string;
     };
-    const subscription = await updateCustomerModuleOverrides(ctx.db, ctx, ctx.params.tenantId, b);
+    const subscription = await updateCustomerModuleOverrides(ctx.masterDb, ctx, ctx.params.tenantId, b);
     return {
       success: true,
       subscription,
-      message: `Updated module permissions for ${subscription.tenantName || subscription.tenantId}.`,
+      message: `Updated access permissions for ${subscription.tenantName || subscription.tenantId}.`,
     };
   });
 
   r.post('/api/admin/subscriptions/:tenantId/activate', requireUser, async (ctx) => {
     assertDeveloper(ctx.user);
     const b = ctx.body ?? {};
-    const subscription = await manageCustomerSubscription(ctx.db, ctx, ctx.params.tenantId, {
+    const subscription = await manageCustomerSubscription(ctx.masterDb, ctx, ctx.params.tenantId, {
       ...b,
       action: b.action || 'activate',
       paymentStatus: b.paymentStatus || 'paid',
@@ -257,7 +262,7 @@ export function registerSubscriptions(r: Router) {
   r.post('/api/admin/subscriptions/:tenantId/trial', requireUser, async (ctx) => {
     assertDeveloper(ctx.user);
     const b = ctx.body ?? {};
-    const subscription = await manageCustomerSubscription(ctx.db, ctx, ctx.params.tenantId, {
+    const subscription = await manageCustomerSubscription(ctx.masterDb, ctx, ctx.params.tenantId, {
       ...b,
       action: b.action || 'start_trial',
       status: 'trial',
@@ -269,7 +274,7 @@ export function registerSubscriptions(r: Router) {
   r.post('/api/admin/subscriptions/:tenantId/renew', requireUser, async (ctx) => {
     assertDeveloper(ctx.user);
     const b = ctx.body ?? {};
-    const subscription = await manageCustomerSubscription(ctx.db, ctx, ctx.params.tenantId, {
+    const subscription = await manageCustomerSubscription(ctx.masterDb, ctx, ctx.params.tenantId, {
       ...b,
       action: 'renew',
       paymentStatus: b.paymentStatus || 'paid',
@@ -280,7 +285,7 @@ export function registerSubscriptions(r: Router) {
   r.post('/api/admin/subscriptions/:tenantId/suspend', requireUser, async (ctx) => {
     assertDeveloper(ctx.user);
     const b = ctx.body ?? {};
-    const subscription = await manageCustomerSubscription(ctx.db, ctx, ctx.params.tenantId, {
+    const subscription = await manageCustomerSubscription(ctx.masterDb, ctx, ctx.params.tenantId, {
       ...b,
       action: 'suspend',
       status: 'suspended',

@@ -40,10 +40,13 @@ import { registerDayClosing } from './routes/dayClosing.ts';
 import { registerReturnReports } from './routes/returnReports.ts';
 import { registerSupplierInvoices } from './routes/supplierInvoices.ts';
 import { registerWholesaleCustomers } from './routes/wholesaleCustomers.ts';
+import { registerWholesaleInvoices } from './routes/wholesaleInvoices.ts';
 import { registerModuleManagement } from './routes/moduleManagement.ts';
 import { registerDeveloper } from './routes/developer.ts';
 import { registerSubscriptions } from './routes/subscriptions.ts';
 import { registerTemporarySales } from './routes/temporarySales.ts';
+import { registerTenantBilling } from './routes/tenantBilling.ts';
+import { registerDamagedStock } from './routes/damagedStock.ts';
 
 /** Every module adds one `registerXxx(r)` line here. Nothing else in the server needs to change. */
 export function buildRouter(tokens: { secret: string; ttlSeconds: number }): Router {
@@ -62,6 +65,7 @@ export function buildRouter(tokens: { secret: string; ttlSeconds: number }): Rou
   registerReports(r);
   registerPayments(r);
   registerInventory(r);
+  registerDamagedStock(r);
   registerShifts(r);
   registerBranches(r);
   registerScannerBridge(r);
@@ -86,16 +90,18 @@ export function buildRouter(tokens: { secret: string; ttlSeconds: number }): Rou
   registerReturnReports(r);
   registerSupplierInvoices(r);
   registerWholesaleCustomers(r);
+  registerWholesaleInvoices(r);
   registerDeveloper(r, tokens);
   registerModuleManagement(r, tokens);
   registerSubscriptions(r);
   registerTemporarySales(r);
+  registerTenantBilling(r);
   return r;
 }
 
 const SEVEN_DAYS = 60 * 60 * 24 * 7;
 
-export function createApp(db: DB, opts: { secret: string; ttlSeconds?: number; staticDir?: string; log?: boolean }): http.RequestListener {
+export function createApp(db: DB, opts: { secret: string; ttlSeconds?: number; staticDir?: string; log?: boolean; masterDb?: DB }): http.RequestListener {
   const router = buildRouter({ secret: opts.secret, ttlSeconds: opts.ttlSeconds ?? SEVEN_DAYS });
-  return createHandler({ db, router, authenticate: makeAuthenticator(opts.secret), staticDir: opts.staticDir, log: opts.log });
+  return createHandler({ db, masterDb: opts.masterDb ?? db, router, authenticate: makeAuthenticator(opts.secret), staticDir: opts.staticDir, log: opts.log });
 }

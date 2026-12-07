@@ -127,6 +127,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   width: 100%;
   padding: 0;
   margin-bottom: 16px;
@@ -161,9 +162,10 @@ body {
 .sidebar-brand-text {
   display: flex;
   flex-direction: column;
+  gap: 3px;
   min-width: 0;
   flex: 1;
-  line-height: 1.2;
+  line-height: 1.25;
 }
 
 .sidebar-brand-title {
@@ -171,9 +173,10 @@ body {
   font-weight: 800;
   color: #ffffff;
   letter-spacing: -0.02em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  line-height: 1.25;
 }
 
 .sidebar-brand-subtitle {
@@ -182,9 +185,9 @@ body {
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: break-word;
+  line-height: 1.25;
 }
 
 /* Toggle button: 36x36, radius 10px, background rgba(255,255,255,0.08), 1px border rgba(255,255,255,0.12), white 18px icon */
@@ -455,25 +458,7 @@ body {
   border: 1.5px solid var(--sidebar, #0f2d2e);
 }
 
-/* Tooltip on right when hovering collapsed icon */
-.app-sidebar.icon-only .sidebar-nav-item[title]:hover::after {
-  content: attr(title);
-  position: fixed;
-  left: 86px;
-  background: #1e1b4b;
-  color: #ffffff;
-  font-size: 13px;
-  font-weight: 600;
-  padding: 6px 12px;
-  border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.45);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  white-space: nowrap;
-  pointer-events: none;
-  z-index: 9999;
-  letter-spacing: 0.01em;
-  animation: railTooltipIn 0.15s ease-out;
-}
+/* Sidebar tooltips are rendered exclusively via Portal <Tooltip> component */
 
 /* Hide sub-menus completely in collapsed rail mode - NO floating popups */
 .app-sidebar.icon-only .sidebar-sub-items,
@@ -544,26 +529,11 @@ body {
   border-radius: 10px;
 }
 
-.app-sidebar.icon-only .sidebar-action-row-btn span:last-child {
+.app-sidebar.icon-only .sidebar-action-row-btn > :not(.action-row-icon) {
   display: none !important;
 }
 
-.app-sidebar.icon-only .sidebar-action-row-btn[title]:hover::after {
-  content: attr(title);
-  position: fixed;
-  left: 86px;
-  background: #1e1b4b;
-  color: #ffffff;
-  font-size: 13px;
-  font-weight: 600;
-  padding: 6px 12px;
-  border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.45);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  white-space: nowrap;
-  pointer-events: none;
-  z-index: 9999;
-}
+/* Footer action row tooltips are handled by Portal <Tooltip> component */
 
 .dropdown-backdrop {
   position: fixed !important;
@@ -797,6 +767,69 @@ body {
 .sidebar-nav-item .nav-shift-badge.closed {
   background: rgba(255, 255, 255, 0.12);
   color: #cbd5e1;
+}
+
+/* Subscription-locked sidebar modules: dimmed row with right Crown icon, non-opening */
+.sidebar-nav-item.plan-locked,
+.theme-super-admin .sidebar-nav-item.plan-locked,
+body.theme-super-admin .sidebar-nav-item.plan-locked,
+.theme-manager .sidebar-nav-item.plan-locked,
+.sidebar-action-row-btn.plan-locked {
+  opacity: 0.5;
+  color: rgba(203, 213, 225, 0.72) !important;
+  cursor: not-allowed !important;
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+.sidebar-nav-item.plan-locked:hover,
+.sidebar-nav-item.plan-locked:hover:not(.active),
+.theme-super-admin .sidebar-nav-item.plan-locked:hover:not(.active),
+body.theme-super-admin .sidebar-nav-item.plan-locked:hover:not(.active),
+.theme-manager .sidebar-nav-item.plan-locked:hover:not(.active),
+.sidebar-action-row-btn.plan-locked:hover {
+  opacity: 0.68;
+  background: rgba(255, 255, 255, 0.04) !important;
+  color: rgba(226, 232, 240, 0.85) !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+.sidebar-nav-item.plan-locked .nav-text,
+.sidebar-nav-item.plan-locked .nav-icon,
+.sidebar-nav-item.plan-locked .nav-icon svg,
+.sidebar-action-row-btn.plan-locked {
+  color: inherit !important;
+}
+
+.nav-plan-crown-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: #fbbf24;
+  flex-shrink: 0;
+}
+
+.section-link-pill-btn.plan-locked {
+  opacity: 0.55;
+  cursor: not-allowed;
+  color: #64748b;
+  background: #f1f5f9;
+  border-color: #e2e8f0;
+}
+
+.section-link-pill-btn.plan-locked:hover {
+  opacity: 0.72;
+  transform: none;
+}
+
+.section-link-pill-btn.plan-locked .nav-plan-crown-inline {
+  color: #d97706;
+  display: inline-flex;
+  align-items: center;
 }
 
 /* Sub-items in expanded mode */
@@ -2213,7 +2246,7 @@ body {
   justify-content: space-between;
   gap: 1rem;
   padding-bottom: 0.95rem;
-  margin-bottom: 1.15rem;
+  margin-bottom: 1.8rem;
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
 }
@@ -3703,24 +3736,7 @@ body.theme-super-admin .app-sidebar.icon-only .sidebar-action-row-btn.active:hov
   color: #ffffff !important;
 }
 
-.app-sidebar.icon-only .sidebar-action-row-btn[title]:hover::after {
-  content: attr(title);
-  position: fixed;
-  left: 78px;
-  background: #1e1b4b;
-  color: #ffffff;
-  font-size: 0.78rem;
-  font-weight: 600;
-  padding: 0.4rem 0.75rem;
-  border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.45);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  white-space: nowrap;
-  pointer-events: none;
-  z-index: 9999;
-  letter-spacing: 0.01em;
-  animation: railTooltipIn 0.15s ease-out;
-}
+/* Collapsed sidebar footer tooltips handled via Portal <Tooltip> */
 
 .sidebar-action-row-btn.signout {
   color: #fca5a5;
@@ -3894,6 +3910,22 @@ body.theme-super-admin .app-sidebar.icon-only .sidebar-action-row-btn.active:hov
   background: #ffffff !important;
   border: 1px solid #e2e8f0 !important;
   box-shadow: 0 25px 60px -15px rgba(15, 23, 42, 0.4) !important;
+}
+
+.product-edit-split-grid > * {
+  min-width: 0;
+}
+
+.product-edit-rectangle-modal .form-group {
+  min-width: 0;
+}
+
+.product-edit-rectangle-modal .form-input,
+.product-edit-rectangle-modal select.form-input {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 @media (max-width: 820px) {
@@ -15183,16 +15215,18 @@ body.theme-super-admin .app-sidebar.icon-only .sidebar-action-row-btn.active:hov
 
 /* Scanner Action Row: 2 Equal, Balanced Buttons */
 .scanner-action-row {
-  display: flex;
-  align-items: center;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
   gap: 0.5rem;
   width: 100%;
-  min-height: 36px;
+  min-height: 38px;
   box-sizing: border-box;
 }
 
 .bento-trigger-scan-btn {
-  flex: 1;
+  width: 100%;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -15200,13 +15234,17 @@ body.theme-super-admin .app-sidebar.icon-only .sidebar-action-row-btn.active:hov
   background: #6366f1;
   color: #ffffff;
   border: none;
-  height: 36px;
-  padding: 0 0.75rem;
+  min-height: 38px;
+  height: auto;
+  padding: 0.42rem 0.65rem;
   border-radius: 8px;
   font-size: 0.76rem;
   font-weight: 700;
   cursor: pointer;
-  white-space: nowrap;
+  white-space: normal;
+  text-align: center;
+  line-height: 1.25;
+  box-sizing: border-box;
   transition: all 0.15s ease;
 }
 
@@ -15217,7 +15255,8 @@ body.theme-super-admin .app-sidebar.icon-only .sidebar-action-row-btn.active:hov
 }
 
 .bento-mobile-scanner-btn {
-  flex: 1;
+  width: 100%;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -15225,13 +15264,17 @@ body.theme-super-admin .app-sidebar.icon-only .sidebar-action-row-btn.active:hov
   background: #f5f3ff;
   border: 1px solid #ddd6fe;
   color: #7c3aed;
-  height: 36px;
-  padding: 0 0.75rem;
+  min-height: 38px;
+  height: auto;
+  padding: 0.42rem 0.65rem;
   border-radius: 8px;
   font-size: 0.76rem;
   font-weight: 700;
   cursor: pointer;
-  white-space: nowrap;
+  white-space: normal;
+  text-align: center;
+  line-height: 1.25;
+  box-sizing: border-box;
   transition: all 0.15s ease;
 }
 
@@ -18019,14 +18062,15 @@ body.theme-super-admin .app-sidebar.icon-only .sidebar-action-row-btn.active:hov
 .bento-mobile-scanner-btn {
   display: inline-flex;
   align-items: center;
-  gap: 0.45rem;
-  padding: 0.45rem 0.85rem;
+  justify-content: center;
+  gap: 0.4rem;
+  padding: 0.42rem 0.65rem;
   background: linear-gradient(135deg, #f5f3ff 0%, #ede9fe 100%);
   border: 1px solid #c4b5fd;
   border-radius: 8px;
   color: #6d28d9;
-  font-size: 0.8rem;
-  font-weight: 600;
+  font-size: 0.76rem;
+  font-weight: 700;
   cursor: pointer;
   transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
   position: relative;
@@ -30246,9 +30290,11 @@ select.expense-input-control {
     display: block !important;
     font-size: 0.95rem !important;
     font-weight: 700 !important;
-    overflow: hidden !important;
-    text-overflow: ellipsis !important;
-    white-space: nowrap !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+    white-space: normal !important;
+    overflow-wrap: break-word !important;
+    line-height: 1.25 !important;
   }
 
   .app-sidebar.mobile-open .sidebar-collapse-toggle,
@@ -30396,8 +30442,8 @@ select.expense-input-control {
     min-height: 40px !important;
   }
 
-  .app-sidebar.mobile-open .sidebar-action-row-btn span:last-child,
-  .app-sidebar.mobile-open.icon-only .sidebar-action-row-btn span:last-child {
+  .app-sidebar.mobile-open .sidebar-action-row-btn > :not(.action-row-icon),
+  .app-sidebar.mobile-open.icon-only .sidebar-action-row-btn > :not(.action-row-icon) {
     display: inline-block !important;
     font-size: 0.85rem !important;
   }
@@ -43100,6 +43146,50 @@ select.expense-input-control {
   color: #dc2626;
 }
 
+.responsive-tablet-sidebar .tab-icon-item.plan-locked,
+.theme-super-admin .responsive-tablet-sidebar .tab-icon-item.plan-locked {
+  opacity: 0.48 !important;
+  cursor: not-allowed !important;
+}
+
+.responsive-tablet-sidebar .tab-icon-item.plan-locked:hover {
+  color: rgba(255, 255, 255, 0.65) !important;
+}
+
+.responsive-tablet-sidebar .tab-icon-crown-badge {
+  position: absolute;
+  top: -5px;
+  right: -7px;
+  color: #fbbf24;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.sheet-item-card.plan-locked {
+  opacity: 0.55;
+  background: #f1f5f9;
+  border-color: #e2e8f0;
+  color: #64748b;
+  cursor: not-allowed;
+}
+
+.sheet-item-card.plan-locked:hover {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #475569;
+  transform: none;
+}
+
+.sheet-item-crown {
+  margin-left: auto;
+  color: #d97706;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
 .sheet-footer {
   padding: 0.85rem 1.25rem calc(0.85rem + env(safe-area-inset-bottom, 0px));
   border-top: 1.5px solid #f1f5f9;
@@ -43200,12 +43290,10 @@ select.expense-input-control {
 @keyframes posTooltipFadeIn {
   from {
     opacity: 0;
-    transform: scale(0.96);
   }
 
   to {
     opacity: 1;
-    transform: scale(1);
   }
 }
 

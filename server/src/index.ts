@@ -3,7 +3,7 @@ import http from 'node:http';
 import https from 'node:https';
 import selfsigned from 'selfsigned';
 import { env } from './env.ts'; // must be first: it loads .env before anything reads process.env
-import { connectDb, migrate } from './db/index.ts';
+import { closeAllDatabasePools, initDatabaseManager } from './db/tenantManager.ts';
 import { createApp } from './app.ts';
 import { verifyMailer } from './services/mailer.ts';
 import { ensureDeveloperPlatformAccount } from './services/subscriptionService.ts';
@@ -15,6 +15,9 @@ process.on('uncaughtException', (err: any) => {
     return;
   }
   console.error(JSON.stringify({ level: 'error', msg: 'Uncaught exception', error: err?.stack || err?.message || String(err) }));
+  if (err?.code === 'EADDRINUSE') {
+    process.exit(1);
+  }
 });
 
 process.on('unhandledRejection', (reason: any) => {
@@ -22,17 +25,20 @@ process.on('unhandledRejection', (reason: any) => {
 });
 
 async function main() {
-  const db = await connectDb();
-  const applied = await migrate(db);
-  if (applied.length) console.log(JSON.stringify({ level: 'info', msg: 'migrations applied', versions: applied }));
-  await ensureDeveloperPlatformAccount(db).catch((err) => console.warn('[DeveloperSeed] Error:', err?.message));
+  const { masterDb, applied } = await initDatabaseManager();
+  if (applied.length) console.log(JSON.stringify({ level: 'info', msg: 'master migrations applied', versions: applied }));
+  await ensureDeveloperPlatformAccount(masterDb).catch((err) => console.warn('[DeveloperSeed] Error:', err?.message));
 
   const staticDir = fs.existsSync(env.staticDir) ? env.staticDir : undefined;
-  const app = createApp(db, { secret: env.jwtSecret, ttlSeconds: env.jwtTtlSeconds, staticDir });
+  const app = createApp(masterDb, { secret: env.jwtSecret, ttlSeconds: env.jwtTtlSeconds, staticDir, masterDb });
   const server = http.createServer(app);
   server.keepAliveTimeout = 65_000;
+  server.on('error', (err: any) => {
+    console.error(JSON.stringify({ level: 'error', msg: 'http server error', port: env.port, error: err?.message ?? String(err) }));
+    process.exit(1);
+  });
   server.listen(env.port, () => {
-    console.log(JSON.stringify({ level: 'info', msg: 'billing server started', port: env.port, driver: db.driver, serving: staticDir ? 'api + web app' : 'api only' }));
+    console.log(JSON.stringify({ level: 'info', msg: 'billing server started', port: env.port, driver: masterDb.driver, serving: staticDir ? 'api + web app' : 'api only' }));
     verifyMailer().catch((err) => console.error('[Mailer] Startup check error:', err));
     // Signal PM2 that the server is ready to accept incoming requests (zero-downtime)
     if (typeof process.send === 'function') {
@@ -46,6 +52,10 @@ async function main() {
     httpsServer = https.createServer({ key: certData.private, cert: certData.cert }, app);
     httpsServer.keepAliveTimeout = 65_000;
     const httpsPort = env.port + 443;
+    httpsServer.on('error', (err: any) => {
+      console.warn(JSON.stringify({ level: 'warn', msg: 'https server could not start, continuing with http only', port: httpsPort, error: String(err?.message ?? err) }));
+      httpsServer = undefined;
+    });
     httpsServer.listen(httpsPort, () => {
       console.log(JSON.stringify({ level: 'info', msg: 'secure mobile scanner https server started', port: httpsPort }));
     });
@@ -53,18 +63,32 @@ async function main() {
     console.warn(JSON.stringify({ level: 'warn', msg: 'https server could not start, continuing with http only', error: String(err?.message ?? err) }));
   }
 
+  let stopping = false;
   const stop = () => {
-    if (httpsServer) httpsServer.close();
-    server.close(() => { db.close().finally(() => process.exit(0)); });
+    if (stopping) return;
+    stopping = true;
+    const forceTimer = setTimeout(() => {
+      closeAllDatabasePools().finally(() => process.exit(0));
+    }, 1000);
+    forceTimer.unref?.();
+
+    try {
+      httpsServer?.closeAllConnections?.();
+      httpsServer?.close();
+    } catch {}
+    try {
+      server.closeAllConnections?.();
+      server.close(() => {
+        clearTimeout(forceTimer);
+        closeAllDatabasePools().finally(() => process.exit(0));
+      });
+    } catch {
+      clearTimeout(forceTimer);
+      closeAllDatabasePools().finally(() => process.exit(0));
+    }
   };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
-  process.on('unhandledRejection', (reason: any) => {
-    console.warn(JSON.stringify({ level: 'warn', msg: 'unhandled rejection intercepted', error: String(reason?.message ?? reason) }));
-  });
-  process.on('uncaughtException', (err: any) => {
-    console.error(JSON.stringify({ level: 'error', msg: 'uncaught exception intercepted', error: String(err?.message ?? err) }));
-  });
 }
 
 main().catch((e) => {

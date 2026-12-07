@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import type { Invoice, Party, User, Shop } from '../../api.ts';
-import { downloadInvoicePdf, triggerBlobDownload } from '../../api.ts';
+import { downloadInvoicePdf, triggerBlobDownload, withAuthToken } from '../../api.ts';
 import type { Branch } from '../../../../shared/types.ts';
 import {
   ReceiptIcon,
@@ -25,6 +25,25 @@ import {
   FilterIcon,
   AlertTriangleIcon,
 } from '../inventory/InventoryIcons.tsx';
+
+function formatInvoiceDateTimeParts(inv: Invoice): { dateText: string; timeText: string } {
+  const bdateStr = typeof inv.bdate === 'string' ? inv.bdate.trim() : '';
+  const dateSource = inv.isLateSale && /^\d{4}-\d{2}-\d{2}$/.test(bdateStr)
+    ? new Date(`${bdateStr}T12:00:00+05:30`)
+    : new Date(inv.createdAt);
+  return {
+    dateText: dateSource.toLocaleDateString('en-IN', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+    }),
+    timeText: new Date(inv.createdAt).toLocaleTimeString('en-IN', {
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    }),
+  };
+}
 
 export interface RecentBillsBentoViewProps {
   invoices: Invoice[];
@@ -216,7 +235,7 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
               <span>View</span>
             </button>
             <a
-              href={`/api/credit-notes/${inv.id}/print?paper=thermal80&autoprint=true`}
+              href={withAuthToken(`/api/credit-notes/${inv.id}/print?paper=thermal80&autoprint=true`)}
               target="_blank"
               rel="noreferrer"
               className="bento-act-btn thermal"
@@ -226,7 +245,7 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
               <span>Thermal</span>
             </a>
             <a
-              href={`/api/credit-notes/${inv.id}/print?paper=a4`}
+              href={withAuthToken(`/api/credit-notes/${inv.id}/print?paper=a4`)}
               target="_blank"
               rel="noreferrer"
               className="bento-act-btn a4"
@@ -239,7 +258,7 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
         ) : (inv.invoiceType === 'wholesale' || (inv as any).invoice_type === 'wholesale') ? (
           <>
             <a
-              href={`/api/invoices/${inv.id}/print?paper=wholesale_a4&autoprint=true`}
+              href={withAuthToken(`/api/invoices/${inv.id}/print?paper=wholesale_a4&autoprint=true`)}
               target="_blank"
               rel="noreferrer"
               className="bento-act-btn a4"
@@ -277,7 +296,7 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
         ) : (
           <>
             <a
-              href={`/api/invoices/${inv.id}/print?paper=thermal80&autoprint=true`}
+              href={withAuthToken(`/api/invoices/${inv.id}/print?paper=thermal80&autoprint=true`)}
               target="_blank"
               rel="noreferrer"
               className="bento-act-btn thermal"
@@ -287,7 +306,7 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
               <span>Thermal</span>
             </a>
             <a
-              href={`/api/invoices/${inv.id}/print?paper=thermal80`}
+              href={withAuthToken(`/api/invoices/${inv.id}/print?paper=thermal80`)}
               target="_blank"
               rel="noreferrer"
               className="bento-act-btn view"
@@ -724,36 +743,15 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
                       </div>
 
                       <div className="invoices-m-datetime">
-                        {inv.isLateSale ? (
-                          <>
-                            <span className="invoices-date-text" style={{ color: '#92400e', fontWeight: 700 }}>
-                              B-Date: {inv.bdate}
-                            </span>
-                            <span className="invoices-time-text" title="Actual Entry Date">
-                              Entry: {new Date(inv.lateSaleEntryAt || inv.createdAt).toLocaleDateString('en-IN', {
-                                day: 'numeric',
-                                month: 'short',
-                              })}
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="invoices-date-text">
-                              {new Date(inv.createdAt).toLocaleDateString('en-IN', {
-                                day: 'numeric',
-                                month: 'short',
-                                year: 'numeric',
-                              })}
-                            </span>
-                            <span className="invoices-time-text">
-                              {new Date(inv.createdAt).toLocaleTimeString('en-IN', {
-                                hour: 'numeric',
-                                minute: '2-digit',
-                                hour12: true,
-                              })}
-                            </span>
-                          </>
-                        )}
+                        {(() => {
+                          const { dateText, timeText } = formatInvoiceDateTimeParts(inv);
+                          return (
+                            <>
+                              <span className="invoices-date-text">{dateText}</span>
+                              <span className="invoices-time-text">{timeText}</span>
+                            </>
+                          );
+                        })()}
                       </div>
                     </div>
 
@@ -932,37 +930,15 @@ export const RecentBillsBentoView: React.FC<RecentBillsBentoViewProps> = ({
                       {/* Date & Time */}
                       <td>
                         <div className="invoices-datetime-wrap">
-                          {inv.isLateSale ? (
-                            <>
-                              <span className="invoices-date-text" style={{ color: '#92400e', fontWeight: 700 }}>
-                                B-Date: {inv.bdate}
-                              </span>
-                              <span className="invoices-time-text" title="Actual Entry Timestamp">
-                                Entry: {new Date(inv.lateSaleEntryAt || inv.createdAt).toLocaleDateString('en-IN', {
-                                  day: 'numeric',
-                                  month: 'short',
-                                  year: 'numeric',
-                                })}
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <span className="invoices-date-text">
-                                {new Date(inv.createdAt).toLocaleDateString('en-IN', {
-                                  day: 'numeric',
-                                  month: 'short',
-                                  year: 'numeric',
-                                })}
-                              </span>
-                              <span className="invoices-time-text">
-                                {new Date(inv.createdAt).toLocaleTimeString('en-IN', {
-                                  hour: 'numeric',
-                                  minute: '2-digit',
-                                  hour12: true,
-                                })}
-                              </span>
-                            </>
-                          )}
+                          {(() => {
+                            const { dateText, timeText } = formatInvoiceDateTimeParts(inv);
+                            return (
+                              <>
+                                <span className="invoices-date-text">{dateText}</span>
+                                <span className="invoices-time-text">{timeText}</span>
+                              </>
+                            );
+                          })()}
                         </div>
                       </td>
 

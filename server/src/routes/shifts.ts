@@ -1,5 +1,5 @@
 import { requirePerm, requireUser } from '../auth.ts';
-import { resolveBranchScope } from '../branchScope.ts';
+import { resolveBranchScope, resolveWriteBranchId } from '../branchScope.ts';
 import { bad, conflict, forbidden, notFound, HtmlResponse, V, type Router } from '../http.ts';
 import { newId } from '../security.ts';
 import { j, runWithParallelReads, type Queryable } from '../db/index.ts';
@@ -271,8 +271,7 @@ export function registerShifts(r: Router) {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
     const userId = ctx.user!.id;
-    const scope = await resolveBranchScope(ctx);
-    const branchId = V.optStr(b.branchId ?? b.branch_id, 'branchId') || scope.branchId;
+    const branchId = await resolveWriteBranchId(ctx, V.optStr(b.branchId ?? b.branch_id, 'branchId'));
     if (!branchId) throw bad('Branch is required to open shift', 'BRANCH_REQUIRED');
 
     const openingCashMinor = V.int(b.openingCashMinor ?? 0, 'Opening cash float (paise)', { min: 0 });
@@ -788,20 +787,15 @@ export function registerShifts(r: Router) {
       throw bad('Counter is required', 'COUNTER_REQUIRED');
     }
 
-    const scope = await resolveBranchScope(ctx);
     const activeShift: any = await ctx.db.one(
       "SELECT id, branch_id FROM shifts WHERE tenant_id = ? AND user_id = ? AND status = 'open' ORDER BY opened_at DESC LIMIT 1",
       [tenantId, userId],
     );
 
-    let branchId = V.optStr(b.branchId ?? b.branch_id, 'branchId') || (activeShift?.branchId ?? activeShift?.branch_id ?? scope.branchId ?? ctx.user?.branchId);
-    if (!branchId || branchId === 'undefined' || branchId === 'null') {
-      const canonical: any = await ctx.db.one(
-        "SELECT id FROM branches WHERE tenant_id = ? AND (code = 'MAIN' OR active = true) ORDER BY code = 'MAIN' DESC LIMIT 1",
-        [tenantId],
-      );
-      branchId = canonical?.id;
-    }
+    let branchId = await resolveWriteBranchId(
+      ctx,
+      V.optStr(b.branchId ?? b.branch_id, 'branchId') || (activeShift?.branchId ?? activeShift?.branch_id),
+    );
     if (!branchId) {
       throw bad('Branch is required to select counter', 'BRANCH_REQUIRED');
     }

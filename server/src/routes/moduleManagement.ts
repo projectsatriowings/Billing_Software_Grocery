@@ -10,6 +10,7 @@ import {
 } from '../../../shared/modules.ts';
 import { isModuleAllowedBySubscription } from '../../../shared/plans.ts';
 import { getTenantSubscription } from '../services/subscriptionService.ts';
+import { getTenantDb } from '../db/tenantManager.ts';
 
 // In-memory cache for fast module authorization checks (5-minute TTL, invalidated on update)
 const accessCache = new Map<string, { config: RoleModuleAccessConfig; timestamp: number }>();
@@ -72,7 +73,7 @@ export function requireModule(moduleKey: string): Handler {
     if (ctx.user.role === 'developer') return;
 
     // Enforce subscription-plan permission first for all business users
-    const subscription = await getTenantSubscription(ctx.db, ctx.user.tenantId);
+    const subscription = await getTenantSubscription(ctx.masterDb, ctx.user.tenantId);
     if (!isModuleAllowedBySubscription(subscription, moduleKey)) {
       throw forbidden(
         subscription.isExpired
@@ -131,7 +132,8 @@ export function registerModuleManagement(r: Router, tokens: { secret: string }) 
       throw forbidden('Only the authenticated Developer account can inspect customer role module configuration.', 'DEVELOPER_REQUIRED');
     }
     const targetTenantId = ctx.params.tenantId;
-    const config = await getTenantModuleAccess(ctx.db, targetTenantId);
+    const targetDb = await getTenantDb(targetTenantId, ctx.masterDb);
+    const config = await getTenantModuleAccess(targetDb, targetTenantId);
     return {
       success: true,
       tenantId: targetTenantId,
@@ -146,14 +148,16 @@ export function registerModuleManagement(r: Router, tokens: { secret: string }) 
     body: {
       access?: RoleModuleAccessConfig;
       changes?: Array<{ role: 'owner' | 'manager' | 'cashier'; moduleKey: string; enabled: boolean }>;
-    }
+    },
+    targetDbOverride?: any
   ) => {
+    const dbToUse = targetDbOverride ?? ctx.db;
     const user = ctx.user!;
     if (!body || typeof body !== 'object') {
       throw bad('Invalid configuration payload provided.', 'INVALID_PAYLOAD');
     }
 
-    const currentConfig = await getTenantModuleAccess(ctx.db, tenantId);
+    const currentConfig = await getTenantModuleAccess(dbToUse, tenantId);
 
     const candidateChanges: Array<{
       role: 'owner' | 'manager';
@@ -244,7 +248,7 @@ export function registerModuleManagement(r: Router, tokens: { secret: string }) 
       params.push(newId('rma'), tenantId, item.role, item.moduleKey, item.effectiveEnabled, user.id);
     }
 
-    await ctx.db.tx(async (tx: any) => {
+    await dbToUse.tx(async (tx: any) => {
       await tx.exec(sql, params);
     });
 
@@ -262,7 +266,7 @@ export function registerModuleManagement(r: Router, tokens: { secret: string }) 
 
     accessCache.set(tenantId, { config: updatedConfig, timestamp: Date.now() });
 
-    audit(ctx.db, ctx, {
+    audit(dbToUse, ctx, {
       action: 'module_access.update',
       entity: 'role_module_access',
       entityId: tenantId,
@@ -297,6 +301,8 @@ export function registerModuleManagement(r: Router, tokens: { secret: string }) 
     if (ctx.user!.role !== 'developer') {
       throw forbidden('Only the authenticated Developer account can manage customer role module configuration.', 'DEVELOPER_REQUIRED');
     }
-    return applyRoleModuleUpdates(ctx, ctx.params.tenantId, ctx.body as any);
+    const targetTenantId = ctx.params.tenantId;
+    const targetDb = await getTenantDb(targetTenantId, ctx.masterDb);
+    return applyRoleModuleUpdates(ctx, targetTenantId, ctx.body as any, targetDb);
   });
 }

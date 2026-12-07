@@ -20,8 +20,9 @@ import * as XLSX from 'xlsx';
 import {
   api,
   bulkImportItems,
+  checkTemporarySalesMatch,
   fetchItemByBarcode,
-  fetchPendingTemporarySales,
+  fetchSupplierReplacementsByInvoice,
   getActiveBranchScope,
   type BulkImportRow,
   type BulkImportResult,
@@ -409,10 +410,18 @@ export interface GridRow {
   priceComparison?: PriceComparison | null;
   isUserActionManual?: boolean;
   updatePrices: boolean; // whether to update pricing on restock
+  explicitTempSaleIds?: string[];
 
   // Validation details
   errors: RowErrorItem[];
 }
+
+const CrownIcon = ({ size = 14, color = '#f59e0b' }: { size?: number; color?: string }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ display: 'inline-block', verticalAlign: 'middle', flexShrink: 0 }}>
+    <path d="M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z" />
+    <path d="M5 21h14" />
+  </svg>
+);
 
 interface Props {
   categories: Category[];
@@ -420,6 +429,8 @@ interface Props {
   shopName?: string;
   branchId?: string | null;
   suppliers?: Party[];
+  photoToExcelAllowed?: boolean;
+  maxProductsLimit?: number | null;
   onClose: () => void;
   onImportDone: () => void;
   onOpenSupplierInvoiceConverter?: () => void;
@@ -480,7 +491,7 @@ export function downloadExcelTemplate(): void {
 
 // ── Main Component ────────────────────────────────────────────────────────────
 
-export function BulkImportModal({ categories, existingItems = [], shopName, branchId, suppliers, onClose, onImportDone, onOpenSupplierInvoiceConverter }: Props) {
+export function BulkImportModal({ categories, existingItems = [], shopName, branchId, suppliers, photoToExcelAllowed = true, maxProductsLimit = null, onClose, onImportDone, onOpenSupplierInvoiceConverter }: Props) {
   const [step, setStep] = useState<WizardStep>('choose');
   const [importSource, setImportSource] = useState<string>('Uploaded File');
   const [activeTab, setActiveTab] = useState<'upload' | 'paste' | 'manual'>('upload');
@@ -560,6 +571,82 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
     );
   }, [suppliersList, supplierSearchText]);
 
+  const resolveOrCreateSupplierParty = useCallback(
+    async (supNameRaw: string, supGstinRaw?: string): Promise<Party | null> => {
+      const cleanSupName = (supNameRaw || '').trim();
+      const rawG = (supGstinRaw || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const cleanSupGstin = rawG.length === 15
+        ? rawG.slice(0, 2) + rawG.slice(2, 7).replace(/0/g, 'O').replace(/1/g, 'I') + rawG.slice(7, 11).replace(/I/g, '1').replace(/O/g, '0') + rawG[11].replace(/0/g, 'O') + rawG.slice(12)
+        : rawG;
+      const isSyntacticGstin = /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(cleanSupGstin);
+      if (!cleanSupName) return null;
+
+      const normStr = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const existing = suppliersList.find(
+        (s) =>
+          (cleanSupGstin.length === 15 && (s.gstin || '').trim().toUpperCase() === cleanSupGstin) ||
+          normStr(s.name) === normStr(cleanSupName),
+      );
+      if (existing) {
+        let resolvedExisting = existing;
+        if (isSyntacticGstin && (!existing.gstin || !existing.gstin.trim())) {
+          try {
+            const patched = await api<{ party?: Party }>(`/api/parties/${existing.id}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ gstin: cleanSupGstin, allowUnverifiedGstin: true }),
+            });
+            if (patched?.party) {
+              resolvedExisting = patched.party;
+              setSuppliersList((prev) => [...prev.filter((x) => x.id !== patched.party!.id), patched.party!]);
+            }
+          } catch {
+            // Non-blocking
+          }
+        }
+        setSelectedSupplierId(resolvedExisting.id);
+        return resolvedExisting;
+      }
+
+      try {
+        const supPayload: Record<string, any> = { type: 'supplier', name: cleanSupName };
+        if (isSyntacticGstin) {
+          supPayload.gstin = cleanSupGstin;
+          supPayload.allowUnverifiedGstin = true;
+        }
+        let createdRes: { party?: Party } | null = null;
+        try {
+          createdRes = await api<{ party?: Party }>('/api/parties', {
+            method: 'POST',
+            body: JSON.stringify(supPayload),
+          });
+        } catch (firstErr: any) {
+          if (supPayload.gstin && (firstErr?.status === 400 || /gstin|check character|valid/i.test(firstErr?.message || ''))) {
+            const fallbackPayload: Record<string, any> = { type: 'supplier', name: cleanSupName };
+            if (/^\d{2}/.test(cleanSupGstin)) fallbackPayload.stateCode = cleanSupGstin.slice(0, 2);
+            createdRes = await api<{ party?: Party }>('/api/parties', {
+              method: 'POST',
+              body: JSON.stringify(fallbackPayload),
+            });
+          } else if (firstErr?.status === 409 && firstErr?.details?.existingId) {
+            createdRes = await api<{ party?: Party }>(`/api/parties/${firstErr.details.existingId}`);
+          } else {
+            throw firstErr;
+          }
+        }
+        if (createdRes?.party?.id) {
+          const p = createdRes.party;
+          setSuppliersList((prev) => [...prev.filter((x) => x.id !== p.id), p]);
+          setSelectedSupplierId(p.id);
+          return p;
+        }
+      } catch {
+        // Server-side bulk-import endpoint also resolves/creates supplierName safely
+      }
+      return null;
+    },
+    [suppliersList],
+  );
+
   // Determine active branch scope for collision avoidance and barcode isolation
   const activeBranchId = useMemo(() => {
     if (branchId && branchId.toLowerCase() !== 'all') return branchId;
@@ -587,12 +674,21 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
   // Global preference: reorder level (default 20)
   const [globalReorderLevel, setGlobalReorderLevel] = useState<string>('20');
 
-  // Optional Supplier Invoice #, GST Amount & Purchase Date controls
+  // Optional Supplier Invoice #, Invoice Date, GST Amount & Purchase Date controls
   const [supplierInvoiceNumber, setSupplierInvoiceNumber] = useState<string>('');
+  const [supplierInvoiceDate, setSupplierInvoiceDate] = useState<string>('');
   const [gstAmountInput, setGstAmountInput] = useState<string>('0.00');
   const [globalPurchaseDate, setGlobalPurchaseDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [appliedPurchaseDate, setAppliedPurchaseDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [excelInvoiceMeta, setExcelInvoiceMeta] = useState<{
+    supplierName?: string;
+    supplierGstin?: string;
+    invoiceNumber?: string;
+    invoiceDate?: string;
+    gstAmount?: number | null;
+  } | null>(null);
   const [pendingTempSales, setPendingTempSales] = useState<PendingTemporarySale[]>([]);
+  const [matchedReplacements, setMatchedReplacements] = useState<any[]>([]);
 
   // Selected rows for reorder level application
   const [selectedRowIds, setSelectedRowIds] = useState<Set<number>>(new Set());
@@ -601,19 +697,131 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
     const cleanInv = supplierInvoiceNumber.trim().toUpperCase();
     if (!cleanInv) {
       setPendingTempSales([]);
+      setMatchedReplacements([]);
       return;
     }
+    let active = true;
     const timer = window.setTimeout(() => {
-      fetchPendingTemporarySales(cleanInv)
+      checkTemporarySalesMatch(cleanInv)
         .then((res) => {
-          setPendingTempSales(res?.pendingSales || []);
+          if (active) setPendingTempSales(res?.matches || []);
         })
         .catch(() => {
-          setPendingTempSales([]);
+          if (active) setPendingTempSales([]);
+        });
+
+      fetchSupplierReplacementsByInvoice(cleanInv)
+        .then((res) => {
+          if (active && res && Array.isArray(res.replacements)) {
+            setMatchedReplacements(res.replacements);
+          } else if (active) {
+            setMatchedReplacements([]);
+          }
+        })
+        .catch(() => {
+          if (active) setMatchedReplacements([]);
         });
     }, 250);
-    return () => window.clearTimeout(timer);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
   }, [supplierInvoiceNumber]);
+
+  const normalizeImportProductKey = (s: string) =>
+    (s || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  const getRowTempSaleReconciliation = useCallback(
+    (row: GridRow) => {
+      if (!pendingTempSales || pendingTempSales.length === 0) return null;
+      const incomingQty = parseImportNumeric(row.openingStock) || 0;
+      if (incomingQty <= 0) return null;
+
+      const rowKey = normalizeImportProductKey(row.name);
+      const explicitSet = new Set(row.explicitTempSaleIds || []);
+      let remaining = incomingQty;
+      let deductedQty = 0;
+      const matchedSales: PendingTemporarySale[] = [];
+
+      const ordered = [...pendingTempSales].sort((a, b) => {
+        const aExp = explicitSet.has(a.id) ? 0 : 1;
+        const bExp = explicitSet.has(b.id) ? 0 : 1;
+        return aExp - bExp;
+      });
+
+      for (const ts of ordered) {
+        if (remaining <= 0) break;
+        const tsRem = Number(ts.remainingQuantity ?? ((ts.remainingQtyMilli || 0) / 1000));
+        if (tsRem <= 0) continue;
+
+        const isExplicit = explicitSet.has(ts.id);
+        const tsKey = normalizeImportProductKey(ts.normalizedName || ts.productName || '');
+        const isNameMatch = Boolean(
+          rowKey &&
+          tsKey &&
+          (rowKey === tsKey || (Math.min(rowKey.length, tsKey.length) >= 3 && (rowKey.includes(tsKey) || tsKey.includes(rowKey)))),
+        );
+        if (!isExplicit && !isNameMatch) continue;
+
+        const take = Math.min(remaining, tsRem);
+        remaining -= take;
+        deductedQty += take;
+        matchedSales.push(ts);
+      }
+
+      if (deductedQty <= 0 || matchedSales.length === 0) return null;
+      return {
+        matchedSales,
+        deductedQty: Number(deductedQty.toFixed(3)),
+        remainingAfterTemp: Number(Math.max(0, incomingQty - deductedQty).toFixed(3)),
+      };
+    },
+    [pendingTempSales],
+  );
+
+  const getRowReplacementReconciliation = useCallback(
+    (row: GridRow, availableAfterTempQty?: number) => {
+      if (!matchedReplacements || matchedReplacements.length === 0) return null;
+
+      const rowNormName = normalizeImportProductKey(row.name || '');
+      const parentId = row.matchedItem?.id;
+
+      const rep = matchedReplacements.find((r) => {
+        const repItemId = r.replacementItemId ?? r.replacement_item_id;
+        const repName = normalizeImportProductKey(r.itemName || r.item_name || '');
+        const idMatches = Boolean(parentId && repItemId && repItemId === parentId);
+        const nameMatches = Boolean(
+          rowNormName &&
+          repName &&
+          (rowNormName === repName || rowNormName.includes(repName) || repName.includes(rowNormName)),
+        );
+        return idMatches || nameMatches;
+      });
+
+      if (!rep) return null;
+
+      const totalSaleableMilli = Number(rep.totalSaleableQtyMilli ?? rep.total_saleable_qty_milli ?? 0);
+      const alreadyReconciledMilli = Number(rep.reconciledQtyMilli ?? rep.reconciled_qty_milli ?? 0);
+      const remainingReconcilable =
+        Number(
+          rep.remainingReconcilableQtyMilli ??
+            rep.remaining_reconcilable_qty_milli ??
+            Math.max(0, totalSaleableMilli - alreadyReconciledMilli),
+        ) / 1000;
+      const baseQty = availableAfterTempQty !== undefined ? availableAfterTempQty : (parseImportNumeric(row.openingStock) || 0);
+      const reconciledQty = Math.min(Math.max(0, baseQty), Math.max(0, remainingReconcilable));
+
+      if (reconciledQty <= 0) return null;
+
+      return {
+        rep,
+        reconciledQty: Number(reconciledQty.toFixed(3)),
+        remainingImportQty: Number(Math.max(0, baseQty - reconciledQty).toFixed(3)),
+        replacementNumber: rep.replacementNumber ?? rep.replacement_number ?? 'REP',
+      };
+    },
+    [matchedReplacements],
+  );
 
   // Toast notification state
   const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -1138,7 +1346,7 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
         (u) => u.code.toLowerCase() === unitRaw.toLowerCase() || u.label.toLowerCase().includes(unitRaw.toLowerCase())
       );
       const unit = unitMatch ? unitMatch.code : (unitRaw || 'pcs');
-      const taxInclusive = false;
+      const taxInclusive = /^(?:yes|true|1|y|incl|inclusive)$/i.test(incl.trim());
 
       // Classify against existing catalog (passing selling and cost prices for comparison)
       const matchResult = matchProductToCatalog(name, unit, catalogCandidates, {
@@ -1306,6 +1514,42 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
           const firstSheet = wb.SheetNames[0];
           const ws = wb.Sheets[firstSheet];
           const lines = XLSX.utils.sheet_to_json<string[]>(ws, { header: 1, defval: '', raw: false });
+
+          // Auto-read hidden _InvoiceMeta sheet embedded by Convert Supplier Invoice to Excel
+          if (wb.SheetNames.includes('_InvoiceMeta')) {
+            const metaSheet = wb.Sheets['_InvoiceMeta'];
+            const metaRows = XLSX.utils.sheet_to_json<string[]>(metaSheet, { header: 1, defval: '', raw: false });
+            const metaMap: Record<string, string> = {};
+            for (const row of metaRows.slice(1)) {
+              const k = String(row[0] || '').trim();
+              const v = String(row[1] || '').trim();
+              if (k && v) metaMap[k] = v;
+            }
+            const metaSupName = metaMap.supplierName || '';
+            const metaSupGstin = (metaMap.supplierGstin || '').toUpperCase();
+            const metaInvNo = metaMap.invoiceNumber || '';
+            const metaInvDate = /^\d{4}-\d{2}-\d{2}$/.test(metaMap.invoiceDate || '') ? metaMap.invoiceDate : '';
+            const metaGst = parseFloat(metaMap.gstAmount || '');
+
+            setExcelInvoiceMeta({
+              supplierName: metaSupName || undefined,
+              supplierGstin: metaSupGstin || undefined,
+              invoiceNumber: metaInvNo || undefined,
+              invoiceDate: metaInvDate || undefined,
+              gstAmount: Number.isFinite(metaGst) ? metaGst : null,
+            });
+            if (metaInvNo) setSupplierInvoiceNumber(metaInvNo.toUpperCase());
+            if (metaInvDate) setSupplierInvoiceDate(metaInvDate);
+            if (Number.isFinite(metaGst) && metaGst > 0) setGstAmountInput(metaGst.toFixed(2));
+
+            // Match or auto-create supplier in `parties` table right on Excel load
+            if (metaSupName) {
+              void resolveOrCreateSupplierParty(metaSupName, metaSupGstin);
+            }
+          } else {
+            setExcelInvoiceMeta(null);
+          }
+
           ingestSupplierData(lines, 'Uploaded Excel');
         } catch (err: any) {
           setParseError(`Failed to parse Excel file: ${err.message || 'Corrupted file'}`);
@@ -1326,7 +1570,7 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
       };
       reader.readAsText(file, 'utf-8');
     }
-  }, [catalogCandidates, existingSkusSet, activeCategories, globalUpdatePrices]);
+  }, [catalogCandidates, existingSkusSet, activeCategories, globalUpdatePrices, resolveOrCreateSupplierParty]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -2033,6 +2277,10 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
           reorderMilli = 0;
         }
 
+        const tempRec = getRowTempSaleReconciliation(r);
+        const afterTempQty = tempRec ? tempRec.remainingAfterTemp : (parseImportNumeric(r.openingStock) || 0);
+        const repRec = getRowReplacementReconciliation(r, afterTempQty);
+
         return {
           name: r.name.trim(),
           sku: r.sku.trim() || null,
@@ -2048,14 +2296,27 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
           priceMinor: price,
           costMinor: cost,
           taxRateBp,
-          taxInclusive: false,
+          taxInclusive: Boolean(r.taxInclusive),
           openingQtyMilli: stock,
           reorderMilli,
           isRestock,
           matchedItemId: isRestock && r.matchedItem ? r.matchedItem.id : null,
           updatePrices: r.updatePrices,
+          explicitTempSaleIds: r.explicitTempSaleIds && r.explicitTempSaleIds.length > 0 ? r.explicitTempSaleIds : null,
+          reconciledReplacementQtyMilli: repRec && repRec.reconciledQty > 0 ? Math.round(repRec.reconciledQty * 1000) : null,
+          replacementId: repRec?.rep?.id || null,
         };
       });
+
+      // Ensure supplier from converted invoice Excel exists in `parties` before recording Purchase
+      let effectiveSupplierId = selectedSupplierId || null;
+      if (!effectiveSupplierId && excelInvoiceMeta?.supplierName) {
+        const resolved = await resolveOrCreateSupplierParty(
+          excelInvoiceMeta.supplierName,
+          excelInvoiceMeta.supplierGstin,
+        );
+        if (resolved?.id) effectiveSupplierId = resolved.id;
+      }
 
       const parsedGst = parseFloat(gstAmountInput);
       const gstAmountMinor = Number.isFinite(parsedGst) && parsedGst > 0 ? Math.round(parsedGst * 100) : 0;
@@ -2063,9 +2324,12 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
         payloadRows,
         importBatchId.current,
         activeBranchId,
-        selectedSupplierId || null,
+        effectiveSupplierId,
         {
+          supplierName: selectedSupplier?.name || excelInvoiceMeta?.supplierName || null,
+          supplierGstin: selectedSupplier?.gstin || excelInvoiceMeta?.supplierGstin || null,
           supplierInvoiceNumber: supplierInvoiceNumber.trim().toUpperCase() || null,
+          supplierInvoiceDate: supplierInvoiceDate && /^\d{4}-\d{2}-\d{2}$/.test(supplierInvoiceDate) ? supplierInvoiceDate : null,
           gstAmountMinor,
           purchaseDate: appliedPurchaseDate || globalPurchaseDate || null,
         },
@@ -2464,18 +2728,28 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                     <button
                       type="button"
                       id="bulk-tab-convert-invoice"
-                      onClick={onOpenSupplierInvoiceConverter}
+                      onClick={() => {
+                        if (!photoToExcelAllowed) {
+                          setParseError('Upgrade Plan: Convert Supplier Invoice to Excel (Photo to Excel) requires Premium plan.');
+                          return;
+                        }
+                        onOpenSupplierInvoiceConverter();
+                      }}
                       className="bulk-method-pill"
-                      title="Upload PDF, JPG, or PNG supplier invoices to extract products"
                       style={{
                         background: 'var(--primary-soft, #f5f3ff)',
-                        border: '1px solid var(--border, #ddd6fe)',
+                        border: !photoToExcelAllowed ? '1px dashed var(--border, #ddd6fe)' : '1px solid var(--border, #ddd6fe)',
                         color: 'var(--primary)',
                         fontWeight: 600,
+                        opacity: photoToExcelAllowed ? 1 : 0.78,
                       }}
                     >
-                      <FileSpreadsheetIcon size={16} color="var(--primary)" />
-                      <span>Convert Supplier Invoice to Excel</span>
+                      {!photoToExcelAllowed ? (
+                        <CrownIcon size={15} />
+                      ) : (
+                        <FileSpreadsheetIcon size={16} color="var(--primary)" />
+                      )}
+                      <span>{photoToExcelAllowed ? 'Convert Supplier Invoice to Excel' : 'Photo to Excel (Upgrade Plan)'}</span>
                     </button>
                   )}
                 </div>
@@ -2603,23 +2877,33 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                             <div
                               className="bulk-template-tile"
                               id="bulk-open-invoice-converter-btn"
-                              onClick={onOpenSupplierInvoiceConverter}
-                              title="Upload a supplier invoice in PDF, JPG, or PNG to convert to Excel import template"
+                              onClick={() => {
+                                if (!photoToExcelAllowed) {
+                                  setParseError('Upgrade Plan: Convert Supplier Invoice to Excel (Photo to Excel) requires Premium plan.');
+                                  return;
+                                }
+                                onOpenSupplierInvoiceConverter();
+                              }}
                               style={{
                                 gridColumn: '1 / -1',
                                 background: 'var(--primary-soft, #f5f3ff)',
                                 border: '1.5px dashed var(--border, #a5b4fc)',
+                                opacity: photoToExcelAllowed ? 1 : 0.78,
                               }}
                             >
                               <div className="bulk-template-icon-squircle purple">
-                                <FileSpreadsheetIcon size={16} color="var(--primary)" />
+                                {!photoToExcelAllowed ? (
+                                  <CrownIcon size={16} />
+                                ) : (
+                                  <FileSpreadsheetIcon size={16} color="var(--primary)" />
+                                )}
                               </div>
                               <div className="bulk-template-info">
                                 <span className="bulk-template-name" style={{ color: 'var(--primary)', fontWeight: 700 }}>
-                                  Convert Supplier Invoice to Excel
+                                  {photoToExcelAllowed ? 'Convert Supplier Invoice to Excel' : 'Photo to Excel (Upgrade Plan)'}
                                 </span>
                                 <span className="bulk-template-sub">
-                                  Scan PDF, JPG, or PNG invoice
+                                  {photoToExcelAllowed ? 'Scan PDF, JPG, or PNG invoice' : 'Upgrade Plan to Premium to unlock Photo to Excel'}
                                 </span>
                               </div>
                               <div
@@ -3080,8 +3364,8 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                         >
                           <TruckIcon size={14} color={selectedSupplier ? '#059669' : '#64748b'} />
                           <span style={{ maxWidth: '175px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {selectedSupplier ? (
-                              <span>Supplier: <strong>{selectedSupplier.name}</strong></span>
+                            {(selectedSupplier || excelInvoiceMeta?.supplierName) ? (
+                              <span>Supplier: <strong>{selectedSupplier?.name || excelInvoiceMeta?.supplierName}</strong></span>
                             ) : (
                               <span>Supplier: <strong>None (Optional)</strong></span>
                             )}
@@ -3281,6 +3565,31 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                           }}
                         />
                       </div>
+
+                      {/* ── Invoice Meta Badge (when imported from Image-to-Excel converter) ── */}
+                      {excelInvoiceMeta && (excelInvoiceMeta.supplierName || excelInvoiceMeta.invoiceNumber) && (
+                        <div
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.4rem',
+                            background: '#eef2ff',
+                            border: '1.5px solid #c7d2fe',
+                            color: '#3730a3',
+                            padding: '0.26rem 0.6rem',
+                            borderRadius: '8px',
+                            fontSize: '0.75rem',
+                            fontWeight: 700,
+                          }}
+                          title="Auto-loaded from converted invoice Excel; will be saved to Purchase Management on import"
+                        >
+                          <span>
+                            Purchase Auto-Save: {excelInvoiceMeta.supplierName || 'Direct'}
+                            {excelInvoiceMeta.invoiceNumber ? ` · Inv #${excelInvoiceMeta.invoiceNumber}` : ''}
+                            {excelInvoiceMeta.invoiceDate ? ` · ${excelInvoiceMeta.invoiceDate}` : ''}
+                          </span>
+                        </div>
+                      )}
 
                       {/* ── GST Amount (₹) Control ── */}
                       <div
@@ -3523,17 +3832,86 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
 
                 {/* PENDING NON-INVENTORY SALES AUTO-RECONCILIATION BANNER */}
                 {pendingTempSales.length > 0 && (
-                  <div style={{ background: '#fffbeb', border: '1.5px solid #f59e0b', borderRadius: '8px', padding: '0.55rem 0.9rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexShrink: 0, gap: '0.75rem', flexWrap: 'wrap' }}>
+                  <div style={{ background: '#fffbeb', border: '1.5px solid #f59e0b', borderRadius: '8px', padding: '0.6rem 0.9rem', display: 'flex', flexDirection: 'column', flexShrink: 0, gap: '0.45rem' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                       <AlertTriangleIcon size={18} color="#d97706" />
                       <div>
                         <span style={{ fontWeight: 700, color: '#92400e', fontSize: '0.84rem' }}>
                           {pendingTempSales.length} Pending Non-Inventory POS Sale{pendingTempSales.length !== 1 ? 's' : ''} Found for Inv #{supplierInvoiceNumber.trim().toUpperCase()}
                         </span>
-                        <div style={{ fontSize: '0.76rem', color: '#b45309', marginTop: '1px' }}>
-                          Matching products imported below ({pendingTempSales.map((s) => `${s.productName} × ${s.remainingQtyMilli / 1000}`).join(', ')}) will automatically reconcile and deduct already-sold quantities from opening stock.
+                        <div style={{ fontSize: '0.75rem', color: '#b45309', marginTop: '1px' }}>
+                          Matching items automatically reduce net inward stock. If a cashier typed a shorter/different name, map it to an import row below:
                         </div>
                       </div>
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem', alignItems: 'center' }}>
+                      {pendingTempSales.map((ts) => {
+                        const remQty = Number(ts.remainingQuantity ?? ((ts.remainingQtyMilli || 0) / 1000)).toFixed(3).replace(/\.?0+$/, '');
+                        const assignedRow = validatedRows.find((r) => (r.explicitTempSaleIds || []).includes(ts.id));
+                        return (
+                          <div
+                            key={ts.id}
+                            style={{
+                              background: '#ffffff',
+                              border: '1px solid #fcd34d',
+                              borderRadius: '6px',
+                              padding: '0.25rem 0.5rem',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              fontSize: '0.74rem',
+                              color: '#78350f',
+                            }}
+                          >
+                            <span style={{ fontWeight: 700 }}>
+                              {ts.productName} (-{remQty} {ts.unit || 'pcs'})
+                            </span>
+                            <select
+                              value={assignedRow ? String(assignedRow._id) : ''}
+                              onChange={(e) => {
+                                const targetRowId = e.target.value ? Number(e.target.value) : null;
+                                setRawRows((prev) =>
+                                  prev.map((r) => {
+                                    const filtered = (r.explicitTempSaleIds || []).filter((id) => id !== ts.id);
+                                    if (targetRowId !== null && r._id === targetRowId) {
+                                      return { ...r, explicitTempSaleIds: [...filtered, ts.id] };
+                                    }
+                                    return { ...r, explicitTempSaleIds: filtered.length > 0 ? filtered : undefined };
+                                  }),
+                                );
+                              }}
+                              style={{
+                                fontSize: '0.72rem',
+                                padding: '2px 5px',
+                                borderRadius: '4px',
+                                border: '1px solid #d97706',
+                                background: assignedRow ? '#fef3c7' : '#ffffff',
+                                color: '#78350f',
+                                fontWeight: 600,
+                              }}
+                            >
+                              <option value="">Auto-match by name</option>
+                              {validatedRows.map((r) => (
+                                <option key={r._id} value={String(r._id)}>
+                                  Link → {r.name || `Row #${r.rowNum}`}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* MATCHED SUPPLIER REPLACEMENTS BANNER */}
+                {matchedReplacements.length > 0 && (
+                  <div style={{ background: '#ecfeff', border: '1.5px solid #06b6d4', borderRadius: '8px', padding: '0.55rem 0.9rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexShrink: 0, gap: '0.75rem', flexWrap: 'wrap' }}>
+                    <div style={{ fontSize: '0.78rem', color: '#155e75' }}>
+                      <strong style={{ fontWeight: 800 }}>
+                        {matchedReplacements.length} Supplier Replacement Receipt(s) Linked to Inv #{supplierInvoiceNumber.trim().toUpperCase()}
+                      </strong>{' '}
+                      — Pre-received replacement units ({matchedReplacements.map((r) => `${r.itemName ?? r.item_name ?? 'Item'} × ${(Number(r.remainingReconcilableQtyMilli ?? r.remaining_reconcilable_qty_milli ?? 0) / 1000)}`).join(', ')}) will be automatically deducted from incoming stock to avoid double-counting.
                     </div>
                   </div>
                 )}
@@ -3739,7 +4117,11 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                         visibleRows.map((row, idx) => {
                           const incomingStock = parseImportNumeric(row.openingStock) || 0;
                           const existingStock = row.matchedItem ? row.matchedItem.currentStockMilli / 1000 : 0;
-                          const finalStock = existingStock + incomingStock;
+                          const tempRec = getRowTempSaleReconciliation(row);
+                          const afterTempStock = tempRec ? tempRec.remainingAfterTemp : incomingStock;
+                          const repRec = getRowReplacementReconciliation(row, afterTempStock);
+                          const netIncomingStock = repRec ? repRec.remainingImportQty : afterTempStock;
+                          const finalStock = Number((existingStock + netIncomingStock).toFixed(3));
 
                           const hasNameErr = row.errors.some((e) => e.field === 'name');
                           const hasPriceErr = row.errors.some((e) => e.field === 'sellingPrice');
@@ -4284,6 +4666,16 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                                     onChange={(e) => updateRowField(row._id, 'openingStock', e.target.value)}
                                     style={{ ...cellInputStyle, fontWeight: 600 }}
                                   />
+                                  {tempRec && (
+                                    <div style={{ fontSize: '0.67rem', fontWeight: 700, color: '#b45309', marginTop: '2px', lineHeight: 1.2 }}>
+                                      Pre-sold: -{tempRec.deductedQty} → Net: +{netIncomingStock}
+                                    </div>
+                                  )}
+                                  {repRec && (
+                                    <div style={{ fontSize: '0.67rem', fontWeight: 700, color: '#0e7490', marginTop: '2px', lineHeight: 1.2 }}>
+                                      Rep {repRec.replacementNumber}: -{repRec.reconciledQty}
+                                    </div>
+                                  )}
                                 </td>
 
                                 {/* CURRENT STOCK */}
@@ -4755,10 +5147,12 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                       <TruckIcon size={16} color="#d97706" />
                     </div>
                     <div style={{ fontSize: '1.05rem', fontWeight: 800, color: '#b45309', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {selectedSupplier?.name || 'None (Optional)'}
+                      {selectedSupplier?.name || excelInvoiceMeta?.supplierName || 'None (Optional)'}
                     </div>
                     <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                      {selectedSupplier?.gstin ? `GST: ${selectedSupplier.gstin}` : (selectedSupplier ? 'Linked Supplier' : 'Direct Stock Import')}
+                      {selectedSupplier?.gstin
+                        ? `GST: ${selectedSupplier.gstin}`
+                        : (selectedSupplier || excelInvoiceMeta?.supplierName ? 'Linked Supplier' : 'Direct Stock Import')}
                     </div>
                   </div>
                 </div>
@@ -4772,8 +5166,8 @@ export function BulkImportModal({ categories, existingItems = [], shopName, bran
                   <ul style={{ margin: 0, paddingLeft: '1.25rem', fontSize: '0.85rem', color: 'var(--text-muted)', lineHeight: 1.8 }}>
                     <li>
                       All <strong style={{ color: 'var(--primary)' }}>{eligibleRows.length} imported product rows</strong> and inward stock movements ({appliedPurchaseDate || globalPurchaseDate})
-                      {selectedSupplier ? (
-                        <> will be linked to supplier <strong style={{ color: '#b45309' }}>{selectedSupplier.name}</strong>{supplierInvoiceNumber.trim() ? ` (Inv #${supplierInvoiceNumber.trim().toUpperCase()})` : ''}.</>
+                      {(selectedSupplier || excelInvoiceMeta?.supplierName) ? (
+                        <> will be linked to supplier <strong style={{ color: '#b45309' }}>{selectedSupplier?.name || excelInvoiceMeta?.supplierName}</strong>{supplierInvoiceNumber.trim() ? ` (Inv #${supplierInvoiceNumber.trim().toUpperCase()})` : ''}.</>
                       ) : (
                         <> will be imported directly into inventory{supplierInvoiceNumber.trim() ? ` (Inv #${supplierInvoiceNumber.trim().toUpperCase()})` : ''}.</>
                       )}

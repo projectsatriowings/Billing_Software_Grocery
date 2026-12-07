@@ -4,7 +4,7 @@ import { newId } from '../security.ts';
 import { audit } from '../audit.ts';
 import { normalizePhone } from '../../../shared/whatsapp.ts';
 import { validateGstin } from '../../../shared/tax.ts';
-import { resolveBranchScope } from '../branchScope.ts';
+import { resolveBranchScope, resolveWriteBranchId } from '../branchScope.ts';
 
 function validateCustom(raw: unknown): Record<string, string | number> {
   if (raw === undefined || raw === null || raw === '') return {};
@@ -337,9 +337,7 @@ export function registerParties(r: Router) {
   r.post('/api/parties', requirePerm('parties.write'), async (ctx) => {
     const b = ctx.body ?? {};
     const tenantId = ctx.user!.tenantId;
-    const scope = await resolveBranchScope(ctx);
-
-    const branchId = V.optStr(b.branchId ?? b.branch_id, 'branchId') || scope.branchId;
+    const branchId = await resolveWriteBranchId(ctx, V.optStr(b.branchId ?? b.branch_id, 'branchId'));
     if (!branchId) {
       throw bad('Branch is required for party creation', 'BRANCH_REQUIRED');
     }
@@ -362,9 +360,15 @@ export function registerParties(r: Router) {
 
     if (b.gstin !== undefined && b.gstin !== null && String(b.gstin).trim() !== '') {
       const g = String(b.gstin).trim().toUpperCase();
-      const v = validateGstin(g);
-      if (!v.ok) {
-        throw bad(v.reason ?? 'Invalid GSTIN', 'VALIDATION', { field: 'gstin' });
+      if (b.allowUnverifiedGstin === true) {
+        if (!/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(g)) {
+          throw bad('Format should be like 33ABCDE1234F1Z5', 'VALIDATION', { field: 'gstin' });
+        }
+      } else {
+        const v = validateGstin(g);
+        if (!v.ok) {
+          throw bad(v.reason ?? 'Invalid GSTIN', 'VALIDATION', { field: 'gstin' });
+        }
       }
       gstin = g;
       stateCode = g.slice(0, 2);
@@ -462,8 +466,14 @@ export function registerParties(r: Router) {
         }
       } else {
         const g = String(b.gstin).trim().toUpperCase();
-        const v = validateGstin(g);
-        if (!v.ok) throw bad(v.reason ?? 'Invalid GSTIN', 'VALIDATION', { field: 'gstin' });
+        if (b.allowUnverifiedGstin === true) {
+          if (!/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(g)) {
+            throw bad('Format should be like 33ABCDE1234F1Z5', 'VALIDATION', { field: 'gstin' });
+          }
+        } else {
+          const v = validateGstin(g);
+          if (!v.ok) throw bad(v.reason ?? 'Invalid GSTIN', 'VALIDATION', { field: 'gstin' });
+        }
         gstin = g;
         stateCode = g.slice(0, 2);
       }
