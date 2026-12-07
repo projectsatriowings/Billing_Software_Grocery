@@ -131,7 +131,7 @@ export function registerAuth(r: Router, tokens: { secret: string; ttlSeconds: nu
           proStoreOption,
           status: subStatus,
           paymentStatus: payStatus,
-          days: isTrial ? 14 : 30,
+          days: isTrial ? 7 : 30,
         });
         await audit(q, ctx, { action: 'shop.create', entity: 'tenant', entityId: tenantId, tenantId, userId, userName: ownerName, detail: { name: shop.name, businessType: shop.businessType, planCode, proStoreOption } });
       });
