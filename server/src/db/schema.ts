@@ -2955,6 +2955,14 @@ export const MIGRATIONS: Migration[] = [
       `ALTER TABLE purchases ALTER COLUMN supplier_id DROP NOT NULL`,
     ],
   },
+  {
+    version: 94,
+    statements: [
+      `ALTER TABLE platform_payment_orders ADD COLUMN IF NOT EXISTS pro_store_option INTEGER`,
+      `ALTER TABLE platform_payment_orders ADD COLUMN IF NOT EXISTS failure_reason TEXT`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_orders_gw_order_uq ON platform_payment_orders (gateway_order_id) WHERE gateway_order_id IS NOT NULL`,
+    ],
+  },
 ];
 
 /**
