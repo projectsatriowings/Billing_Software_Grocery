@@ -1569,6 +1569,24 @@
   align-items: center;
   justify-content: flex-end;
   gap: 12px;
+  flex-wrap: wrap;
+}
+
+.um-delete-footer .um-btn-secondary {
+  height: 44px;
+  min-height: 44px;
+  padding: 0 20px;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #1A1830;
+  background-color: #FFFFFF;
+  border: 1px solid #DAD8E6;
+}
+
+.um-delete-footer .um-btn-secondary:hover:not(:disabled) {
+  background-color: #F8F7FF;
+  border-color: #C4C0D8;
 }
 
 .um-btn-danger {

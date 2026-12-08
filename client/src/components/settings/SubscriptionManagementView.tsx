@@ -1,28 +1,38 @@
 // client/src/components/settings/SubscriptionManagementView.tsx
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
+  Crown,
   RefreshCw,
-  XCircle,
   Clock,
   History,
-  Check,
+  CheckCircle2,
+  Lock,
   AlertTriangle,
-  CreditCard,
+  Layers,
   ShieldCheck,
+  ArrowUpRight,
+  X,
+  CreditCard,
 } from 'lucide-react';
 import {
+  DEFAULT_FEATURE_ADDON_PRICE_INR,
   fetchMySubscription,
   fetchActivePlans,
+  getPlanLimits,
   getSubscriptionLimits,
   renewMySubscription,
+  requestAddonFeature,
   retryTenantProvisioning,
+  type FeatureKey,
   type PlanFeatureMeta,
   type SubscriptionPlan,
+  type SubscriptionUsage,
   type TenantSubscriptionInfo,
 } from '../../api';
 import { PLAN_FEATURES } from '../../../../shared/plans.ts';
 import { RazorpayCheckout } from '../payment/RazorpayCheckout.tsx';
 import { DeveloperSubscriptionPortal } from './DeveloperSubscriptionPortal.tsx';
+import './SubscriptionManagementView.css';
 
 interface SubscriptionManagementViewProps {
   currentTenantId?: string;
@@ -52,12 +62,11 @@ function statusBadgeStyle(status: string): React.CSSProperties {
   return { background: '#f1f5f9', color: '#475569', border: '1px solid #e2e8f0' };
 }
 
-function planBadgeStyle(code: string): React.CSSProperties {
-  const c = String(code || '').toUpperCase();
-  if (c === 'PREMIUM') return { background: '#f3e8ff', color: '#6b21a8', border: '1px solid #e9d5ff' };
-  if (c === 'PRO') return { background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd' };
-  return { background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1' };
-}
+const PLAN_RANK: Record<string, number> = {
+  STANDARD: 1,
+  PRO: 2,
+  PREMIUM: 3,
+};
 
 export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProps> = ({
   isSuperAdmin,
@@ -67,11 +76,19 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
 }) => {
   const [loading, setLoading] = useState(true);
 
-  // My Subscription state
   const [mySub, setMySub] = useState<TenantSubscriptionInfo | null>(null);
+  const [usage, setUsage] = useState<SubscriptionUsage>({
+    productsCount: 0,
+    branchesCount: 1,
+    managersCount: 0,
+    countersCount: 0,
+    cashiersCount: 0,
+    usersCount: 0,
+  });
   const [activePlans, setActivePlans] = useState<SubscriptionPlan[]>([]);
   const [plansLoadError, setPlansLoadError] = useState<string | null>(null);
   const [featureCatalog, setFeatureCatalog] = useState<PlanFeatureMeta[]>(PLAN_FEATURES);
+  const [defaultPrices, setDefaultPrices] = useState<Record<FeatureKey, number>>(DEFAULT_FEATURE_ADDON_PRICE_INR);
   const [myBillingCycle, setMyBillingCycle] = useState<'monthly' | 'yearly'>('monthly');
   const [myProStoreOption, setMyProStoreOption] = useState<3 | 5>(3);
   const [selectedCheckoutPlanCode, setSelectedCheckoutPlanCode] = useState<string>('');
@@ -79,6 +96,21 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
   const [showManualFallback, setShowManualFallback] = useState(false);
   const [manualPaymentRef, setManualPaymentRef] = useState('');
   const [myRenewBusy, setMyRenewBusy] = useState(false);
+
+  // Unlock Add-on Feature modal state
+  const [addonModalFeature, setAddonModalFeature] = useState<PlanFeatureMeta | null>(null);
+  const [addonCycle, setAddonCycle] = useState<'monthly' | 'yearly'>('monthly');
+  const [addonPaymentRef, setAddonPaymentRef] = useState('');
+  const [addonNotes, setAddonNotes] = useState('');
+  const [addonSubmitting, setAddonSubmitting] = useState(false);
+
+  // Request Plan Renewal / Upgrade modal state
+  const [planModalOpen, setPlanModalOpen] = useState(false);
+  const [modalPlanCode, setModalPlanCode] = useState<string>('STANDARD');
+  const [modalCycle, setModalCycle] = useState<'monthly' | 'yearly'>('monthly');
+  const [modalProStores, setModalProStores] = useState<3 | 5>(3);
+  const [modalPaymentRef, setModalPaymentRef] = useState('');
+  const [modalNotes, setModalNotes] = useState('');
 
   const onSubscriptionChangedRef = useRef(onSubscriptionChanged);
   onSubscriptionChangedRef.current = onSubscriptionChanged;
@@ -102,6 +134,9 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
       ]);
       if (myRes?.subscription) {
         setMySub(myRes.subscription);
+        if (myRes.subscription.billingCycle === 'yearly') {
+          setMyBillingCycle('yearly');
+        }
         if (myRes.subscription.requestedProStoreOption === 5 || myRes.subscription.proStoreOption === 5) {
           setMyProStoreOption(5);
         } else {
@@ -109,6 +144,12 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
         }
         setSelectedCheckoutPlanCode((prev) => prev || String(myRes.subscription.planCode || 'STANDARD').toUpperCase());
         onSubscriptionChangedRef.current?.(myRes.subscription);
+      }
+      if (myRes?.usage) {
+        setUsage(myRes.usage);
+      }
+      if (myRes?.defaultFeaturePrices) {
+        setDefaultPrices(myRes.defaultFeaturePrices);
       }
       if (plansRes?.plans && plansRes.plans.length > 0) {
         setActivePlans(plansRes.plans);
@@ -129,6 +170,41 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
   useEffect(() => {
     loadAllData();
   }, [loadAllData]);
+
+  const openPlanRequestModal = (preferredPlanCode?: string) => {
+    const fallbackCode = mySub?.planCode || activePlans[0]?.code || 'STANDARD';
+    const nextCode = (preferredPlanCode || fallbackCode).toUpperCase();
+    setModalPlanCode(nextCode);
+    setSelectedCheckoutPlanCode(nextCode);
+    setModalCycle(myBillingCycle);
+    setModalProStores(myProStoreOption);
+    setModalPaymentRef('');
+    setModalNotes('');
+    setPlanModalOpen(true);
+  };
+
+  const handleSubmitPlanRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMyRenewBusy(true);
+    try {
+      const res = await renewMySubscription({
+        planCode: modalPlanCode,
+        proStoreOption: modalPlanCode === 'PRO' ? modalProStores : undefined,
+        billingCycle: modalCycle,
+        paymentRef: modalPaymentRef.trim() || undefined,
+        notes: modalNotes.trim() || undefined,
+      });
+      setMySub(res.subscription);
+      onSubscriptionChangedRef.current?.(res.subscription);
+      setPlanModalOpen(false);
+      showToastRef.current(res.message || 'Subscription request submitted successfully!', 'success');
+      await loadAllData();
+    } catch (err: any) {
+      showToastRef.current(err?.message || 'Failed to submit subscription request', 'error');
+    } finally {
+      setMyRenewBusy(false);
+    }
+  };
 
   const handleRetryProvisioning = async () => {
     if (retryingProvisioning) return;
@@ -173,24 +249,95 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
       setMySub(res.subscription);
       setManualPaymentRef('');
       setShowManualFallback(false);
-      onSubscriptionChanged?.(res.subscription);
-      showToast(res.message || 'Manual payment reference submitted for Developer review.', 'info');
+      onSubscriptionChangedRef.current?.(res.subscription);
+      showToastRef.current(res.message || 'Manual payment reference submitted for Developer review.', 'info');
       await loadAllData();
     } catch (err: any) {
-      showToast(err?.message || 'Failed to submit manual payment reference', 'error');
+      showToastRef.current(err?.message || 'Failed to submit manual payment reference', 'error');
     } finally {
       setMyRenewBusy(false);
     }
   };
 
+  const openAddonModal = (feature: PlanFeatureMeta) => {
+    if (!isSuperAdmin) return;
+    setAddonModalFeature(feature);
+    setAddonCycle('monthly');
+    setAddonPaymentRef('');
+    setAddonNotes('');
+  };
+
+  const getFeatureAddonPriceInr = (key: FeatureKey): number => {
+    const custom =
+      mySub?.featurePriceOverrides?.[key] ??
+      mySub?.limitOverrides?.featurePrices?.[key];
+    if (typeof custom === 'number' && Number.isFinite(custom) && custom >= 0) {
+      return Math.floor(custom);
+    }
+    return defaultPrices[key] ?? DEFAULT_FEATURE_ADDON_PRICE_INR[key] ?? 199;
+  };
+
+  const handleSubmitAddonRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!addonModalFeature) return;
+    const monthlyInr = getFeatureAddonPriceInr(addonModalFeature.key);
+    const amountMinor = (addonCycle === 'yearly' ? monthlyInr * 10 : monthlyInr) * 100;
+    setAddonSubmitting(true);
+    try {
+      const res = await requestAddonFeature({
+        featureKey: addonModalFeature.key,
+        billingCycle: addonCycle,
+        amountMinor,
+        paymentRef: addonPaymentRef.trim() || undefined,
+        notes: addonNotes.trim() || undefined,
+      });
+      setMySub(res.subscription);
+      onSubscriptionChanged?.(res.subscription);
+      setAddonModalFeature(null);
+      showToast(res.message || 'Add-on unlock request submitted!', 'success');
+      await loadAllData();
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to submit add-on request', 'error');
+    } finally {
+      setAddonSubmitting(false);
+    }
+  };
+
+  const orderedPlans = useMemo(() => {
+    const order = ['STANDARD', 'PRO', 'PREMIUM'];
+    return [...activePlans].sort((a, b) => {
+      const ia = order.indexOf(a.code.toUpperCase());
+      const ib = order.indexOf(b.code.toUpperCase());
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return a.sortOrder - b.sortOrder;
+    });
+  }, [activePlans]);
+
   if (isDeveloper) {
     return <DeveloperSubscriptionPortal showToast={showToast} />;
   }
 
+  const lim = mySub ? getSubscriptionLimits(mySub) : null;
+  const enabledCount = mySub
+    ? featureCatalog.filter((f) => Boolean(mySub.effectiveFeatures?.[f.key])).length
+    : 0;
+
+  const latestPaidHistory = (mySub?.history || []).find((h) => Number(h.amountMinor) > 0);
+  const latestRefHistory = (mySub?.history || []).find((h) => Boolean(h.paymentRef));
+  const displayedPaidMinor = mySub
+    ? latestPaidHistory?.amountMinor ||
+      (mySub.billingCycle === 'yearly' ? mySub.yearlyPriceMinor : mySub.monthlyPriceMinor)
+    : 0;
+  const displayedPaymentRef =
+    latestRefHistory?.paymentRef || mySub?.requestedPaymentRef || '—';
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-      {mySub && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
+    <div className="sub-page">
+      {mySub && lim && (
+        <>
+          {/* Status / Pending Alerts */}
           {['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(mySub.effectiveStatus) && (
             <div
               style={{
@@ -230,6 +377,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
               </div>
             </div>
           )}
+
           {mySub.hasPendingUpgrade && mySub.requestedPlanName && (
             <div
               style={{
@@ -256,6 +404,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
               </div>
             </div>
           )}
+
           {(mySub.isExpired || mySub.isSuspended) && (
             <div
               style={{
@@ -281,124 +430,279 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
             </div>
           )}
 
-          {/* Current Subscription Card */}
-          <div className="card" style={{ padding: '1.35rem' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '1rem', alignItems: 'center' }}>
+          {/* 1. MY SUBSCRIPTION SUMMARY CARD */}
+          <section className="sub-card">
+            <div className="sub-card-header">
               <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
-                  <span style={{ ...planBadgeStyle(mySub.planCode), padding: '4px 12px', borderRadius: '999px', fontSize: '0.76rem', fontWeight: 800 }}>
-                    {mySub.planName}{mySub.planCode === 'PRO' && mySub.proStoreOption ? ` (${mySub.proStoreOption} Stores)` : ''} Plan ({mySub.planCode})
+                <div className="sub-title-row">
+                  <Crown size={20} color="#3b1e36" />
+                  <h2 className="sub-title-text">My Subscription</h2>
+                  <span className="sub-status-pill" style={statusBadgeStyle(mySub.effectiveStatus)}>
+                    {mySub.planCode} • {mySub.effectiveStatus.toUpperCase()}
                   </span>
-                  <span style={{ ...statusBadgeStyle(mySub.effectiveStatus), padding: '4px 12px', borderRadius: '999px', fontSize: '0.76rem', fontWeight: 800, textTransform: 'capitalize' }}>
-                    {mySub.effectiveStatus}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={loadAllData}
-                    disabled={loading}
-                    title="Refresh subscription status"
-                    style={{ padding: '4px 9px', fontSize: '0.75rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                  >
-                    <RefreshCw size={13} className={loading ? 'spin' : ''} />
-                    <span>Refresh</span>
-                  </button>
                 </div>
-                <h3 style={{ margin: '0.6rem 0 0.25rem', fontSize: '1.3rem', fontWeight: 800, color: '#0f172a' }}>
-                  {mySub.tenantName || 'My Business'}
-                </h3>
-                <p style={{ margin: 0, fontSize: '0.84rem', color: '#64748b' }}>
-                  {mySub.planDescription}
+                <p className="sub-subtitle">
+                  {mySub.planName}
+                  {mySub.planCode === 'PRO' && mySub.proStoreOption ? ` (${mySub.proStoreOption} Stores)` : ''}
+                  {' — '}
+                  {String(mySub.billingCycle || 'monthly').toUpperCase()} billing cycle
                 </p>
-                {(() => {
-                  const lim = getSubscriptionLimits(mySub);
-                  return (
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.55rem' }}>
-                      <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '3px 9px', borderRadius: '8px', background: '#f1f5f9', color: '#334155' }}>
-                        Branches: {lim.allowBranchCreation ? (lim.maxBranches === null ? 'Unlimited' : `Up to ${lim.maxBranches}`) : '1 Only (Upgrade for more)'}
-                      </span>
-                      <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '3px 9px', borderRadius: '8px', background: '#f1f5f9', color: '#334155' }}>
-                        Managers: {lim.maxManagers === 0 ? 'None (Upgrade)' : lim.maxManagers === null ? 'Unlimited' : `Up to ${lim.maxManagers}`}
-                      </span>
-                      <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '3px 9px', borderRadius: '8px', background: '#f1f5f9', color: '#334155' }}>
-                        Counters: {lim.maxCountersTotal !== null ? `Max ${lim.maxCountersTotal} Total` : lim.maxCountersPerBranch !== null ? `${lim.maxCountersPerBranch} / Branch` : 'Unlimited'}
-                      </span>
-                      <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '3px 9px', borderRadius: '8px', background: '#f1f5f9', color: '#334155' }}>
-                        Cashiers: {lim.maxCashiersPerBranch === null ? 'Unlimited' : `${lim.maxCashiersPerBranch} / Branch`}
-                      </span>
-                      <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '3px 9px', borderRadius: '8px', background: '#f1f5f9', color: '#334155' }}>
-                        Products DB: {lim.maxProducts === null ? 'Unlimited' : `${lim.maxProducts.toLocaleString('en-IN')} max`}
-                      </span>
-                    </div>
-                  );
-                })()}
               </div>
 
-              <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap', background: '#f8fafc', padding: '0.85rem 1.15rem', borderRadius: '12px', border: '1px solid #e2e8f0' }}>
-                <div>
-                  <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>Start Date</div>
-                  <div style={{ fontSize: '0.92rem', fontWeight: 700, color: '#0f172a' }}>{fmtDate(mySub.startDate)}</div>
-                </div>
-                <div>
-                  <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>Expiry Date</div>
-                  <div style={{ fontSize: '0.92rem', fontWeight: 700, color: mySub.isExpired ? '#dc2626' : '#0f172a' }}>{fmtDate(mySub.expiryDate)}</div>
-                </div>
-                <div>
-                  <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>Remaining</div>
-                  <div style={{ fontSize: '0.92rem', fontWeight: 700, color: mySub.daysRemaining <= 5 ? '#dc2626' : '#059669' }}>
-                    {mySub.isExpired ? 'Expired' : `${mySub.daysRemaining} days`}
-                  </div>
-                </div>
-                <div>
-                  <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>Payment</div>
-                  <div style={{ fontSize: '0.92rem', fontWeight: 700, color: '#0f172a', textTransform: 'capitalize' }}>{mySub.paymentStatus}</div>
-                </div>
+              <div className="sub-header-actions">
+                <button
+                  type="button"
+                  className="sub-btn-refresh"
+                  onClick={loadAllData}
+                  disabled={loading}
+                >
+                  <RefreshCw size={14} className={loading ? 'spin' : ''} />
+                  <span>Refresh</span>
+                </button>
+                {isSuperAdmin && (
+                  <button
+                    type="button"
+                    className="sub-btn-plum"
+                    onClick={() => openPlanRequestModal()}
+                  >
+                    <ArrowUpRight size={15} />
+                    <span>Renew / Upgrade Plan</span>
+                  </button>
+                )}
               </div>
             </div>
-          </div>
 
-          {/* Available Plans for Upgrade / Downgrade / Renewal */}
+            <div className="sub-six-grid">
+              <div className="sub-metric-box">
+                <span className="sub-metric-label">Start Date</span>
+                <span className="sub-metric-value">{fmtDate(mySub.startDate)}</span>
+              </div>
+              <div className="sub-metric-box">
+                <span className="sub-metric-label">Expiry Date</span>
+                <span className="sub-metric-value" style={{ color: mySub.isExpired ? '#dc2626' : '#0f172a' }}>
+                  {fmtDate(mySub.expiryDate)}
+                </span>
+              </div>
+              <div className="sub-metric-box">
+                <span className="sub-metric-label">Remaining Time</span>
+                <span
+                  className="sub-metric-value"
+                  style={{ color: mySub.isExpired || mySub.daysRemaining <= 5 ? '#b91c1c' : '#059669' }}
+                >
+                  {mySub.isExpired ? 'Expired' : `${mySub.daysRemaining} days`}
+                </span>
+              </div>
+              <div className="sub-metric-box">
+                <span className="sub-metric-label">Payment Status</span>
+                <span className="sub-metric-value" style={{ textTransform: 'uppercase' }}>
+                  {mySub.paymentStatus}
+                </span>
+              </div>
+              <div className="sub-metric-box">
+                <span className="sub-metric-label">Paid Amount</span>
+                <span className="sub-metric-value">
+                  {fmtINR(displayedPaidMinor)}{' '}
+                  <span style={{ fontSize: '0.76rem', fontWeight: 600, color: '#64748b' }}>
+                    /{mySub.billingCycle === 'yearly' ? 'yr' : 'mo'}
+                  </span>
+                </span>
+              </div>
+              <div className="sub-metric-box">
+                <span className="sub-metric-label">Payment Ref / TXN ID</span>
+                <span className="sub-metric-value mono" style={{ fontSize: '0.92rem' }}>
+                  {displayedPaymentRef}
+                </span>
+              </div>
+            </div>
+          </section>
+
+          {/* 2. PLAN CAPACITY & ACCOUNT LIMITS CARD */}
+          <section className="sub-card">
+            <div className="sub-card-header" style={{ marginBottom: '0.9rem' }}>
+              <div className="sub-title-row">
+                <Layers size={18} color="#3b1e36" />
+                <h3 className="sub-section-heading">Plan Capacity &amp; Account Limits</h3>
+              </div>
+              <span className="sub-meta-right">
+                Multi-Branch:{' '}
+                {lim.allowBranchCreation
+                  ? lim.maxBranches === null
+                    ? 'Unlimited'
+                    : `Up to ${lim.maxBranches} Branches`
+                  : 'Single Store'}
+              </span>
+            </div>
+
+            <div className="sub-six-grid">
+              <div className="sub-capacity-box">
+                <span className="sub-metric-label">Products DB Limit</span>
+                <span className="sub-capacity-value">
+                  {usage.productsCount.toLocaleString('en-IN')} /{' '}
+                  {lim.maxProducts === null ? 'Unlimited' : lim.maxProducts.toLocaleString('en-IN')}
+                </span>
+                <span className="sub-metric-sub">Active products allowed</span>
+              </div>
+
+              <div className="sub-capacity-box">
+                <span className="sub-metric-label">Branches Limit</span>
+                <span className="sub-capacity-value">
+                  {usage.branchesCount} / {lim.maxBranches === null ? '∞' : lim.maxBranches}
+                </span>
+                <span className="sub-metric-sub">
+                  {lim.allowBranchCreation ? 'Multi-branch enabled' : 'Single store mode'}
+                </span>
+              </div>
+
+              <div className="sub-capacity-box">
+                <span className="sub-metric-label">Store Managers</span>
+                <span className="sub-capacity-value">
+                  {lim.maxManagers === 0
+                    ? '0'
+                    : lim.maxManagers === null
+                    ? `${usage.managersCount} / ∞`
+                    : `${usage.managersCount} / ${lim.maxManagers}`}
+                </span>
+                <span className="sub-metric-sub">
+                  {lim.maxManagers === 0 ? 'Requires Multi-Branch' : 'Branch managers allowed'}
+                </span>
+              </div>
+
+              <div className="sub-capacity-box">
+                <span className="sub-metric-label">Counters / Branch</span>
+                <span className="sub-capacity-value">
+                  {lim.maxCountersTotal !== null
+                    ? lim.maxCountersTotal
+                    : lim.maxCountersPerBranch === null
+                    ? 'Unlimited'
+                    : lim.maxCountersPerBranch}
+                </span>
+                <span className="sub-metric-sub">POS billing terminals</span>
+              </div>
+
+              <div className="sub-capacity-box">
+                <span className="sub-metric-label">Cashiers / Branch</span>
+                <span className="sub-capacity-value">
+                  {lim.maxCashiersPerBranch === null ? 'Unlimited' : lim.maxCashiersPerBranch}
+                </span>
+                <span className="sub-metric-sub">Active cashier logins</span>
+              </div>
+
+              <div className="sub-capacity-box">
+                <span className="sub-metric-label">Total Users</span>
+                <span className="sub-capacity-value">{usage.usersCount}</span>
+                <span className="sub-metric-sub">Staff accounts included</span>
+              </div>
+            </div>
+          </section>
+
+          {/* 3. PLAN FEATURE ENTITLEMENTS CARD */}
+          <section className="sub-card">
+            <div className="sub-card-header" style={{ marginBottom: '0.9rem' }}>
+              <div className="sub-title-row">
+                <ShieldCheck size={18} color="#059669" />
+                <h3 className="sub-section-heading">Plan Feature Entitlements</h3>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                {(mySub.pendingAddonRequests || []).length > 0 && (
+                  <span className="sub-feat-pending-pill" style={{ fontSize: '0.74rem', padding: '4px 10px' }}>
+                    {(mySub.pendingAddonRequests || []).length} Pending Approval
+                  </span>
+                )}
+                <span className="sub-enabled-pill">
+                  {enabledCount} / {featureCatalog.length} Enabled
+                </span>
+              </div>
+            </div>
+
+            <div className="sub-entitlements-grid">
+              {featureCatalog.map((f) => {
+                const isEnabled = Boolean(mySub.effectiveFeatures?.[f.key]);
+                const pendingReq = (mySub.pendingAddonRequests || []).find((r) => r.featureKey === f.key && r.status === 'pending');
+                const addonPrice = getFeatureAddonPriceInr(f.key);
+                if (isEnabled) {
+                  return (
+                    <div
+                      key={f.key}
+                      className="sub-feat-tile active"
+                      title={f.description}
+                    >
+                      <div className="sub-feat-left">
+                        <span className="sub-feat-icon">
+                          <CheckCircle2 size={15} color="#059669" />
+                        </span>
+                        <span className="sub-feat-name">{f.label}</span>
+                      </div>
+                      <span className="sub-feat-status-active">Active</span>
+                    </div>
+                  );
+                }
+                if (pendingReq) {
+                  return (
+                    <button
+                      key={f.key}
+                      type="button"
+                      className="sub-feat-tile pending"
+                      title={`Pending Developer approval (requested ${fmtDate(pendingReq.requestedAt)})`}
+                      onClick={() =>
+                        showToast(
+                          `"${f.label}" unlock request is pending Developer approval${pendingReq.paymentRef ? ` (Ref: ${pendingReq.paymentRef})` : ''}.`,
+                          'info'
+                        )
+                      }
+                    >
+                      <div className="sub-feat-left">
+                        <span className="sub-feat-icon">
+                          <Clock size={14} color="#d97706" />
+                        </span>
+                        <span className="sub-feat-name">{f.label}</span>
+                      </div>
+                      <span className="sub-feat-pending-pill">Pending</span>
+                    </button>
+                  );
+                }
+                return (
+                  <button
+                    key={f.key}
+                    type="button"
+                    className={`sub-feat-tile locked ${isSuperAdmin ? 'clickable' : ''}`}
+                    title={isSuperAdmin ? `Click to unlock ${f.label}` : f.description}
+                    onClick={() => isSuperAdmin && openAddonModal(f)}
+                    disabled={!isSuperAdmin}
+                  >
+                    <div className="sub-feat-left">
+                      <span className="sub-feat-icon">
+                        <Lock size={14} color="#94a3b8" />
+                      </span>
+                      <span className="sub-feat-name">{f.label}</span>
+                    </div>
+                    <span className="sub-feat-locked-pill">
+                      {addonPrice > 0 ? `Locked • ₹${addonPrice}/mo` : 'Locked • Free Request'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* 4. AVAILABLE PLANS */}
           {isSuperAdmin && (
-            <div className="card" style={{ padding: '1.35rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1rem' }}>
+            <section className="sub-card" id="available-plans-section">
+              <div className="sub-card-header" style={{ marginBottom: '1rem' }}>
                 <div>
-                  <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 800, color: '#0f172a' }}>
-                    Upgrade, Downgrade or Renew Plan
-                  </h3>
-                  <div style={{ fontSize: '0.8rem', color: '#64748b' }}>
-                    Select billing cycle and click any plan to switch or renew immediately.
-                  </div>
+                  <h3 className="sub-section-heading">Available Plans</h3>
                 </div>
-                <div style={{ display: 'inline-flex', borderRadius: '10px', background: '#f1f5f9', padding: '3px' }}>
+                <div className="sub-cycle-toggle">
                   <button
                     type="button"
+                    className={`sub-cycle-btn ${myBillingCycle === 'monthly' ? 'active' : ''}`}
                     onClick={() => setMyBillingCycle('monthly')}
-                    style={{
-                      border: 'none',
-                      borderRadius: '8px',
-                      padding: '0.4rem 0.9rem',
-                      fontSize: '0.8rem',
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                      background: myBillingCycle === 'monthly' ? '#ffffff' : 'transparent',
-                      color: myBillingCycle === 'monthly' ? '#0f172a' : '#64748b',
-                    }}
                   >
                     Monthly
                   </button>
                   <button
                     type="button"
+                    className={`sub-cycle-btn ${myBillingCycle === 'yearly' ? 'active' : ''}`}
                     onClick={() => setMyBillingCycle('yearly')}
-                    style={{
-                      border: 'none',
-                      borderRadius: '8px',
-                      padding: '0.4rem 0.9rem',
-                      fontSize: '0.8rem',
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                      background: myBillingCycle === 'yearly' ? '#ffffff' : 'transparent',
-                      color: myBillingCycle === 'yearly' ? '#0f172a' : '#64748b',
-                    }}
                   >
                     Yearly
                   </button>
@@ -438,59 +742,104 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                 </div>
               ) : (
                 <>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1rem' }}>
-                    {activePlans.map((p) => {
-                      const isCurrent = p.code === mySub.planCode;
-                      const isSelected = p.code === (selectedCheckoutPlanCode || mySub.planCode);
-                      const price = myBillingCycle === 'yearly' ? p.yearlyPriceMinor : p.monthlyPriceMinor;
+                  <div className="sub-plans-grid">
+                    {orderedPlans.map((p) => {
+                      const codeUpper = p.code.toUpperCase();
+                      const isCurrent = codeUpper === String(mySub.planCode || '').toUpperCase();
+                      const isSelected = codeUpper === String(selectedCheckoutPlanCode || mySub.planCode || '').toUpperCase();
+                      const pLimits = getPlanLimits(p.code, codeUpper === 'PRO' ? myProStoreOption : null);
+                      const unlockedCount = featureCatalog.filter((f) => Boolean(p.features?.[f.key])).length;
+                      const currentRank = PLAN_RANK[String(mySub.planCode || '').toUpperCase()] ?? 1;
+                      const targetRank = PLAN_RANK[codeUpper] ?? 1;
+
+                      const primaryPrice =
+                        myBillingCycle === 'yearly' ? p.yearlyPriceMinor : p.monthlyPriceMinor;
+                      const secondaryPrice =
+                        myBillingCycle === 'yearly'
+                          ? `${fmtINR(p.monthlyPriceMinor)}/mo`
+                          : `${fmtINR(p.yearlyPriceMinor)}/yr`;
+
                       return (
                         <div
                           key={p.id}
+                          className={`sub-plan-card ${isCurrent ? 'current' : ''}`}
+                          onClick={() => setSelectedCheckoutPlanCode(codeUpper)}
                           style={{
-                            border: isSelected ? '2px solid #4f46e5' : '1px solid #e2e8f0',
-                            borderRadius: '14px',
-                            padding: '1.15rem',
-                            background: isSelected ? '#f8faff' : '#ffffff',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            justifyContent: 'space-between',
-                            gap: '0.85rem',
+                            cursor: 'pointer',
+                            ...(isSelected && !isCurrent
+                              ? { borderColor: '#6d28d9', boxShadow: '0 0 0 1px #6d28d9' }
+                              : {}),
                           }}
                         >
                           <div>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                              <span style={{ fontWeight: 800, fontSize: '1.1rem', color: '#0f172a' }}>{p.name}</span>
-                              {isCurrent && (
-                                <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '999px', background: '#4f46e5', color: '#fff', fontWeight: 700 }}>
-                                  Current
-                                </span>
-                              )}
+                            <div className="sub-plan-top">
+                              <span className="sub-plan-name">{p.name}</span>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                                {isSelected && (
+                                  <span
+                                    style={{
+                                      fontSize: '0.68rem',
+                                      padding: '2px 8px',
+                                      borderRadius: '999px',
+                                      background: '#eef2ff',
+                                      color: '#4338ca',
+                                      border: '1px solid #c7d2fe',
+                                      fontWeight: 700,
+                                    }}
+                                  >
+                                    Selected
+                                  </span>
+                                )}
+                                {isCurrent && <span className="sub-plan-current-badge">Current</span>}
+                              </div>
                             </div>
-                            <div style={{ fontSize: '1.4rem', fontWeight: 900, color: '#0f172a', margin: '0.4rem 0' }}>
-                              {fmtINR(price)}
-                              <span style={{ fontSize: '0.78rem', fontWeight: 600, color: '#64748b' }}>
-                                /{myBillingCycle === 'yearly' ? 'year' : `${p.durationDays}d`}
+
+                            <div className="sub-plan-price-row">
+                              <span className="sub-plan-price-main">{fmtINR(primaryPrice)}</span>
+                              <span className="sub-plan-price-unit">
+                                /{myBillingCycle === 'yearly' ? 'year' : 'month'}
                               </span>
+                              <span className="sub-plan-price-alt">({secondaryPrice})</span>
                             </div>
-                            <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '0 0 0.75rem' }}>{p.description}</p>
-                            {p.code === 'PRO' && (
-                              <div style={{ display: 'flex', gap: '0.45rem', marginBottom: '0.75rem' }}>
+
+                            <p className="sub-plan-desc">{p.description}</p>
+
+                            <ul className="sub-plan-bullets">
+                              <li>
+                                • Branches:{' '}
+                                <strong>{pLimits.maxBranches === null ? 'Unlimited' : pLimits.maxBranches}</strong>
+                              </li>
+                              <li>
+                                • Counters / Branch:{' '}
+                                <strong>
+                                  {pLimits.maxCountersPerBranch === null ? 'Unlimited' : pLimits.maxCountersPerBranch}
+                                </strong>
+                              </li>
+                              <li>
+                                • Products DB:{' '}
+                                <strong>
+                                  {pLimits.maxProducts === null
+                                    ? 'Unlimited'
+                                    : pLimits.maxProducts.toLocaleString('en-IN')}
+                                </strong>
+                              </li>
+                              <li>
+                                • Features: <strong>{unlockedCount} modules unlocked</strong>
+                              </li>
+                            </ul>
+
+                            {codeUpper === 'PRO' && (
+                              <div className="sub-pro-store-row" onClick={(e) => e.stopPropagation()}>
                                 {([3, 5] as const).map((stores) => {
                                   const chosen = myProStoreOption === stores;
                                   return (
                                     <button
                                       key={stores}
                                       type="button"
-                                      onClick={() => setMyProStoreOption(stores)}
-                                      style={{
-                                        flex: 1,
-                                        textAlign: 'left',
-                                        padding: '0.45rem 0.6rem',
-                                        borderRadius: '9px',
-                                        border: chosen ? '1.5px solid #4f46e5' : '1px solid #cbd5e1',
-                                        background: chosen ? '#eef2ff' : '#ffffff',
-                                        color: chosen ? '#312e81' : '#334155',
-                                        cursor: 'pointer',
+                                      className={`sub-pro-store-btn ${chosen ? 'active' : ''}`}
+                                      onClick={() => {
+                                        setMyProStoreOption(stores);
+                                        setSelectedCheckoutPlanCode(codeUpper);
                                       }}
                                     >
                                       <div style={{ fontWeight: 800, fontSize: '0.76rem' }}>{stores} Stores</div>
@@ -502,31 +851,37 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                                 })}
                               </div>
                             )}
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.28rem' }}>
-                              {featureCatalog.map((f) => {
-                                const has = Boolean(p.features?.[f.key]);
-                                return (
-                                  <div key={f.key} style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.76rem', color: has ? '#1e293b' : '#94a3b8' }}>
-                                    {has ? <Check size={13} color="#16a34a" /> : <XCircle size={13} color="#cbd5e1" />}
-                                    <span>{f.label}</span>
-                                  </div>
-                                );
-                              })}
-                            </div>
                           </div>
 
-                          <button
-                            type="button"
-                            className={`btn ${isSelected ? 'btn-primary' : 'btn-secondary'}`}
-                            onClick={() => setSelectedCheckoutPlanCode(p.code)}
-                            style={{ width: '100%', padding: '0.55rem', fontWeight: 700 }}
-                          >
-                            {isSelected
-                              ? `Selected: ${p.name}`
-                              : isCurrent
-                              ? `Renew ${p.name}`
-                              : `Select ${p.name}`}
-                          </button>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                            <button
+                              type="button"
+                              className={isCurrent ? 'sub-btn-outline' : 'sub-btn-plum'}
+                              style={{ width: '100%', padding: '0.65rem 1rem' }}
+                              disabled={myRenewBusy}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openPlanRequestModal(p.code);
+                              }}
+                            >
+                              {isCurrent
+                                ? 'Renew This Plan'
+                                : targetRank > currentRank
+                                ? `Upgrade to ${p.name}`
+                                : `Switch to ${p.name}`}
+                            </button>
+                            <button
+                              type="button"
+                              className="sub-btn-outline"
+                              style={{ width: '100%', padding: '0.45rem 0.75rem', fontSize: '0.78rem' }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedCheckoutPlanCode(codeUpper);
+                              }}
+                            >
+                              {isSelected ? `Selected for Online Pay` : `Select for Online Pay`}
+                            </button>
+                          </div>
                         </div>
                       );
                     })}
@@ -535,7 +890,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                   {/* Authoritative Online Razorpay Checkout Panel */}
                   {(() => {
                     const chosenPlan =
-                      activePlans.find((p) => p.code === (selectedCheckoutPlanCode || mySub.planCode)) ||
+                      activePlans.find((p) => p.code.toUpperCase() === (selectedCheckoutPlanCode || mySub.planCode || '').toUpperCase()) ||
                       activePlans[0];
                     if (!chosenPlan) return null;
                     const chosenAmountMinor =
@@ -563,7 +918,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                             <div>
                               <div style={{ fontWeight: 800, fontSize: '0.96rem', color: '#0f172a' }}>
                                 Online Payment (Razorpay): {chosenPlan.name}
-                                {chosenPlan.code === 'PRO' ? ` (${myProStoreOption} Stores)` : ''} —{' '}
+                                {chosenPlan.code.toUpperCase() === 'PRO' ? ` (${myProStoreOption} Stores)` : ''} —{' '}
                                 {myBillingCycle === 'yearly' ? 'Yearly' : 'Monthly'}
                               </div>
                               <div style={{ fontSize: '0.8rem', color: '#64748b' }}>
@@ -582,7 +937,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                             paymentDetails={{
                               planCode: chosenPlan.code,
                               billingCycle: myBillingCycle,
-                              proStoreOption: chosenPlan.code === 'PRO' ? myProStoreOption : undefined,
+                              proStoreOption: chosenPlan.code.toUpperCase() === 'PRO' ? myProStoreOption : undefined,
                               businessName: mySub.tenantName || 'Atriowings A2Z Billing',
                               description: `${chosenPlan.name} Plan (${myBillingCycle})`,
                               prefill: {
@@ -667,16 +1022,14 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                   })()}
                 </>
               )}
-            </div>
+            </section>
           )}
 
-          {/* Renewal & Payment History */}
-          <div className="card" style={{ padding: '1.25rem' }}>
+          {/* 5. RENEWAL & PAYMENT HISTORY */}
+          <section className="sub-card">
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '0.85rem' }}>
-              <History size={18} color="#4f46e5" />
-              <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 800, color: '#0f172a' }}>
-                Renewal &amp; Payment History
-              </h3>
+              <History size={18} color="#3b1e36" />
+              <h3 className="sub-section-heading">Renewal &amp; Payment History</h3>
             </div>
             <div style={{ overflowX: 'auto' }}>
               <table className="table" style={{ width: '100%', borderCollapse: 'collapse' }}>
@@ -708,7 +1061,9 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                             : h.newPlanName || '—'}
                         </td>
                         <td style={{ padding: '0.6rem', textTransform: 'capitalize' }}>{h.newStatus || '—'}</td>
-                        <td style={{ padding: '0.6rem', fontWeight: 700 }}>{fmtINR(h.amountMinor)} ({h.paymentStatus})</td>
+                        <td style={{ padding: '0.6rem', fontWeight: 700 }}>
+                          {fmtINR(h.amountMinor)} ({h.paymentStatus})
+                        </td>
                         <td style={{ padding: '0.6rem', fontSize: '0.76rem' }}>
                           {fmtDate(h.startDate)} → {fmtDate(h.expiryDate)}
                         </td>
@@ -718,6 +1073,225 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                 </tbody>
               </table>
             </div>
+          </section>
+        </>
+      )}
+
+      {/* MODAL 1: UNLOCK ADD-ON FEATURE */}
+      {addonModalFeature && mySub && (() => {
+        const monthlyInr = getFeatureAddonPriceInr(addonModalFeature.key);
+        const yearlyInr = monthlyInr * 10;
+        const chosenPrice = addonCycle === 'yearly' ? yearlyInr : monthlyInr;
+        return (
+          <div
+            className="sub-modal-backdrop"
+            role="presentation"
+            onClick={() => !addonSubmitting && setAddonModalFeature(null)}
+          >
+            <div
+              className="sub-modal-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="sub-addon-modal-title"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="sub-modal-header">
+                <h3 id="sub-addon-modal-title" className="sub-modal-title">Unlock Add-on Feature</h3>
+                <button
+                  type="button"
+                  className="sub-modal-close"
+                  onClick={() => !addonSubmitting && setAddonModalFeature(null)}
+                  aria-label="Close"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+              <form onSubmit={handleSubmitAddonRequest} className="sub-modal-body">
+                <div className="sub-addon-summary-box">
+                  <div className="sub-addon-title">{addonModalFeature.label}</div>
+                  <div className="sub-addon-desc">{addonModalFeature.description}</div>
+                  <div className="sub-addon-tariff-row">
+                    <span className="sub-addon-tariff-label">{mySub.planCode} Add-on Tariff</span>
+                    <span className="sub-addon-tariff-price">₹{monthlyInr.toLocaleString('en-IN')} / mo</span>
+                  </div>
+                </div>
+
+                <div className="sub-modal-field">
+                  <label className="sub-modal-label" htmlFor="sub-addon-cycle">Billing Cycle</label>
+                  <select
+                    id="sub-addon-cycle"
+                    className="sub-modal-select"
+                    value={addonCycle}
+                    onChange={(e) => setAddonCycle(e.target.value as 'monthly' | 'yearly')}
+                  >
+                    <option value="monthly">Monthly (₹{monthlyInr.toLocaleString('en-IN')}/mo)</option>
+                    <option value="yearly">Yearly (₹{yearlyInr.toLocaleString('en-IN')}/yr)</option>
+                  </select>
+                </div>
+
+                <div className="sub-modal-field">
+                  <label className="sub-modal-label" htmlFor="sub-addon-ref">Payment Reference / UPI TXN ID (Optional)</label>
+                  <input
+                    id="sub-addon-ref"
+                    type="text"
+                    className="sub-modal-input"
+                    placeholder="Enter UTR / Transaction ID if paid"
+                    value={addonPaymentRef}
+                    onChange={(e) => setAddonPaymentRef(e.target.value)}
+                  />
+                </div>
+
+                <div className="sub-modal-field">
+                  <label className="sub-modal-label" htmlFor="sub-addon-notes">Notes (Optional)</label>
+                  <textarea
+                    id="sub-addon-notes"
+                    className="sub-modal-textarea"
+                    placeholder="Any remarks for verification..."
+                    value={addonNotes}
+                    onChange={(e) => setAddonNotes(e.target.value)}
+                  />
+                </div>
+
+                <div className="sub-modal-footer">
+                  <button
+                    type="button"
+                    className="sub-modal-btn-cancel"
+                    onClick={() => setAddonModalFeature(null)}
+                    disabled={addonSubmitting}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="sub-btn-plum"
+                    disabled={addonSubmitting}
+                  >
+                    {addonSubmitting ? 'Submitting...' : `Request Add-on (₹${chosenPrice.toLocaleString('en-IN')})`}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* MODAL 2: REQUEST PLAN RENEWAL / UPGRADE */}
+      {planModalOpen && mySub && (
+        <div
+          className="sub-modal-backdrop"
+          role="presentation"
+          onClick={() => !myRenewBusy && setPlanModalOpen(false)}
+        >
+          <div
+            className="sub-modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="sub-plan-modal-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="sub-modal-header">
+              <h3 id="sub-plan-modal-title" className="sub-modal-title">Request Plan Renewal / Upgrade</h3>
+              <button
+                type="button"
+                className="sub-modal-close"
+                onClick={() => !myRenewBusy && setPlanModalOpen(false)}
+                aria-label="Close"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <form onSubmit={handleSubmitPlanRequest} className="sub-modal-body">
+              <div className="sub-modal-field">
+                <label className="sub-modal-label" htmlFor="sub-plan-select">Select Plan</label>
+                <select
+                  id="sub-plan-select"
+                  className="sub-modal-select"
+                  value={modalPlanCode}
+                  onChange={(e) => setModalPlanCode(e.target.value)}
+                >
+                  {orderedPlans.map((p) => (
+                    <option key={p.id} value={p.code.toUpperCase()}>
+                      {p.name} ({p.code.toUpperCase()})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {modalPlanCode === 'PRO' && (
+                <div className="sub-modal-field">
+                  <span className="sub-modal-label">Pro Store Tier</span>
+                  <div className="sub-pro-store-row" style={{ marginTop: 0 }}>
+                    {([3, 5] as const).map((stores) => (
+                      <button
+                        key={stores}
+                        type="button"
+                        className={`sub-pro-store-btn ${modalProStores === stores ? 'active' : ''}`}
+                        onClick={() => setModalProStores(stores)}
+                      >
+                        <div style={{ fontWeight: 800, fontSize: '0.78rem' }}>{stores} Stores</div>
+                        <div style={{ fontSize: '0.7rem', opacity: 0.85 }}>
+                          {stores} Br · {stores} Mgr · {stores === 5 ? 7 : 5} Cnt/Br
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="sub-modal-field">
+                <label className="sub-modal-label" htmlFor="sub-plan-cycle">Billing Cycle</label>
+                <select
+                  id="sub-plan-cycle"
+                  className="sub-modal-select"
+                  value={modalCycle}
+                  onChange={(e) => setModalCycle(e.target.value as 'monthly' | 'yearly')}
+                >
+                  <option value="monthly">Monthly</option>
+                  <option value="yearly">Yearly</option>
+                </select>
+              </div>
+
+              <div className="sub-modal-field">
+                <label className="sub-modal-label" htmlFor="sub-plan-ref">Payment Reference / UPI TXN ID (Optional)</label>
+                <input
+                  id="sub-plan-ref"
+                  type="text"
+                  className="sub-modal-input"
+                  placeholder="Enter UTR / Transaction ID if paid"
+                  value={modalPaymentRef}
+                  onChange={(e) => setModalPaymentRef(e.target.value)}
+                />
+              </div>
+
+              <div className="sub-modal-field">
+                <label className="sub-modal-label" htmlFor="sub-plan-notes">Notes (Optional)</label>
+                <textarea
+                  id="sub-plan-notes"
+                  className="sub-modal-textarea"
+                  placeholder="Any remarks for verification..."
+                  value={modalNotes}
+                  onChange={(e) => setModalNotes(e.target.value)}
+                />
+              </div>
+
+              <div className="sub-modal-footer">
+                <button
+                  type="button"
+                  className="sub-modal-btn-cancel"
+                  onClick={() => setPlanModalOpen(false)}
+                  disabled={myRenewBusy}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="sub-btn-plum"
+                  disabled={myRenewBusy}
+                >
+                  {myRenewBusy ? 'Submitting...' : 'Submit Request'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

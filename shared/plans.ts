@@ -222,6 +222,33 @@ export const FEATURE_META_MAP: Record<FeatureKey, PlanFeatureMeta> = PLAN_FEATUR
 );
 
 export type PlanFeatureMap = Record<FeatureKey, boolean>;
+export type FeaturePriceMap = Partial<Record<FeatureKey, number>>;
+
+export const DEFAULT_FEATURE_ADDON_PRICE_INR: Record<FeatureKey, number> = {
+  dashboard: 149,
+  pos: 299,
+  items: 149,
+  barcode_management: 199,
+  photo_to_excel: 399,
+  phone_scanner: 149,
+  pos_camera: 149,
+  customer_screen: 199,
+  wholesale: 299,
+  inventory: 199,
+  stock_transfer: 299,
+  stock_report: 199,
+  purchases: 199,
+  suppliers: 149,
+  customers: 149,
+  accounts: 249,
+  expenses: 149,
+  gst: 499,
+  promotions: 199,
+  loyalty: 249,
+  advanced_reports: 299,
+  advanced_analytics: 299,
+  user_management: 199,
+};
 
 export interface SubscriptionPlan {
   id: string;
@@ -236,6 +263,22 @@ export interface SubscriptionPlan {
   sortOrder: number;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface AddonFeatureRequest {
+  id: string;
+  featureKey: FeatureKey;
+  featureLabel: string;
+  billingCycle: BillingCycle;
+  amountMinor: number;
+  paymentRef?: string | null;
+  notes?: string | null;
+  requestedAt: string;
+  requestedByName?: string | null;
+  status: 'pending' | 'approved' | 'rejected';
+  decidedAt?: string | null;
+  decidedByName?: string | null;
+  rejectionReason?: string | null;
 }
 
 export interface SubscriptionHistoryEntry {
@@ -286,6 +329,7 @@ export type PlanLimitOverrides = {
   maxCountersTotal?: number | null;
   maxCashiersPerBranch?: number | null;
   maxProducts?: number | null;
+  featurePrices?: FeaturePriceMap;
 };
 
 const LIMIT_OVERRIDE_NUM_KEYS = [
@@ -320,6 +364,19 @@ export function normalizeLimitOverrides(raw: unknown): PlanLimitOverrides {
       out[key] = Math.floor(val);
     }
   }
+  if (obj.featurePrices && typeof obj.featurePrices === 'object' && !Array.isArray(obj.featurePrices)) {
+    const fp: FeaturePriceMap = {};
+    const rawFp = obj.featurePrices as Record<string, unknown>;
+    for (const f of PLAN_FEATURES) {
+      const pVal = rawFp[f.key];
+      if (typeof pVal === 'number' && Number.isFinite(pVal) && pVal >= 0) {
+        fp[f.key] = Math.floor(pVal);
+      }
+    }
+    if (Object.keys(fp).length > 0) {
+      out.featurePrices = fp;
+    }
+  }
   return out;
 }
 
@@ -333,6 +390,12 @@ export function mergePlanLimits(base: PlanLimits, overrides?: PlanLimitOverrides
       : !allowBranchCreation
       ? 1
       : base.maxBranches;
+  const maxCountersTotal =
+    overrides.maxCountersTotal !== undefined
+      ? overrides.maxCountersTotal
+      : overrides.maxCountersPerBranch !== undefined
+      ? null
+      : base.maxCountersTotal;
   return {
     ...base,
     allowBranchCreation,
@@ -340,8 +403,7 @@ export function mergePlanLimits(base: PlanLimits, overrides?: PlanLimitOverrides
     maxManagers: overrides.maxManagers !== undefined ? overrides.maxManagers : (!allowBranchCreation ? 0 : base.maxManagers),
     maxCountersPerBranch:
       overrides.maxCountersPerBranch !== undefined ? overrides.maxCountersPerBranch : base.maxCountersPerBranch,
-    maxCountersTotal:
-      overrides.maxCountersTotal !== undefined ? overrides.maxCountersTotal : base.maxCountersTotal,
+    maxCountersTotal,
     maxCashiersPerBranch:
       overrides.maxCashiersPerBranch !== undefined ? overrides.maxCashiersPerBranch : base.maxCashiersPerBranch,
     maxProducts: overrides.maxProducts !== undefined ? overrides.maxProducts : base.maxProducts,
@@ -434,6 +496,9 @@ export interface TenantSubscriptionInfo {
   planFeatures: PlanFeatureMap;
   moduleOverrides?: Partial<PlanFeatureMap>;
   limitOverrides?: PlanLimitOverrides;
+  featurePriceOverrides?: FeaturePriceMap;
+  addonRequests?: AddonFeatureRequest[];
+  pendingAddonRequests?: AddonFeatureRequest[];
   effectiveFeatures: PlanFeatureMap;
   provisioningStatus?: string | null;
   databaseName?: string | null;

@@ -256,7 +256,7 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
         <div className="um-delete-footer">
           <button
             type="button"
-            className="um-btn-secondary"
+            className="um-btn-base um-btn-secondary"
             onClick={onClose}
             disabled={deleting}
           >
@@ -266,8 +266,7 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
           {cannotDeleteDueToHistory ? (
             <button
               type="button"
-              className="um-btn-primary"
-              style={{ minHeight: '40px', padding: '0 16px', background: '#5B3BE8', color: '#fff', borderRadius: '8px', border: 'none', cursor: 'pointer', fontWeight: 600 }}
+              className="um-btn-base um-btn-primary"
               onClick={() => {
                 onClose();
                 onDisableInstead?.(id);

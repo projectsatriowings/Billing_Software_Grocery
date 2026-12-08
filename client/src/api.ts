@@ -2,12 +2,15 @@
 import type { StockTransfer, StockTransferLine, CreateStockTransferInput, StockMove } from '../../shared/types.ts';
 import type { RoleModuleAccessConfig } from '../../shared/modules.ts';
 import {
+  DEFAULT_FEATURE_ADDON_PRICE_INR,
   getPlanLimits,
   getSubscriptionLimits,
   mergePlanLimits,
   normalizeLimitOverrides,
+  type AddonFeatureRequest,
   type BillingCycle,
   type FeatureKey,
+  type FeaturePriceMap,
   type PlanFeatureMap,
   type PlanFeatureMeta,
   type PlanLimitOverrides,
@@ -2489,7 +2492,7 @@ export const updateCounterStatus = (id: string, status: 'ACTIVE' | 'DISABLED') =
     body: JSON.stringify({ status }),
   });
 
-export const createCounter = (data: { name: string; code: string; branchId: string; loginUsername?: string }) =>
+export const createCounter = (data: { name: string; code: string; branchId?: string; loginUsername?: string }) =>
   api<{ ok: boolean; id: string; name: string; code: string }>(`/api/counters`, {
     method: 'POST',
     body: JSON.stringify(data),
@@ -3911,6 +3914,11 @@ export const voidWholesaleInvoice = (id: string, reason: string) =>
     body: JSON.stringify({ reason }),
   });
 
+export const deleteWholesaleInvoice = (id: string) =>
+  api<{ ok: boolean; id: string; number: string }>(`/api/wholesale/invoices/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+
 export const createWholesaleInvoiceReturn = (
   id: string,
   payload: {
@@ -4040,11 +4048,13 @@ export async function checkDeveloperStatus(): Promise<boolean> {
 // Subscription Plans & Customer Subscription Management API
 // ============================================================================
 
-export { getPlanLimits, getSubscriptionLimits, mergePlanLimits, normalizeLimitOverrides };
+export { DEFAULT_FEATURE_ADDON_PRICE_INR, getPlanLimits, getSubscriptionLimits, mergePlanLimits, normalizeLimitOverrides };
 export type {
+  AddonFeatureRequest,
   SubscriptionPlan,
   TenantSubscriptionInfo,
   FeatureKey,
+  FeaturePriceMap,
   PlanFeatureMap,
   PlanFeatureMeta,
   PlanLimitOverrides,
@@ -4069,10 +4079,47 @@ export async function fetchActivePlans() {
   );
 }
 
+export interface SubscriptionUsage {
+  productsCount: number;
+  branchesCount: number;
+  managersCount: number;
+  countersCount: number;
+  cashiersCount: number;
+  usersCount: number;
+}
+
 export async function fetchMySubscription() {
-  return api<{ success: boolean; subscription: TenantSubscriptionInfo; featureCatalog: PlanFeatureMeta[] }>(
-    '/api/subscription/me'
-  );
+  return api<{
+    success: boolean;
+    subscription: TenantSubscriptionInfo;
+    featureCatalog: PlanFeatureMeta[];
+    defaultFeaturePrices?: Record<FeatureKey, number>;
+    usage?: SubscriptionUsage;
+  }>('/api/subscription/me');
+}
+
+export async function fetchDefaultFeaturePrices() {
+  return api<{
+    success: boolean;
+    defaultFeaturePrices: Record<FeatureKey, number>;
+    systemDefaults: Record<FeatureKey, number>;
+    featureCatalog: PlanFeatureMeta[];
+  }>('/api/admin/feature-prices');
+}
+
+export async function updateDefaultFeaturePrices(payload: {
+  prices?: Partial<Record<FeatureKey, number>>;
+  resetToSystemDefaults?: boolean;
+}) {
+  return api<{
+    success: boolean;
+    defaultFeaturePrices: Record<FeatureKey, number>;
+    systemDefaults: Record<FeatureKey, number>;
+    message: string;
+  }>('/api/admin/feature-prices', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function renewMySubscription(payload: {
@@ -4088,6 +4135,42 @@ export async function renewMySubscription(payload: {
     {
       method: 'POST',
       body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function requestAddonFeature(payload: {
+  featureKey: FeatureKey;
+  billingCycle?: BillingCycle;
+  amountMinor?: number;
+  paymentRef?: string;
+  notes?: string;
+}) {
+  return api<{ success: boolean; subscription: TenantSubscriptionInfo; message: string }>(
+    '/api/subscription/me/addon',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function decideAdminAddonRequest(
+  tenantId: string,
+  requestId: string,
+  decision: 'approve' | 'reject',
+  reason?: string
+) {
+  return api<{
+    success: boolean;
+    subscription: TenantSubscriptionInfo;
+    request: AddonFeatureRequest;
+    message: string;
+  }>(
+    `/api/admin/subscriptions/${encodeURIComponent(tenantId)}/addon-requests/${encodeURIComponent(requestId)}`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ decision, reason }),
     }
   );
 }
@@ -4165,6 +4248,7 @@ export async function fetchAdminSubscriptions(params?: {
     success: boolean;
     subscriptions: AdminCustomerSubscriptionRow[];
     plans: SubscriptionPlan[];
+    defaultFeaturePrices?: Record<FeatureKey, number>;
     featureCatalog: PlanFeatureMeta[];
   }>(`/api/admin/subscriptions${query ? `?${query}` : ''}`);
 }

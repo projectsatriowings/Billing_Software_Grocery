@@ -1051,6 +1051,9 @@ export const UserManagementView: React.FC<{ subscription?: TenantSubscriptionInf
     loginUsername: '',
   });
 
+  const [counterModalError, setCounterModalError] = useState<string | null>(null);
+  const [isSavingCounter, setIsSavingCounter] = useState(false);
+
   const [viewCounterModal, setViewCounterModal] = useState<{
     open: boolean;
     counter: CounterItem | null;
@@ -1059,7 +1062,58 @@ export const UserManagementView: React.FC<{ subscription?: TenantSubscriptionInf
     counter: null,
   });
 
+  const userCountersCount = useMemo(
+    () =>
+      counters.filter((c) => {
+        const up = String(c.code || '').toUpperCase();
+        return up !== 'ADMIN-POS' && !up.endsWith('-MGR');
+      }).length,
+    [counters]
+  );
+
+  const counterLimit = limits.maxCountersTotal !== null ? limits.maxCountersTotal : limits.maxCountersPerBranch;
+  const isCounterLimitReached = counterLimit !== null && userCountersCount >= counterLimit;
+
+  const openCreateCounterModal = () => {
+    if (isCounterLimitReached) {
+      showToast(
+        `Upgrade Plan: Your plan allows up to ${counterLimit} billing counter${counterLimit === 1 ? '' : 's'}. Upgrade Plan to add more.`,
+        true
+      );
+      return;
+    }
+
+    const targetBranch =
+      branches.find((b) => String(b.code || '').toUpperCase() === 'MAIN') || branches[0] || null;
+    const rawCode = targetBranch?.code ? String(targetBranch.code) : 'MAIN';
+    const prefix = (rawCode.includes('_') ? rawCode.split('_')[1] : rawCode).toUpperCase() || 'MAIN';
+    const existingCodes = new Set(counters.map((c) => String(c.code || '').toUpperCase()));
+
+    let nextNum = 1;
+    let nextCode = `${prefix}-C01`;
+    while (true) {
+      const padded = nextNum < 10 ? `0${nextNum}` : `${nextNum}`;
+      const candidate = `${prefix}-C${padded}`;
+      if (!existingCodes.has(candidate)) {
+        nextCode = candidate;
+        break;
+      }
+      nextNum++;
+    }
+
+    setCounterModalError(null);
+    setCounterModal({
+      open: true,
+      mode: 'create',
+      name: `Counter ${nextNum}`,
+      code: nextCode,
+      branchId: targetBranch?.id || '',
+      loginUsername: '',
+    });
+  };
+
   const openEditCounterModal = (c: CounterItem) => {
+    setCounterModalError(null);
     setCounterModal({
       open: true,
       mode: 'edit',
@@ -1073,31 +1127,43 @@ export const UserManagementView: React.FC<{ subscription?: TenantSubscriptionInf
 
   const handleSaveCounter = async (e: React.FormEvent) => {
     e.preventDefault();
+    setCounterModalError(null);
     if (!counterModal.name.trim() || !counterModal.code.trim()) {
-      alert('Counter name and code are required.');
+      setCounterModalError('Counter name and code are required.');
       return;
     }
+    if (counterModal.mode === 'create' && isCounterLimitReached) {
+      const msg = `Counter limit reached (${counterLimit}/${counterLimit}). Upgrade Plan to create more counters.`;
+      setCounterModalError(msg);
+      showToast(msg, true);
+      return;
+    }
+    setIsSavingCounter(true);
     try {
       if (counterModal.mode === 'create') {
         await createCounter({
           name: counterModal.name.trim(),
           code: counterModal.code.trim().toUpperCase(),
-          branchId: counterModal.branchId,
+          branchId: counterModal.branchId || branches[0]?.id || undefined,
           loginUsername: counterModal.loginUsername.trim().toLowerCase() || undefined,
         });
-        showToast(`Counter ${counterModal.name} created successfully`);
+        showToast(`Counter ${counterModal.name.trim()} created successfully`);
       } else if (counterModal.counterId) {
         await updateCounter(counterModal.counterId, {
           name: counterModal.name.trim(),
           code: counterModal.code.trim().toUpperCase(),
           loginUsername: counterModal.loginUsername.trim().toLowerCase() || undefined,
         });
-        showToast(`Counter ${counterModal.name} updated successfully`);
+        showToast(`Counter ${counterModal.name.trim()} updated successfully`);
       }
       setCounterModal((c) => ({ ...c, open: false }));
       await loadAllData();
     } catch (err: any) {
-      alert(err.message || 'Failed to save counter');
+      const msg = err?.message || 'Failed to save counter';
+      setCounterModalError(msg);
+      showToast(msg, true);
+    } finally {
+      setIsSavingCounter(false);
     }
   };
 
@@ -1169,6 +1235,24 @@ export const UserManagementView: React.FC<{ subscription?: TenantSubscriptionInf
               const mgrRestricted = mgrDisabled || mgrAtCap;
               return (
                 <>
+                  {!limits.allowBranchCreation && (
+                    <button
+                      type="button"
+                      className={`um-btn-base ${isCounterLimitReached ? 'um-btn-secondary' : 'um-btn-primary'}`}
+                      style={isCounterLimitReached ? { opacity: 0.78, borderStyle: 'dashed' } : undefined}
+                      onClick={openCreateCounterModal}
+                      aria-label={isCounterLimitReached ? 'Counter limit reached - Upgrade Plan' : 'Create counter'}
+                    >
+                      {isCounterLimitReached ? <CrownIcon /> : <Icons.Monitor />}
+                      <span>
+                        {isCounterLimitReached
+                          ? `Create counter (${userCountersCount}/${counterLimit} Limit)`
+                          : counterLimit !== null
+                          ? `Create counter (${userCountersCount}/${counterLimit})`
+                          : 'Create counter'}
+                      </span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="um-btn-base um-btn-secondary"
@@ -1181,12 +1265,12 @@ export const UserManagementView: React.FC<{ subscription?: TenantSubscriptionInf
                   </button>
                   <button
                     type="button"
-                    className="um-btn-base um-btn-primary"
-                    style={mgrRestricted ? { opacity: 0.85 } : undefined}
+                    className={`um-btn-base ${!limits.allowBranchCreation ? 'um-btn-secondary' : 'um-btn-primary'}`}
+                    style={mgrRestricted ? { opacity: 0.82, ...(!limits.allowBranchCreation ? { borderStyle: 'dashed' } : {}) } : undefined}
                     onClick={() => openAddManagerDrawer()}
                     aria-label={mgrRestricted ? 'Upgrade Plan' : 'Add store manager'}
                   >
-                    {mgrRestricted ? <CrownIcon color="#fde68a" /> : <Icons.UserPlus />}
+                    {mgrRestricted ? <CrownIcon color={!limits.allowBranchCreation ? '#f59e0b' : '#fde68a'} /> : <Icons.UserPlus />}
                     <span>{mgrRestricted ? 'Add store manager (Upgrade Plan)' : 'Add store manager'}</span>
                   </button>
                 </>
@@ -1237,7 +1321,9 @@ export const UserManagementView: React.FC<{ subscription?: TenantSubscriptionInf
             </div>
             <div className="um-stat-value">{displayCountersTotal}</div>
             <div className="um-stat-hint">
-              {displayCountersActive} active · {displayCounterBranches === 1 ? 'across 1 branch' : `across ${displayCounterBranches} branches`}
+              {!limits.allowBranchCreation && counterLimit !== null
+                ? `${userCountersCount} of ${counterLimit} limit · ${displayCountersActive} active`
+                : `${displayCountersActive} active · ${displayCounterBranches === 1 ? 'across 1 branch' : `across ${displayCounterBranches} branches`}`}
             </div>
           </div>
 
@@ -1694,6 +1780,27 @@ export const UserManagementView: React.FC<{ subscription?: TenantSubscriptionInf
                 <option value="ACTIVE">Active</option>
                 <option value="DISABLED">Disabled</option>
               </select>
+
+              {!limits.allowBranchCreation && (
+                <button
+                  type="button"
+                  className={`um-btn-base ${isCounterLimitReached ? 'um-btn-secondary' : 'um-btn-primary'}`}
+                  style={{
+                    marginLeft: 'auto',
+                    ...(isCounterLimitReached ? { opacity: 0.78, borderStyle: 'dashed' } : {}),
+                  }}
+                  onClick={openCreateCounterModal}
+                >
+                  {isCounterLimitReached ? <CrownIcon /> : <Icons.Monitor />}
+                  <span>
+                    {isCounterLimitReached
+                      ? `Create counter (${userCountersCount}/${counterLimit} Limit)`
+                      : counterLimit !== null
+                      ? `Create counter (${userCountersCount}/${counterLimit})`
+                      : 'Create counter'}
+                  </span>
+                </button>
+              )}
             </div>
 
             <div className="um-table-container">
@@ -2552,6 +2659,22 @@ export const UserManagementView: React.FC<{ subscription?: TenantSubscriptionInf
               </div>
               <form onSubmit={handleSaveCounter}>
                 <div className="um-modal-body">
+                  {counterModalError && <div className="um-error-banner">{counterModalError}</div>}
+                  {counterModal.mode === 'create' && counterLimit !== null && (
+                    <div
+                      style={{
+                        fontSize: '12.5px',
+                        fontWeight: 600,
+                        color: '#4A2FC4',
+                        backgroundColor: '#F4F1FF',
+                        border: '1px solid #CFC6FF',
+                        borderRadius: '8px',
+                        padding: '8px 12px',
+                      }}
+                    >
+                      Counter {Math.min(userCountersCount + 1, counterLimit)} of {counterLimit} allowed in your current plan.
+                    </div>
+                  )}
                   <div className="um-form-group">
                     <label className="um-form-label">Counter Name *</label>
                     <input
@@ -2598,8 +2721,16 @@ export const UserManagementView: React.FC<{ subscription?: TenantSubscriptionInf
                   >
                     Cancel
                   </button>
-                  <button type="submit" className="um-btn-base um-btn-primary">
-                    Save counter
+                  <button
+                    type="submit"
+                    className="um-btn-base um-btn-primary"
+                    disabled={isSavingCounter}
+                  >
+                    {isSavingCounter
+                      ? 'Saving...'
+                      : counterModal.mode === 'create'
+                      ? 'Create counter'
+                      : 'Save counter'}
                   </button>
                 </div>
               </form>

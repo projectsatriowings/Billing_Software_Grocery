@@ -6,12 +6,14 @@ import { hashPassword, newId } from '../security.ts';
 import { audit } from '../audit.ts';
 import { env } from '../env.ts';
 import {
+  DEFAULT_FEATURE_ADDON_PRICE_INR,
   PLAN_FEATURES,
   getPlanLimits,
   mergePlanLimits,
   normalizeLimitOverrides,
   normalizePlanFeatures,
   normalizeProStoreOption,
+  type AddonFeatureRequest,
   type BillingCycle,
   type FeatureKey,
   type PlanFeatureMap,
@@ -27,6 +29,7 @@ import {
 // Strictly isolated per-tenant subscription cache (60s TTL, invalidated immediately on any mutation)
 const tenantSubCache = new Map<string, { info: TenantSubscriptionInfo; ts: number }>();
 const SUB_CACHE_TTL_MS = 60_000;
+let defaultFeaturePricesCache: { prices: Record<FeatureKey, number>; ts: number } | null = null;
 
 export function invalidateSubscriptionCache(tenantId?: string) {
   if (tenantId) {
@@ -34,6 +37,126 @@ export function invalidateSubscriptionCache(tenantId?: string) {
   } else {
     tenantSubCache.clear();
   }
+}
+
+async function ensurePlatformFeaturePricesTable(q: Queryable): Promise<void> {
+  await q.exec(
+    `CREATE TABLE IF NOT EXISTS platform_feature_prices (
+      feature_key TEXT PRIMARY KEY,
+      monthly_price_inr INTEGER NOT NULL CHECK (monthly_price_inr >= 0),
+      updated_by TEXT,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`
+  ).catch(() => {});
+}
+
+async function ensureAddonRequestsColumn(q: Queryable): Promise<void> {
+  await q.exec(
+    `ALTER TABLE customer_subscriptions ADD COLUMN IF NOT EXISTS addon_requests JSONB NOT NULL DEFAULT '[]'::jsonb`
+  ).catch(() => {});
+}
+
+function normalizeAddonRequests(raw: unknown): AddonFeatureRequest[] {
+  let arr: unknown[] = [];
+  if (Array.isArray(raw)) {
+    arr = raw;
+  } else if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) arr = parsed;
+    } catch {}
+  }
+  const out: AddonFeatureRequest[] = [];
+  for (const item of arr) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    const key = String(r.featureKey || '') as FeatureKey;
+    if (!key || !PLAN_FEATURES.some((f) => f.key === key)) continue;
+    const status = r.status === 'approved' || r.status === 'rejected' ? r.status : 'pending';
+    out.push({
+      id: String(r.id || newId('addon')),
+      featureKey: key,
+      featureLabel: String(r.featureLabel || PLAN_FEATURES.find((f) => f.key === key)?.label || key),
+      billingCycle: (r.billingCycle === 'yearly' ? 'yearly' : 'monthly') as BillingCycle,
+      amountMinor: Math.max(0, Math.round(Number(r.amountMinor || 0))),
+      paymentRef: r.paymentRef ? String(r.paymentRef) : null,
+      notes: r.notes ? String(r.notes) : null,
+      requestedAt: r.requestedAt ? String(r.requestedAt) : new Date().toISOString(),
+      requestedByName: r.requestedByName ? String(r.requestedByName) : null,
+      status,
+      decidedAt: r.decidedAt ? String(r.decidedAt) : null,
+      decidedByName: r.decidedByName ? String(r.decidedByName) : null,
+      rejectionReason: r.rejectionReason ? String(r.rejectionReason) : null,
+    });
+  }
+  return out;
+}
+
+export async function getDefaultFeaturePrices(db: DB): Promise<Record<FeatureKey, number>> {
+  if (defaultFeaturePricesCache && Date.now() - defaultFeaturePricesCache.ts < SUB_CACHE_TTL_MS) {
+    return { ...defaultFeaturePricesCache.prices };
+  }
+  await ensurePlatformFeaturePricesTable(db);
+  const rows = await db.query<{ featureKey?: string; feature_key?: string; monthlyPriceInr?: number; monthly_price_inr?: number }>(
+    'SELECT feature_key, monthly_price_inr FROM platform_feature_prices'
+  ).catch(() => []);
+
+  const merged: Record<FeatureKey, number> = { ...DEFAULT_FEATURE_ADDON_PRICE_INR };
+  for (const r of rows) {
+    const key = String(r.featureKey ?? r.feature_key ?? '') as FeatureKey;
+    const val = Number(r.monthlyPriceInr ?? r.monthly_price_inr);
+    if (key in merged && Number.isFinite(val) && val >= 0) {
+      merged[key] = Math.floor(val);
+    }
+  }
+  defaultFeaturePricesCache = { prices: merged, ts: Date.now() };
+  return { ...merged };
+}
+
+export async function updateDefaultFeaturePrices(
+  db: DB,
+  ctx: Ctx,
+  payload: { prices?: Partial<Record<FeatureKey, number>>; resetToSystemDefaults?: boolean }
+): Promise<Record<FeatureKey, number>> {
+  await ensurePlatformFeaturePricesTable(db);
+  const actorId = ctx.user?.id || null;
+
+  await db.tx(async (q) => {
+    if (payload.resetToSystemDefaults) {
+      await q.exec('DELETE FROM platform_feature_prices');
+    } else if (payload.prices && typeof payload.prices === 'object') {
+      for (const f of PLAN_FEATURES) {
+        const raw = (payload.prices as Record<string, unknown>)[f.key];
+        if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) continue;
+        const cleanVal = Math.floor(raw);
+        if (cleanVal === DEFAULT_FEATURE_ADDON_PRICE_INR[f.key]) {
+          await q.exec('DELETE FROM platform_feature_prices WHERE feature_key = ?', [f.key]);
+        } else {
+          await q.exec(
+            `INSERT INTO platform_feature_prices (feature_key, monthly_price_inr, updated_by, updated_at)
+             VALUES (?, ?, ?, now())
+             ON CONFLICT (feature_key) DO UPDATE
+               SET monthly_price_inr = EXCLUDED.monthly_price_inr,
+                   updated_by = EXCLUDED.updated_by,
+                   updated_at = now()`,
+            [f.key, cleanVal, actorId]
+          );
+        }
+      }
+    }
+
+    await audit(q, ctx, {
+      action: payload.resetToSystemDefaults ? 'subscription.default_feature_prices_reset' : 'subscription.default_feature_prices_updated',
+      entity: 'platform_feature_prices',
+      entityId: 'global',
+      tenantId: DEVELOPER_PLATFORM_TENANT_ID,
+      detail: payload.resetToSystemDefaults ? { resetToSystemDefaults: true } : { prices: payload.prices || {} },
+    });
+  });
+
+  defaultFeaturePricesCache = null;
+  invalidateSubscriptionCache();
+  return getDefaultFeaturePrices(db);
 }
 
 function mapPlanRow(row: any): SubscriptionPlan {
@@ -191,6 +314,8 @@ function computeSubscriptionInfo(row: any): TenantSubscriptionInfo {
   const planFeatures = normalizePlanFeatures(row.planFeatures ?? row.plan_features, planCode);
   const moduleOverrides = normalizeModuleOverrides(row.moduleOverrides ?? row.module_overrides);
   const limitOverrides = normalizeLimitOverrides(row.limitOverrides ?? row.limit_overrides);
+  const addonRequests = normalizeAddonRequests(row.addonRequests ?? row.addon_requests);
+  const pendingAddonRequests = addonRequests.filter((r) => r.status === 'pending');
   const limits = mergePlanLimits(baseLimits, limitOverrides);
   const planActive = row.planActive !== false && row.plan_active !== false;
   const rawStatus = String(row.status || 'new') as SubscriptionStatus;
@@ -284,6 +409,12 @@ function computeSubscriptionInfo(row: any): TenantSubscriptionInfo {
     planFeatures,
     moduleOverrides,
     limitOverrides,
+    featurePriceOverrides:
+      limitOverrides.featurePrices && Object.keys(limitOverrides.featurePrices).length > 0
+        ? limitOverrides.featurePrices
+        : undefined,
+    addonRequests,
+    pendingAddonRequests,
     effectiveFeatures,
     provisioningStatus: row.provisioningStatus ?? row.provisioning_status ?? null,
     databaseName: row.databaseName ?? row.database_name ?? null,
@@ -1258,6 +1389,237 @@ export async function requestCustomerPlanChange(
   return getTenantSubscription(db, targetTenantId, { skipCache: true, includeHistory: true });
 }
 
+export async function requestCustomerAddonFeature(
+  db: DB,
+  ctx: Ctx,
+  targetTenantId: string,
+  payload: {
+    featureKey: string;
+    billingCycle?: BillingCycle;
+    amountMinor?: number;
+    paymentRef?: string;
+    notes?: string;
+  }
+): Promise<TenantSubscriptionInfo> {
+  if (!targetTenantId || targetTenantId === DEVELOPER_PLATFORM_TENANT_ID) {
+    throw bad('Invalid target customer business', 'VALIDATION');
+  }
+
+  const featureMeta = PLAN_FEATURES.find((f) => f.key === payload.featureKey);
+  if (!featureMeta) {
+    throw bad('Unknown add-on feature requested', 'VALIDATION');
+  }
+
+  await ensureAddonRequestsColumn(db);
+  await ensureTenantSubscriptionRow(db, targetTenantId);
+  const current = await getTenantSubscription(db, targetTenantId, { skipCache: true });
+
+  const cycle: BillingCycle = payload.billingCycle === 'yearly' ? 'yearly' : 'monthly';
+  const amountMinor = Math.max(0, Math.round(Number(payload.amountMinor || 0)));
+  const actorId = ctx.user?.id || null;
+  const actorName = ctx.user?.name || 'Business Owner';
+  const noteText =
+    payload.notes?.trim() ||
+    `Add-on unlock requested for "${featureMeta.label}" (${cycle}); awaiting Developer verification.`;
+  const nowIso = new Date().toISOString();
+
+  await db.tx(async (q) => {
+    const subRow = await q.one<{ addonRequests?: unknown; addon_requests?: unknown }>(
+      'SELECT addon_requests FROM customer_subscriptions WHERE tenant_id = ? FOR UPDATE',
+      [targetTenantId]
+    );
+    const existingList = normalizeAddonRequests(subRow?.addonRequests ?? subRow?.addon_requests);
+    const existingPendingIdx = existingList.findIndex(
+      (r) => r.featureKey === featureMeta.key && r.status === 'pending'
+    );
+    const nextEntry: AddonFeatureRequest = {
+      id: existingPendingIdx >= 0 ? existingList[existingPendingIdx].id : newId('addon'),
+      featureKey: featureMeta.key,
+      featureLabel: featureMeta.label,
+      billingCycle: cycle,
+      amountMinor,
+      paymentRef: payload.paymentRef?.trim() || null,
+      notes: payload.notes?.trim() || null,
+      requestedAt: nowIso,
+      requestedByName: actorName,
+      status: 'pending',
+      decidedAt: null,
+      decidedByName: null,
+      rejectionReason: null,
+    };
+    const nextList =
+      existingPendingIdx >= 0
+        ? existingList.map((item, idx) => (idx === existingPendingIdx ? nextEntry : item))
+        : [nextEntry, ...existingList];
+
+    await q.exec(
+      `UPDATE customer_subscriptions
+       SET addon_requests = ?::jsonb,
+           updated_at = now()
+       WHERE tenant_id = ?`,
+      [JSON.stringify(nextList), targetTenantId]
+    );
+
+    await q.exec(
+      `INSERT INTO subscription_history
+        (id, subscription_id, tenant_id, customer_user_id, action, previous_plan_id, new_plan_id, previous_status, new_status, billing_cycle, amount_minor, payment_status, payment_ref, start_date, expiry_date, performed_by, performed_by_name, notes)
+       VALUES (?, ?, ?, ?, 'addon_requested', ?, ?, ?, ?, ?, ?, 'pending', ?, ?::timestamptz, ?::timestamptz, ?, ?, ?)`,
+      [
+        newId('subh'),
+        current.id,
+        targetTenantId,
+        current.customerUserId ?? null,
+        current.planId,
+        current.planId,
+        current.status,
+        current.status,
+        cycle,
+        amountMinor,
+        payload.paymentRef?.trim() || null,
+        current.startDate,
+        current.expiryDate,
+        actorId,
+        actorName,
+        noteText,
+      ]
+    );
+
+    await audit(q, ctx, {
+      action: 'subscription.addon_requested',
+      entity: 'customer_subscription',
+      entityId: current.id,
+      tenantId: targetTenantId,
+      detail: {
+        requestId: nextEntry.id,
+        featureKey: featureMeta.key,
+        featureLabel: featureMeta.label,
+        billingCycle: cycle,
+        amountMinor,
+        paymentRef: payload.paymentRef?.trim() || null,
+      },
+    });
+  });
+
+  invalidateSubscriptionCache(targetTenantId);
+  return getTenantSubscription(db, targetTenantId, { skipCache: true, includeHistory: true });
+}
+
+export async function decideCustomerAddonRequest(
+  db: DB,
+  ctx: Ctx,
+  targetTenantId: string,
+  requestId: string,
+  decision: 'approve' | 'reject',
+  rejectionReason?: string
+): Promise<{ subscription: TenantSubscriptionInfo; request: AddonFeatureRequest }> {
+  if (!targetTenantId || targetTenantId === DEVELOPER_PLATFORM_TENANT_ID) {
+    throw bad('Invalid target customer business', 'VALIDATION');
+  }
+  await ensureAddonRequestsColumn(db);
+  await ensureTenantSubscriptionRow(db, targetTenantId);
+  const current = await getTenantSubscription(db, targetTenantId, { skipCache: true });
+
+  const actorId = ctx.user?.id || null;
+  const actorName = ctx.user?.name || 'Developer Admin';
+  const nowIso = new Date().toISOString();
+  let decidedEntry: AddonFeatureRequest | null = null;
+
+  await db.tx(async (q) => {
+    const subRow = await q.one<{ addonRequests?: unknown; addon_requests?: unknown; moduleOverrides?: unknown; module_overrides?: unknown }>(
+      'SELECT addon_requests, module_overrides FROM customer_subscriptions WHERE tenant_id = ? FOR UPDATE',
+      [targetTenantId]
+    );
+    const list = normalizeAddonRequests(subRow?.addonRequests ?? subRow?.addon_requests);
+    const idx = list.findIndex((r) => r.id === requestId);
+    if (idx === -1) {
+      throw notFound('Add-on feature request');
+    }
+    const targetReq = list[idx];
+    if (targetReq.status !== 'pending') {
+      throw bad(`This add-on request has already been ${targetReq.status}.`, 'INVALID_STATE');
+    }
+
+    const updatedReq: AddonFeatureRequest = {
+      ...targetReq,
+      status: decision === 'approve' ? 'approved' : 'rejected',
+      decidedAt: nowIso,
+      decidedByName: actorName,
+      rejectionReason: decision === 'reject' ? (rejectionReason?.trim() || 'Rejected by Developer') : null,
+    };
+    decidedEntry = updatedReq;
+    const nextList = list.map((r, i) => (i === idx ? updatedReq : r));
+
+    const nextOverrides: Record<string, boolean | undefined> = { ...(current.moduleOverrides || {}) };
+    if (decision === 'approve') {
+      const planDefault = Boolean(current.planFeatures?.[targetReq.featureKey]);
+      if (planDefault) {
+        delete nextOverrides[targetReq.featureKey];
+      } else {
+        nextOverrides[targetReq.featureKey] = true;
+      }
+    }
+
+    await q.exec(
+      `UPDATE customer_subscriptions
+       SET addon_requests = ?::jsonb,
+           module_overrides = ?::jsonb,
+           updated_at = now()
+       WHERE tenant_id = ?`,
+      [JSON.stringify(nextList), JSON.stringify(nextOverrides), targetTenantId]
+    );
+
+    const actionLabel = decision === 'approve' ? 'addon_approved' : 'addon_rejected';
+    const noteText =
+      decision === 'approve'
+        ? `Approved & enabled add-on module "${targetReq.featureLabel}" (${targetReq.billingCycle}).`
+        : `Rejected add-on request for "${targetReq.featureLabel}"${updatedReq.rejectionReason ? `: ${updatedReq.rejectionReason}` : ''}.`;
+
+    await q.exec(
+      `INSERT INTO subscription_history
+        (id, subscription_id, tenant_id, customer_user_id, action, previous_plan_id, new_plan_id, previous_status, new_status, billing_cycle, amount_minor, payment_status, payment_ref, start_date, expiry_date, performed_by, performed_by_name, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz, ?, ?, ?)`,
+      [
+        newId('subh'),
+        current.id,
+        targetTenantId,
+        current.customerUserId ?? null,
+        actionLabel,
+        current.planId,
+        current.planId,
+        current.status,
+        current.status,
+        targetReq.billingCycle,
+        decision === 'approve' ? targetReq.amountMinor : 0,
+        decision === 'approve' ? 'paid' : 'failed',
+        targetReq.paymentRef || null,
+        current.startDate,
+        current.expiryDate,
+        actorId,
+        actorName,
+        noteText,
+      ]
+    );
+
+    await audit(q, ctx, {
+      action: `subscription.${actionLabel}`,
+      entity: 'customer_subscription',
+      entityId: current.id,
+      tenantId: targetTenantId,
+      detail: {
+        requestId,
+        featureKey: targetReq.featureKey,
+        featureLabel: targetReq.featureLabel,
+        decision,
+        rejectionReason: updatedReq.rejectionReason,
+      },
+    });
+  });
+
+  invalidateSubscriptionCache(targetTenantId);
+  const subscription = await getTenantSubscription(db, targetTenantId, { skipCache: true, includeHistory: true });
+  return { subscription, request: decidedEntry! };
+}
+
 /**
  * Updates customer-specific module overrides isolated strictly to targetTenantId.
  * Allows two customers on the same plan to have customized enabled/disabled modules.
@@ -1268,7 +1630,7 @@ export async function updateCustomerModuleOverrides(
   targetTenantId: string,
   payload: {
     moduleOverrides?: Partial<Record<FeatureKey, boolean | null>>;
-    limitOverrides?: Partial<Record<keyof PlanLimitOverrides, number | boolean | null>> | null;
+    limitOverrides?: PlanLimitOverrides | null;
     resetToPlanDefaults?: boolean;
     notes?: string;
   }
@@ -1318,6 +1680,12 @@ export async function updateCustomerModuleOverrides(
     }
     const clean = normalizeLimitOverrides(mergedRaw);
     for (const [k, val] of Object.entries(clean)) {
+      if (k === 'featurePrices') {
+        if (!val || Object.keys(val as Record<string, unknown>).length === 0) {
+          delete (clean as any)[k];
+        }
+        continue;
+      }
       if ((baseLimits as any)[k] === val) {
         delete (clean as any)[k];
       }

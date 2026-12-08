@@ -8,14 +8,12 @@ import {
   Download,
   MessageCircle,
   CreditCard,
-  History,
-  XCircle,
+  Trash2,
   RotateCcw,
   Plus,
   X,
   CheckCircle2,
   Clock,
-  ShieldAlert,
 } from 'lucide-react';
 import type {
   Shop,
@@ -29,7 +27,7 @@ import {
   fetchWholesaleInvoiceDetail,
   fetchWholesaleCustomers,
   recordWholesaleInvoicePayment,
-  voidWholesaleInvoice,
+  deleteWholesaleInvoice,
   createWholesaleInvoiceReturn,
   trackWholesaleInvoiceWhatsapp,
   downloadWholesaleInvoicePdf,
@@ -161,10 +159,9 @@ export const WholesaleInvoicesView: React.FC<WholesaleInvoicesViewProps> = ({
   const [payDate, setPayDate] = useState<string>(() => getKolkataYMD());
   const [paySubmitting, setPaySubmitting] = useState(false);
 
-  // Cancel / Void modal
-  const [voidModalInv, setVoidModalInv] = useState<WholesaleInvoiceRow | null>(null);
-  const [voidReason, setVoidReason] = useState<string>('');
-  const [voidSubmitting, setVoidSubmitting] = useState(false);
+  // Delete Wholesale Invoice modal
+  const [deleteModalInv, setDeleteModalInv] = useState<WholesaleInvoiceRow | null>(null);
+  const [deleteSubmitting, setDeleteSubmitting] = useState(false);
 
   // Return modal
   const [returnModalDetail, setReturnModalDetail] = useState<WholesaleInvoiceDetail | null>(null);
@@ -322,36 +319,28 @@ export const WholesaleInvoicesView: React.FC<WholesaleInvoicesViewProps> = ({
     }
   };
 
-  const openVoidModal = (inv: WholesaleInvoiceRow) => {
-    setVoidModalInv(inv);
-    setVoidReason('');
+  const openDeleteModal = (inv: WholesaleInvoiceRow) => {
+    setDeleteModalInv(inv);
   };
 
-  const handleConfirmVoid = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!voidModalInv) return;
-    const cleanReason = voidReason.trim();
-    if (cleanReason.length < 3) {
-      showToast('Please enter a mandatory reason (at least 3 characters) to cancel/void this invoice.', 'warning');
-      return;
-    }
-
-    setVoidSubmitting(true);
+  const handleConfirmDelete = async () => {
+    if (!deleteModalInv) return;
+    setDeleteSubmitting(true);
     try {
-      await voidWholesaleInvoice(voidModalInv.id, cleanReason);
-      showToast(`Wholesale invoice ${voidModalInv.number} has been voided and stock restored.`, 'success');
-      const voidedId = voidModalInv.id;
-      setVoidModalInv(null);
-      await loadInvoices();
-      if (detailModalInv?.invoice.id === voidedId) {
-        const refreshed = await fetchWholesaleInvoiceDetail(voidedId);
-        setDetailModalInv(refreshed);
+      await deleteWholesaleInvoice(deleteModalInv.id);
+      const deletedId = deleteModalInv.id;
+      const deletedNumber = deleteModalInv.number;
+      setDeleteModalInv(null);
+      if (detailModalInv?.invoice.id === deletedId) {
+        setDetailModalInv(null);
       }
+      showToast(`Wholesale invoice ${deletedNumber} deleted and stock restored.`, 'success');
+      await loadInvoices();
       if (onRefreshData) await onRefreshData();
     } catch (err: any) {
-      showToast(err?.message || 'Failed to void wholesale invoice', 'error');
+      showToast(err?.message || 'Failed to delete wholesale invoice', 'error');
     } finally {
-      setVoidSubmitting(false);
+      setDeleteSubmitting(false);
     }
   };
 
@@ -819,22 +808,6 @@ export const WholesaleInvoicesView: React.FC<WholesaleInvoicesViewProps> = ({
                           >
                             <Download size={14} />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => openWhatsappModal(inv)}
-                            title="Share via WhatsApp"
-                            style={actionBtnStyle('#16a34a')}
-                          >
-                            <MessageCircle size={14} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openInvoiceDetail(inv, 'payments')}
-                            title="View Payment History"
-                            style={actionBtnStyle('#0284c7')}
-                          >
-                            <History size={14} />
-                          </button>
                           {!isVoided && inv.balanceMinor > 0 && (
                             <button
                               type="button"
@@ -845,16 +818,15 @@ export const WholesaleInvoicesView: React.FC<WholesaleInvoicesViewProps> = ({
                               <CreditCard size={14} />
                             </button>
                           )}
-                          {!isVoided && (
-                            <button
-                              type="button"
-                              onClick={() => openVoidModal(inv)}
-                              title="Cancel / Void Invoice"
-                              style={{ ...actionBtnStyle('#dc2626'), background: '#fef2f2', borderColor: '#fecaca' }}
-                            >
-                              <XCircle size={14} />
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => openDeleteModal(inv)}
+                            title="Delete Wholesale Invoice"
+                            aria-label="Delete Wholesale Invoice"
+                            style={{ ...actionBtnStyle('#dc2626'), background: '#fef2f2', borderColor: '#fecaca' }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
                         </div>
                       </td>
                     </tr>
@@ -933,11 +905,9 @@ export const WholesaleInvoicesView: React.FC<WholesaleInvoicesViewProps> = ({
                     <RotateCcw size={14} /> Return
                   </button>
                 )}
-                {detailModalInv.invoice.status === 'posted' && (
-                  <button type="button" className="btn btn-secondary" onClick={() => openVoidModal(detailModalInv.invoice)} style={{ padding: '0.4rem 0.75rem', fontSize: '0.78rem', display: 'inline-flex', alignItems: 'center', gap: '4px', color: '#dc2626', borderColor: '#fecaca' }}>
-                    <XCircle size={14} /> Void
-                  </button>
-                )}
+                <button type="button" className="btn btn-secondary" onClick={() => openDeleteModal(detailModalInv.invoice)} style={{ padding: '0.4rem 0.75rem', fontSize: '0.78rem', display: 'inline-flex', alignItems: 'center', gap: '4px', color: '#dc2626', borderColor: '#fecaca', background: '#fef2f2' }}>
+                  <Trash2 size={14} /> Delete
+                </button>
                 <button type="button" className="btn btn-secondary" onClick={() => setDetailModalInv(null)} style={{ padding: '0.4rem 0.65rem' }}>
                   <X size={15} />
                 </button>
@@ -1292,51 +1262,44 @@ export const WholesaleInvoicesView: React.FC<WholesaleInvoicesViewProps> = ({
         </div>
       )}
 
-      {/* CANCEL / VOID MODAL */}
-      {voidModalInv && (
-        <div className="modal-backdrop" onClick={() => !voidSubmitting && setVoidModalInv(null)} style={{ zIndex: 1350 }}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '470px', width: '95%' }}>
+      {/* DELETE WHOLESALE INVOICE MODAL */}
+      {deleteModalInv && (
+        <div className="modal-backdrop" onClick={() => !deleteSubmitting && setDeleteModalInv(null)} style={{ zIndex: 1350 }}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '450px', width: '95%' }}>
             <div className="modal-header">
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#dc2626' }}>
-                <ShieldAlert size={20} />
-                <h3 style={{ margin: 0 }}>Cancel / Void Wholesale Invoice</h3>
+                <Trash2 size={19} />
+                <h3 style={{ margin: 0 }}>Delete Wholesale Invoice</h3>
               </div>
-              <button type="button" onClick={() => setVoidModalInv(null)} style={{ background: 'none', border: 'none', cursor: 'pointer' }}>
+              <button type="button" onClick={() => !deleteSubmitting && setDeleteModalInv(null)} style={{ background: 'none', border: 'none', cursor: 'pointer' }}>
                 <X size={18} />
               </button>
             </div>
-            <form onSubmit={handleConfirmVoid} className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-              <div style={{ padding: '0.8rem 0.95rem', borderRadius: '10px', background: '#fef2f2', border: '1px solid #fecaca', fontSize: '0.82rem', color: '#991b1b', lineHeight: 1.45 }}>
-                Voiding <strong>{voidModalInv.number}</strong> ({formatINR(voidModalInv.totalMinor)}) for <strong>{voidModalInv.customerName}</strong> will automatically:
-                <ul style={{ margin: '0.35rem 0 0 1.1rem', padding: 0 }}>
-                  <li>Restore all billed quantities back into shared inventory</li>
-                  <li>Clear outstanding balance &amp; reverse linked wholesale payment receipts</li>
-                  <li>Record this cancellation permanently in audit history</li>
+            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+              <div style={{ padding: '0.85rem 1rem', borderRadius: '10px', background: '#fef2f2', border: '1px solid #fecaca', fontSize: '0.84rem', color: '#991b1b', lineHeight: 1.5 }}>
+                Are you sure you want to delete <strong>{deleteModalInv.number}</strong> ({formatINR(deleteModalInv.totalMinor)}) for <strong>{deleteModalInv.customerName}</strong>?
+                <ul style={{ margin: '0.45rem 0 0 1.15rem', padding: 0 }}>
+                  <li>Removes this invoice and its linked payment records</li>
+                  <li>Restores billed quantities back into inventory</li>
+                  <li>This action cannot be undone</li>
                 </ul>
               </div>
 
-              <div>
-                <label className="form-label">Mandatory Reason for Cancellation / Void *</label>
-                <textarea
-                  className="form-input"
-                  rows={3}
-                  required
-                  minLength={3}
-                  value={voidReason}
-                  onChange={(e) => setVoidReason(e.target.value)}
-                  placeholder="Enter exact reason (e.g. Buyer cancelled order, wrong GSTIN billed...)"
-                />
-              </div>
-
-              <div className="modal-footer" style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setVoidModalInv(null)} disabled={voidSubmitting}>
-                  Keep Invoice
+              <div className="modal-footer" style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.55rem' }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setDeleteModalInv(null)} disabled={deleteSubmitting}>
+                  Cancel
                 </button>
-                <button type="submit" className="btn btn-primary" disabled={voidSubmitting} style={{ background: '#dc2626', borderColor: '#dc2626' }}>
-                  {voidSubmitting ? 'Voiding...' : 'Confirm Void Invoice'}
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handleConfirmDelete}
+                  disabled={deleteSubmitting}
+                  style={{ background: '#dc2626', borderColor: '#dc2626' }}
+                >
+                  {deleteSubmitting ? 'Deleting...' : 'Delete Invoice'}
                 </button>
               </div>
-            </form>
+            </div>
           </div>
         </div>
       )}
