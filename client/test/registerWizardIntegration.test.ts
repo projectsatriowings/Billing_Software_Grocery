@@ -57,6 +57,10 @@ test('RegisterWizard.tsx uses reusable RazorpayCheckout without inline SDK loadi
   assert.ok(src.includes('proStoreOption: selectedPlan === \'PRO\' ? proStoreOption : undefined'), 'Must pass proStoreOption only for PRO');
   assert.ok(src.includes('if (isSubmitting) return;'), 'Must prevent duplicate registration submissions');
   assert.ok(src.includes('if (registeredAuth) {'), 'Must not re-register when registeredAuth already exists');
+  assert.equal(src.includes('249900'), false, 'Stale PRO fallback price 249900 must be removed');
+  assert.equal(src.includes('499900'), false, 'Stale PREMIUM fallback price 499900 must be removed');
+  assert.ok(src.includes('Retry Loading Plans'), 'Must provide retry action when live pricing fails');
+  assert.ok(src.includes('plansLoading || Boolean(plansError) || planCatalog.length === 0'), 'Must disable paid registration when pricing is unavailable');
 });
 
 test('1 & 16. Free trial registration does not create a payment order and enters app immediately', async () => {

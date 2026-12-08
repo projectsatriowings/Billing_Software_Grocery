@@ -515,6 +515,9 @@ function createInMemoryBillingDb() {
   const q: Queryable = {
     async query<T = any>(sql: string, params: unknown[] = []): Promise<T[]> {
       const s = sql.replace(/\s+/g, ' ').trim();
+      if (s.includes('FROM tenants WHERE id <>')) {
+        return Array.from(tenants.values()).filter((t) => t.id !== 't_developer_platform') as T[];
+      }
       if (s.includes('FROM subscription_plans') && s.includes('ORDER BY')) {
         return Array.from(plans.values()) as T[];
       }
@@ -607,6 +610,10 @@ function createInMemoryBillingDb() {
       if (s.includes('FROM customer_subscriptions WHERE tenant_id = ?')) {
         const sub = subscriptions.get(String(params[0]));
         return sub ? ({ ...sub } as T) : undefined;
+      }
+      if (s.includes('FROM tenants WHERE id = ?')) {
+        const t = tenants.get(String(params[0]));
+        return t ? ({ ...t } as T) : undefined;
       }
       if (s.includes('FROM subscription_history WHERE tenant_id = ? AND action = \'payment_verified\'')) {
         return history.find((h) => h.tenantId === params[0] && h.action === 'payment_verified' && h.paymentRef === params[1]) as T | undefined;
@@ -957,6 +964,83 @@ test('Phase 1 Razorpay unit & HTTP contract suite (no local Postgres required)',
       assert.equal(statusRes.body.status, 'failed');
       assert.equal(statusRes.body.failureReason, 'Card declined');
       assert.equal(subscriptions.get('t_u2').status, 'trial');
+    });
+
+    await t.test('Phase 6.1: runtime HTTP role authorization across owner, manager, cashier, accountant, counter, and developer', async () => {
+      const nonOwnerRoles = ['manager', 'cashier', 'accountant', 'counter'] as const;
+      const roleTokens: Record<string, string> = {};
+      for (const r of nonOwnerRoles) {
+        const uid = `u_${r}_1`;
+        users.set(uid, {
+          id: uid,
+          tenantId: 't_u1',
+          role: r,
+          name: `Test ${r}`,
+          email: `${r}@example.com`,
+          active: true,
+          passwordHash: pwHash,
+          mustChangePassword: false,
+        });
+        roleTokens[r] = signToken({ sub: uid, tid: 't_u1', ph: stamp, role: r as any }, secret, 3600);
+      }
+
+      // Developer platform user
+      tenants.set('t_developer_platform', { id: 't_developer_platform', name: 'Developer Platform' });
+      users.set('u_dev_1', {
+        id: 'u_dev_1',
+        tenantId: 't_developer_platform',
+        role: 'developer',
+        name: 'Platform Dev',
+        email: 'dev@atriowings.in',
+        active: true,
+        passwordHash: pwHash,
+        mustChangePassword: false,
+      });
+      const devToken = signToken({ sub: 'u_dev_1', tid: 't_developer_platform', ph: stamp, role: 'developer' }, secret, 3600);
+
+      // 1. Unauthenticated requests rejected (401)
+      assert.equal((await callUnit('GET', '/api/subscription/me')).status, 401);
+      assert.equal((await callUnit('POST', '/api/billing/subscription/create-order', { planCode: 'STANDARD', billingCycle: 'monthly' })).status, 401);
+      assert.equal((await callUnit('POST', '/api/billing/subscription/verify-payment', {})).status, 401);
+      assert.equal((await callUnit('POST', '/api/billing/subscription/retry-provisioning', {})).status, 401);
+      assert.equal((await callUnit('POST', '/api/subscription/me/renew', { planCode: 'STANDARD' })).status, 401);
+
+      // 2. Owner can access own subscription & create order
+      const ownerSub = await callUnit('GET', '/api/subscription/me', undefined, token1);
+      assert.equal(ownerSub.status, 200);
+      const ownerOrd = await callUnit('POST', '/api/billing/subscription/create-order', { planCode: 'STANDARD', billingCycle: 'monthly' }, token1);
+      assert.equal(ownerOrd.status, 200);
+
+      // 3. Cross-tenant owner cannot read or verify t_u1's order (404)
+      assert.equal((await callUnit('GET', `/api/billing/subscription/order/${ownerOrd.body.orderId}`, undefined, token2)).status, 404);
+      assert.equal((await callUnit('POST', '/api/billing/subscription/verify-payment', {
+        orderId: ownerOrd.body.orderId,
+        razorpay_order_id: ownerOrd.body.gatewayOrderId,
+        razorpay_payment_id: 'pay_cross',
+        razorpay_signature: signCheckout(ownerOrd.body.gatewayOrderId, 'pay_cross'),
+      }, token2)).status, 404);
+
+      // 4. Non-owner roles (manager, cashier, accountant, counter) receive 403 on all owner-only billing/renewal endpoints
+      for (const r of nonOwnerRoles) {
+        const tok = roleTokens[r];
+        assert.equal((await callUnit('POST', '/api/billing/subscription/create-order', { planCode: 'STANDARD', billingCycle: 'monthly' }, tok)).status, 403, `${r} must get 403 on create-order`);
+        assert.equal((await callUnit('POST', '/api/billing/subscription/verify-payment', {
+          orderId: ownerOrd.body.orderId,
+          razorpay_order_id: ownerOrd.body.gatewayOrderId,
+          razorpay_payment_id: 'pay_x',
+          razorpay_signature: 'sig_x',
+        }, tok)).status, 403, `${r} must get 403 on verify-payment`);
+        assert.equal((await callUnit('GET', `/api/billing/subscription/order/${ownerOrd.body.orderId}`, undefined, tok)).status, 403, `${r} must get 403 on order status`);
+        assert.equal((await callUnit('POST', '/api/billing/subscription/retry-provisioning', {}, tok)).status, 403, `${r} must get 403 on retry-provisioning`);
+        assert.equal((await callUnit('POST', '/api/subscription/me/renew', { planCode: 'STANDARD' }, tok)).status, 403, `${r} must get 403 on me/renew`);
+      }
+
+      // 5. Developer can access admin routes, while owner/manager receive 403
+      assert.equal((await callUnit('GET', '/api/admin/plans', undefined, devToken)).status, 200);
+      assert.equal((await callUnit('GET', '/api/admin/tenants', undefined, devToken)).status, 200);
+      assert.equal((await callUnit('GET', '/api/admin/plans', undefined, token1)).status, 403);
+      assert.equal((await callUnit('GET', '/api/admin/tenants', undefined, token1)).status, 403);
+      assert.equal((await callUnit('GET', '/api/admin/plans', undefined, roleTokens.manager)).status, 403);
     });
   } finally {
     globalThis.fetch = savedFetch;

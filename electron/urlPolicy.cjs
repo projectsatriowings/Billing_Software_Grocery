@@ -168,6 +168,64 @@ function sanitizeOfflineDisplayParams(rawUrl, rawError, fallbackUrl = 'https://r
   return { url: safeUrl, error: safeError, fallback: fallbackUrl };
 }
 
+function isAllowedDevCertificateUrl(rawUrl, isDev) {
+  if (isDev !== true) return false;
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (hasUrlCredentials(parsed)) return false;
+  const host = parsed.hostname.toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host.startsWith('192.168.') || host.startsWith('10.');
+}
+
+function validateSaveServerUrl(rawUrl, opts = {}) {
+  if (!rawUrl || typeof rawUrl !== 'string') {
+    return { valid: false, reason: 'empty_url' };
+  }
+  const isDev = Boolean(opts.isDev);
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { valid: false, reason: 'invalid_url' };
+  }
+  if (hasUrlCredentials(parsed)) {
+    return { valid: false, reason: 'credentials_rejected' };
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto !== 'https:' && proto !== 'http:') {
+    return { valid: false, reason: `blocked_protocol:${proto}` };
+  }
+  if (TRUSTED_PRODUCTION_ORIGINS.has(parsed.origin)) {
+    return { valid: true, normalizedUrl: `${parsed.origin}/` };
+  }
+  if (isDev && proto === 'http:') {
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1' || host.startsWith('192.168.') || host.startsWith('10.')) {
+      return { valid: true, normalizedUrl: `${parsed.origin}/` };
+    }
+  }
+  return { valid: false, reason: isDev ? 'untrusted_dev_origin' : 'untrusted_production_origin' };
+}
+
+function isAuthorizedOfflineOrAppSenderUrl(frameUrl, opts = {}) {
+  if (!frameUrl || typeof frameUrl !== 'string') return false;
+  if (isTrustedAppUrl(frameUrl, opts)) return true;
+  try {
+    const parsed = new URL(frameUrl);
+    if (parsed.protocol === 'file:' && parsed.pathname.toLowerCase().endsWith('/offline.html')) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 module.exports = {
   KNOWN_RAZORPAY_HOSTS,
   TRUSTED_PRODUCTION_ORIGINS,
@@ -177,4 +235,7 @@ module.exports = {
   classifyPopupUrl,
   isAllowedPaymentWindowUrl,
   sanitizeOfflineDisplayParams,
+  isAllowedDevCertificateUrl,
+  validateSaveServerUrl,
+  isAuthorizedOfflineOrAppSenderUrl,
 };
