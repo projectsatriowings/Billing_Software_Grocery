@@ -363,17 +363,19 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                 <div style={{ fontSize: '0.83rem', marginTop: '2px' }}>
                   Selected Plan: <strong>{mySub.planName}</strong>. Paid modules unlock automatically once your payment is verified and your workspace is ready.
                 </div>
-                {mySub.effectiveStatus === 'provisioning_failed' && isSuperAdmin && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={handleRetryProvisioning}
-                    disabled={retryingProvisioning}
-                    style={{ marginTop: '0.6rem', padding: '0.45rem 0.9rem', fontSize: '0.8rem', fontWeight: 700 }}
-                  >
-                    {retryingProvisioning ? 'Retrying Workspace Setup...' : 'Retry Workspace Setup (No Extra Charge)'}
-                  </button>
-                )}
+                {mySub.paymentStatus === 'paid' &&
+                  ['payment_verified', 'provisioning', 'provisioning_failed'].includes(mySub.effectiveStatus) &&
+                  isSuperAdmin && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={handleRetryProvisioning}
+                      disabled={retryingProvisioning}
+                      style={{ marginTop: '0.6rem', padding: '0.45rem 0.9rem', fontSize: '0.8rem', fontWeight: 700 }}
+                    >
+                      {retryingProvisioning ? 'Retrying Workspace Setup...' : 'Retry Workspace Setup (No Extra Charge)'}
+                    </button>
+                  )}
               </div>
             </div>
           )}
@@ -929,8 +931,19 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                         </div>
 
                         {isAlreadyPaidProvisioningIssue ? (
-                          <div style={{ fontSize: '0.84rem', color: '#92400e', fontWeight: 600 }}>
-                            Your payment is already verified. Please use &ldquo;Retry Workspace Setup&rdquo; above—no additional payment is needed.
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+                            <div style={{ fontSize: '0.84rem', color: '#92400e', fontWeight: 600 }}>
+                              Your payment is already verified. Complete workspace setup below—no additional payment is needed.
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              onClick={handleRetryProvisioning}
+                              disabled={retryingProvisioning}
+                              style={{ alignSelf: 'flex-start', padding: '0.5rem 1rem', fontSize: '0.82rem', fontWeight: 700 }}
+                            >
+                              {retryingProvisioning ? 'Setting Up Workspace...' : 'Retry Workspace Setup (No Extra Charge)'}
+                            </button>
                           </div>
                         ) : (
                           <RazorpayCheckout
@@ -1280,8 +1293,21 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                     {plansLoadError || 'Live plan pricing is unavailable. Please close and retry loading plans.'}
                   </div>
                 ) : isAlreadyPaidProvIssue ? (
-                  <div style={{ fontSize: '0.84rem', color: '#92400e', fontWeight: 600 }}>
-                    Your payment is already verified. Please use &ldquo;Retry Workspace Setup&rdquo; on the main subscription banner—no additional payment is needed.
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                    <div style={{ fontSize: '0.84rem', color: '#92400e', fontWeight: 600 }}>
+                      Your payment is already verified and workspace setup is pending. Click below to finish workspace setup—no additional payment is needed.
+                    </div>
+                    <button
+                      type="button"
+                      className="sub-btn-plum"
+                      onClick={async () => {
+                        await handleRetryProvisioning();
+                        setPlanModalOpen(false);
+                      }}
+                      disabled={retryingProvisioning}
+                    >
+                      {retryingProvisioning ? 'Setting Up Workspace...' : 'Complete Workspace Setup (No Extra Charge)'}
+                    </button>
                   </div>
                 ) : (
                   <RazorpayCheckout
