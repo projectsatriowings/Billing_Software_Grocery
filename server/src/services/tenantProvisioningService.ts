@@ -17,7 +17,7 @@ export interface ProvisionTenantResult {
   tenantId: string;
   databaseName: string;
   databaseHost: string | null;
-  provisioningStatus: 'active' | 'provisioning_failed';
+  provisioningStatus: 'active' | 'legacy_shared' | 'provisioning_failed';
   alreadyProvisioned?: boolean;
   error?: string;
 }
@@ -104,20 +104,71 @@ async function executeProvision(
   let dbHost = existingDbHost;
   let plainUrl = decryptTenantDbUrl(existingEncUrl);
 
-  // Pre-flight check: do not overwrite subscription status if Neon API credentials are not configured yet
+  // Pre-flight check: if Neon API is not configured, verify shared/master DB readiness instead of locking out paid customers
   if (!plainUrl && !isNeonProvisioningConfigured()) {
-    const safeErr = 'Neon provisioning credentials (NEON_API_KEY) are not configured in .env.';
-    await logProvisionStep(masterDb, tenantId, 'provisioning_failed', 'missing_neon_credentials', {
+    const ownerRow = await masterDb.one<any>(
+      "SELECT id FROM users WHERE tenant_id = ? AND role = 'owner' AND active = TRUE LIMIT 1",
+      [tenantId]
+    );
+    const migrationRow = await masterDb.one<any>(
+      'SELECT max(version) AS max_ver FROM schema_migrations'
+    ).catch(() => null);
+
+    const payStatus = String(tenant.paymentStatus ?? tenant.payment_status ?? 'pending');
+    const sharedReady = Boolean(ownerRow && migrationRow && (payStatus === 'paid' || payStatus === 'waived' || payStatus === 'trial'));
+
+    if (!sharedReady) {
+      const safeErr = 'Neon provisioning credentials (NEON_API_KEY) are not configured in .env and shared workspace is not ready.';
+      await logProvisionStep(masterDb, tenantId, 'provisioning_failed', 'missing_neon_credentials', {
+        databaseName: dbName,
+        databaseHost: dbHost,
+        errorMessage: safeErr,
+      });
+      return {
+        tenantId,
+        databaseName: dbName || '',
+        databaseHost: dbHost,
+        provisioningStatus: 'provisioning_failed',
+        error: safeErr,
+      };
+    }
+
+    const targetSubStatus = payStatus === 'trial' ? 'trial' : 'active';
+    await masterDb.tx(async (q) => {
+      await q.exec(
+        `UPDATE tenants
+         SET provisioning_status = 'legacy_shared',
+             provisioning_error = NULL,
+             subscription_status = ?,
+             pending_admin_password_hash = NULL,
+             updated_at = now()
+         WHERE id = ?`,
+        [targetSubStatus, tenantId]
+      );
+      await q.exec(
+        `UPDATE customer_subscriptions
+         SET status = ?,
+             activated_by = COALESCE(activated_by, ?),
+             activated_by_name = COALESCE(activated_by_name, ?),
+             activated_at = COALESCE(activated_at, now()),
+             updated_at = now()
+         WHERE tenant_id = ?`,
+        [targetSubStatus, opts?.actorId || null, opts?.actorName || 'Shared Workspace Verifier', tenantId]
+      );
+    });
+
+    await logProvisionStep(masterDb, tenantId, 'legacy_shared', 'shared_db_verified', {
       databaseName: dbName,
       databaseHost: dbHost,
-      errorMessage: safeErr,
     });
+    invalidateTenantPoolCache(tenantId);
+    invalidateSubscriptionCache(tenantId);
+
     return {
       tenantId,
-      databaseName: dbName || '',
+      databaseName: dbName || 'shared',
       databaseHost: dbHost,
-      provisioningStatus: 'provisioning_failed',
-      error: safeErr,
+      provisioningStatus: 'legacy_shared',
     };
   }
 

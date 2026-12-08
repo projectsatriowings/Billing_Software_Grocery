@@ -2972,6 +2972,14 @@ export const MIGRATIONS: Migration[] = [
       `ALTER TABLE customer_subscriptions ADD COLUMN IF NOT EXISTS addon_requests JSONB NOT NULL DEFAULT '[]'::jsonb`,
     ],
   },
+  {
+    version: 96,
+    statements: [
+      `ALTER TABLE platform_payment_orders ADD COLUMN IF NOT EXISTS pro_store_option INTEGER`,
+      `ALTER TABLE platform_payment_orders ADD COLUMN IF NOT EXISTS failure_reason TEXT`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_orders_gw_order_uq ON platform_payment_orders (gateway_order_id) WHERE gateway_order_id IS NOT NULL`,
+    ],
+  },
 ];
 
 /**

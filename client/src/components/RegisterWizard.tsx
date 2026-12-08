@@ -19,15 +19,14 @@ import {
 import { STATES } from '../../../shared/states';
 import {
   api,
-  createSubscriptionPaymentOrder,
   renewMySubscription,
   setToken,
-  verifySubscriptionPayment,
   type BillingCycle,
   type Shop,
   type SubscriptionPlan,
   type User,
 } from '../api';
+import { RazorpayCheckout } from './payment/RazorpayCheckout.tsx';
 import './auth/registerWizard.css';
 
 interface RegisterWizardProps {
@@ -39,19 +38,6 @@ interface RegisterWizardProps {
 
 const fmtINR = (minor: number = 0) =>
   '₹' + (Number(minor || 0) / 100).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
-
-function loadRazorpayCheckoutScript(): Promise<boolean> {
-  if (typeof window === 'undefined') return Promise.resolve(false);
-  if ((window as any).Razorpay) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    const script = document.createElement('script');
-    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-    script.async = true;
-    script.onload = () => resolve(true);
-    script.onerror = () => resolve(false);
-    document.body.appendChild(script);
-  });
-}
 
 export const RegisterWizard: React.FC<RegisterWizardProps> = ({
   initialBusinessType = 'retail',
@@ -88,15 +74,6 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
 
   // Payment Step State (when startTrial === false)
   const [registeredAuth, setRegisteredAuth] = useState<{ token: string; user: User; shop: Shop } | null>(null);
-  const [paymentOrder, setPaymentOrder] = useState<{
-    orderId: string;
-    gatewayOrderId: string | null;
-    gateway: string;
-    keyId: string | null;
-    amountMinor: number;
-    planCode: string;
-    billingCycle: BillingCycle;
-  } | null>(null);
   const [manualPaymentRef, setManualPaymentRef] = useState('');
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
 
@@ -159,6 +136,11 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
   const handleSubmitDetails = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    if (isSubmitting) return;
+    if (registeredAuth) {
+      setStep('payment');
+      return;
+    }
 
     if (!businessName.trim()) {
       setError('Business / Shop Name is required.');
@@ -221,102 +203,14 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
         return;
       }
 
-      // Trial unchecked: store auth, create payment order, and move to payment step
+      // Trial unchecked: store auth and move to payment step (order is created securely by RazorpayCheckout)
       setToken(res.token);
       setRegisteredAuth(res);
-
-      try {
-        const ord = await createSubscriptionPaymentOrder({
-          planCode: chosenPlan,
-          billingCycle,
-        });
-        setPaymentOrder({
-          orderId: ord.orderId,
-          gatewayOrderId: ord.gatewayOrderId,
-          gateway: ord.gateway,
-          keyId: ord.keyId,
-          amountMinor: ord.amountMinor,
-          planCode: ord.planCode,
-          billingCycle: ord.billingCycle,
-        });
-      } catch {
-        const planMeta = planCatalog.find((p) => p.code === chosenPlan);
-        const fallbackAmt = billingCycle === 'yearly' ? (planMeta?.yearlyMinor ?? 999000) : (planMeta?.monthlyMinor ?? 99900);
-        setPaymentOrder({
-          orderId: `ORD-${Date.now()}`,
-          gatewayOrderId: null,
-          gateway: 'manual',
-          keyId: null,
-          amountMinor: fallbackAmt,
-          planCode: chosenPlan,
-          billingCycle,
-        });
-      }
-
       setStep('payment');
     } catch (err: any) {
       setError(err.message || 'Registration failed. Please check your details.');
     } finally {
       setIsSubmitting(false);
-    }
-  };
-
-  const handleRazorpayCheckout = async () => {
-    if (!registeredAuth || !paymentOrder || !paymentOrder.keyId || !paymentOrder.gatewayOrderId) return;
-    setError('');
-    setIsProcessingPayment(true);
-    try {
-      const loaded = await loadRazorpayCheckoutScript();
-      if (!loaded || !(window as any).Razorpay) {
-        setError('Unable to load Razorpay checkout. Please submit your UPI/Transaction Reference below.');
-        setIsProcessingPayment(false);
-        return;
-      }
-
-      const rzp = new (window as any).Razorpay({
-        key: paymentOrder.keyId,
-        amount: paymentOrder.amountMinor,
-        currency: 'INR',
-        name: 'A2Z Billing',
-        description: `${paymentOrder.planCode} Plan (${paymentOrder.billingCycle})`,
-        order_id: paymentOrder.gatewayOrderId,
-        prefill: {
-          name: ownerName.trim(),
-          email: ownerEmail.trim().toLowerCase(),
-          contact: ownerPhone.replace(/\D/g, ''),
-        },
-        handler: async (response: {
-          razorpay_order_id: string;
-          razorpay_payment_id: string;
-          razorpay_signature: string;
-        }) => {
-          try {
-            const verified = await verifySubscriptionPayment({
-              orderId: paymentOrder.orderId,
-              razorpay_order_id: response.razorpay_order_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_signature: response.razorpay_signature,
-            });
-            completeRegistrationIntoApp({
-              ...registeredAuth,
-              subscription: verified.subscription,
-            } as any);
-          } catch (err: any) {
-            setError(err?.message || 'Payment verification failed. Contact support with your payment ID.');
-          } finally {
-            setIsProcessingPayment(false);
-          }
-        },
-        modal: {
-          ondismiss: () => {
-            setIsProcessingPayment(false);
-          },
-        },
-      });
-      rzp.open();
-    } catch (err: any) {
-      setError(err?.message || 'Could not launch payment checkout.');
-      setIsProcessingPayment(false);
     }
   };
 
@@ -332,11 +226,11 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
     setIsProcessingPayment(true);
     try {
       const res = await renewMySubscription({
-        planCode: paymentOrder?.planCode || (selectedPlan as string) || 'STANDARD',
-        proStoreOption: (paymentOrder?.planCode || selectedPlan) === 'PRO' ? proStoreOption : undefined,
+        planCode: (selectedPlan as string) || 'STANDARD',
+        proStoreOption: selectedPlan === 'PRO' ? proStoreOption : undefined,
         billingCycle,
         paymentRef: manualPaymentRef.trim(),
-        notes: `Submitted during registration (${paymentOrder?.orderId || 'manual'})`,
+        notes: 'Submitted during registration (manual reference)',
       });
       completeRegistrationIntoApp({
         ...registeredAuth,
@@ -349,10 +243,9 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
     }
   };
 
-  const selectedPlanObj = planCatalog.find((p) => p.code === (paymentOrder?.planCode || selectedPlan));
+  const selectedPlanObj = planCatalog.find((p) => p.code === selectedPlan);
   const payableAmountMinor =
-    paymentOrder?.amountMinor ??
-    (billingCycle === 'yearly' ? selectedPlanObj?.yearlyMinor ?? 0 : selectedPlanObj?.monthlyMinor ?? 0);
+    billingCycle === 'yearly' ? selectedPlanObj?.yearlyMinor ?? 0 : selectedPlanObj?.monthlyMinor ?? 0;
 
   return (
     <div className="plum-reg-page">
@@ -776,41 +669,51 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
                   </div>
                 </div>
 
-                {paymentOrder?.gateway === 'razorpay' && paymentOrder.keyId && paymentOrder.gatewayOrderId && (
-                  <div className="plum-reg-module-card" style={{ gap: '0.75rem' }}>
-                    <h4 className="plum-reg-module-head">
-                      <CreditCard size={17} strokeWidth={2.2} />
-                      <span>Instant Online Payment (Razorpay / UPI / Card)</span>
-                    </h4>
-                    <p style={{ margin: 0, fontSize: '0.84rem', color: '#524253' }}>
-                      Pay instantly to auto-activate your subscription and unlock all plan modules right away.
-                    </p>
-                    <div>
-                      <button
-                        type="button"
-                        onClick={handleRazorpayCheckout}
-                        disabled={isProcessingPayment}
-                        className="plum-reg-submit-btn"
-                      >
-                        <span>
-                          {isProcessingPayment
-                            ? 'Processing Payment...'
-                            : `Pay ${fmtINR(payableAmountMinor)} Now`}
-                        </span>
-                        <ArrowRight size={16} strokeWidth={2.3} />
-                      </button>
-                    </div>
-                  </div>
-                )}
+                <div className="plum-reg-module-card" style={{ gap: '0.75rem' }}>
+                  <h4 className="plum-reg-module-head">
+                    <CreditCard size={17} strokeWidth={2.2} />
+                    <span>Instant Online Payment (Razorpay / UPI / Card)</span>
+                  </h4>
+                  <p style={{ margin: 0, fontSize: '0.84rem', color: '#524253' }}>
+                    Pay instantly to auto-activate your subscription and unlock all plan modules right away.
+                  </p>
+                  <RazorpayCheckout
+                    paymentDetails={{
+                      planCode: (selectedPlan as 'STANDARD' | 'PRO' | 'PREMIUM') || 'STANDARD',
+                      billingCycle,
+                      proStoreOption: selectedPlan === 'PRO' ? proStoreOption : undefined,
+                      businessName: registeredAuth.shop.name,
+                      description: `${selectedPlanObj?.title || selectedPlan} Plan (${billingCycle})`,
+                      prefill: {
+                        name: ownerName.trim(),
+                        email: ownerEmail.trim().toLowerCase(),
+                        contact: ownerPhone.replace(/\D/g, ''),
+                      },
+                    }}
+                    buttonLabel={`Pay ${fmtINR(payableAmountMinor)} Now`}
+                    disabled={isProcessingPayment}
+                    onSuccess={(result) => {
+                      completeRegistrationIntoApp({
+                        ...registeredAuth,
+                        subscription: result.subscription,
+                      } as any);
+                    }}
+                    onPending={() => {
+                      // Keep user on payment step; RazorpayCheckout shows status-check / retry-setup controls
+                    }}
+                    onFailure={() => {
+                      // Keep user on payment step with registration data intact
+                    }}
+                    onCancel={() => {
+                      // Keep user on payment step with registration data intact
+                    }}
+                  />
+                </div>
 
                 <form onSubmit={handleSubmitManualPayment} className="plum-reg-module-card" style={{ gap: '0.85rem' }}>
                   <h4 className="plum-reg-module-head">
                     <ShieldCheck size={17} strokeWidth={2.2} />
-                    <span>
-                      {paymentOrder?.gateway === 'razorpay'
-                        ? 'Or Submit UPI / Bank Transfer Reference'
-                        : 'Submit UPI / Bank Transfer Payment Reference'}
-                    </span>
+                    <span>Or Submit UPI / Bank Transfer Reference</span>
                   </h4>
                   <div className="plum-reg-field">
                     <label className="plum-reg-label">UPI / Transaction Reference Number *</label>
@@ -823,7 +726,7 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
                       onChange={(e) => setManualPaymentRef(e.target.value)}
                     />
                     <span className="plum-reg-hint">
-                      Order ID: {paymentOrder?.orderId || 'Pending'} — Your plan activates as soon as payment is verified.
+                      Your plan activates as soon as payment is verified.
                     </span>
                   </div>
 

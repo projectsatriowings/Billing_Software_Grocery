@@ -37,6 +37,11 @@ function assertTenantOwnerOrDeveloper(user: { role: string; tenantId: string } |
   }
 }
 
+function sanitizeFailureReason(raw: unknown): string {
+  const s = String(raw ?? 'Payment failed').replace(/[\r\n\t]+/g, ' ').trim();
+  return (s || 'Payment failed').slice(0, 500);
+}
+
 async function markTenantPaymentVerifiedAndProvision(
   masterDb: any,
   params: {
@@ -44,6 +49,7 @@ async function markTenantPaymentVerifiedAndProvision(
     planCode?: string;
     billingCycle?: 'monthly' | 'yearly';
     amountMinor?: number;
+    proStoreOption?: number | null;
     paymentRef?: string;
     orderId?: string | null;
     gateway?: string;
@@ -51,64 +57,157 @@ async function markTenantPaymentVerifiedAndProvision(
     actorName?: string | null;
   }
 ) {
-  const tenant = await masterDb.one('SELECT * FROM tenants WHERE id = ?', [params.tenantId]);
-  if (!tenant) throw notFound('Tenant');
+  const txResult = await masterDb.tx(async (q: any) => {
+    const tenant = await q.one('SELECT * FROM tenants WHERE id = ? FOR UPDATE', [params.tenantId]);
+    if (!tenant) throw notFound('Tenant');
 
-  const planCode = String(
-    params.planCode || tenant.subscriptionPlan || tenant.subscription_plan || tenant.plan || 'STANDARD'
-  ).toUpperCase();
-  const billingCycle = params.billingCycle === 'yearly' ? 'yearly' : 'monthly';
-  const plan =
-    (await masterDb.one('SELECT * FROM subscription_plans WHERE upper(code) = ? LIMIT 1', [planCode])) ||
-    (await masterDb.one('SELECT * FROM subscription_plans ORDER BY sort_order ASC LIMIT 1'));
-
-  const durationDays =
-    billingCycle === 'yearly' ? 365 : Math.max(1, Number(plan?.durationDays ?? plan?.duration_days ?? 30));
-  const now = new Date();
-  const expiry = new Date(now.getTime() + durationDays * 86400_000);
-
-  await masterDb.tx(async (q: any) => {
+    let lockedOrder: any = null;
     if (params.orderId) {
+      lockedOrder = await q.one(
+        'SELECT * FROM platform_payment_orders WHERE (id = ? OR gateway_order_id = ?) AND tenant_id = ? FOR UPDATE',
+        [params.orderId, params.orderId, params.tenantId]
+      );
+      if (!lockedOrder) throw notFound('Subscription payment order');
+
+      if (lockedOrder.status === 'paid') {
+        return {
+          alreadyProcessed: true,
+          tenant,
+        };
+      }
+    } else if (params.paymentRef) {
+      const existingHist = await q.one(
+        `SELECT id FROM subscription_history
+         WHERE tenant_id = ? AND action = 'payment_verified' AND payment_ref = ?
+         LIMIT 1`,
+        [params.tenantId, params.paymentRef]
+      );
+      if (existingHist) {
+        return {
+          alreadyProcessed: true,
+          tenant,
+        };
+      }
+    }
+
+    // Use the stored payment order as the authoritative source for plan, cycle, amount, and store option
+    const planCode = String(
+      lockedOrder?.planCode ??
+        lockedOrder?.plan_code ??
+        params.planCode ??
+        tenant.subscriptionPlan ??
+        tenant.subscription_plan ??
+        tenant.plan ??
+        'STANDARD'
+    ).toUpperCase();
+    const billingCycle: 'monthly' | 'yearly' =
+      (lockedOrder?.billingCycle ?? lockedOrder?.billing_cycle ?? params.billingCycle) === 'yearly'
+        ? 'yearly'
+        : 'monthly';
+    const amountMinor = Number(
+      lockedOrder?.amountMinor ?? lockedOrder?.amount_minor ?? params.amountMinor ?? 0
+    );
+
+    const plan =
+      (await q.one('SELECT * FROM subscription_plans WHERE upper(code) = ? LIMIT 1', [planCode])) ||
+      (await q.one('SELECT * FROM subscription_plans ORDER BY sort_order ASC LIMIT 1'));
+
+    const existingSub = await q.one(
+      'SELECT * FROM customer_subscriptions WHERE tenant_id = ? FOR UPDATE',
+      [params.tenantId]
+    );
+
+    const rawProOpt =
+      lockedOrder?.proStoreOption ??
+      lockedOrder?.pro_store_option ??
+      params.proStoreOption ??
+      existingSub?.proStoreOption ??
+      existingSub?.pro_store_option ??
+      tenant.proStoreOption ??
+      tenant.pro_store_option;
+    const resolvedProStoreOption = planCode === 'PRO' ? (Number(rawProOpt) === 5 ? 5 : 3) : null;
+
+    const durationDays =
+      billingCycle === 'yearly' ? 365 : Math.max(1, Number(plan?.durationDays ?? plan?.duration_days ?? 30));
+    const now = new Date();
+
+    const prevStatus = String(existingSub?.status || '');
+    const prevPayStatus = String(existingSub?.paymentStatus ?? existingSub?.payment_status ?? '');
+    const prevPlanId = existingSub?.planId ?? existingSub?.plan_id ?? null;
+    const prevExpiryRaw = existingSub?.expiryDate ?? existingSub?.expiry_date ?? null;
+    const prevStartRaw = existingSub?.startDate ?? existingSub?.start_date ?? null;
+    const prevExpiry = prevExpiryRaw ? new Date(prevExpiryRaw) : null;
+    const prevStart = prevStartRaw ? new Date(prevStartRaw) : null;
+
+    // Early renewal of an active paid same-plan subscription extends from the existing future expiry date
+    const isEarlySamePlanRenewal =
+      prevStatus === 'active' &&
+      prevPayStatus === 'paid' &&
+      prevExpiry !== null &&
+      prevExpiry.getTime() > now.getTime() &&
+      (!plan?.id || prevPlanId === plan.id);
+
+    const startDate = isEarlySamePlanRenewal && prevStart ? prevStart : now;
+    const expiry = isEarlySamePlanRenewal && prevExpiry
+      ? new Date(prevExpiry.getTime() + durationDays * 86400_000)
+      : new Date(now.getTime() + durationDays * 86400_000);
+
+    if (lockedOrder) {
       await q.exec(
         `UPDATE platform_payment_orders
          SET status = 'paid',
              gateway_payment_id = COALESCE(?, gateway_payment_id),
+             failure_reason = NULL,
              verified_at = now(),
              updated_at = now()
-         WHERE id = ? OR gateway_order_id = ?`,
-        [params.paymentRef || null, params.orderId, params.orderId]
+         WHERE id = ?`,
+        [params.paymentRef || null, lockedOrder.id]
       );
     }
+
+    const hasDedicatedDb =
+      (tenant.provisioningStatus === 'active' || tenant.provisioning_status === 'active') &&
+      Boolean(tenant.encryptedDatabaseUrl || tenant.encrypted_database_url);
+    const hasLegacySharedDb =
+      (tenant.provisioningStatus === 'legacy_shared' || tenant.provisioning_status === 'legacy_shared') &&
+      !isNeonProvisioningConfigured();
+    const isAlreadyUsable = hasDedicatedDb || hasLegacySharedDb;
 
     await q.exec(
       `UPDATE tenants
        SET payment_status = 'paid',
            subscription_plan = ?,
            plan = ?,
+           pro_store_option = ?,
            subscription_status = CASE
              WHEN provisioning_status = 'active' AND encrypted_database_url IS NOT NULL THEN 'active'
+             WHEN ? THEN 'active'
              ELSE 'payment_verified'
            END,
            provisioning_status = CASE
              WHEN provisioning_status = 'active' AND encrypted_database_url IS NOT NULL THEN 'active'
+             WHEN ? THEN 'legacy_shared'
              ELSE 'payment_verified'
            END,
            updated_at = now()
        WHERE id = ?`,
-      [plan?.code || planCode, String(plan?.code || planCode).toLowerCase(), params.tenantId]
+      [
+        plan?.code || planCode,
+        String(plan?.code || planCode).toLowerCase(),
+        resolvedProStoreOption,
+        hasLegacySharedDb,
+        hasLegacySharedDb,
+        params.tenantId,
+      ]
     );
 
-    const existingSub = await q.one('SELECT * FROM customer_subscriptions WHERE tenant_id = ?', [params.tenantId]);
     if (existingSub) {
-      const nextSubStatus =
-        (tenant.provisioningStatus === 'active' || tenant.provisioning_status === 'active') &&
-        (tenant.encryptedDatabaseUrl || tenant.encrypted_database_url)
-          ? 'active'
-          : 'payment_verified';
+      const nextSubStatus = isAlreadyUsable ? 'active' : 'payment_verified';
 
       await q.exec(
         `UPDATE customer_subscriptions
          SET plan_id = COALESCE(?, plan_id),
+             pro_store_option = ?,
              billing_cycle = ?,
              start_date = ?::timestamptz,
              expiry_date = ?::timestamptz,
@@ -117,13 +216,20 @@ async function markTenantPaymentVerifiedAndProvision(
              activated_by = COALESCE(?, activated_by),
              activated_by_name = COALESCE(?, activated_by_name),
              activated_at = now(),
+             requested_plan_id = NULL,
+             requested_pro_store_option = NULL,
+             requested_billing_cycle = NULL,
+             requested_payment_ref = NULL,
+             requested_at = NULL,
+             request_notes = NULL,
              notes = ?,
              updated_at = now()
          WHERE tenant_id = ?`,
         [
           plan?.id || null,
+          resolvedProStoreOption,
           billingCycle,
-          now.toISOString(),
+          startDate.toISOString(),
           expiry.toISOString(),
           nextSubStatus,
           params.actorId || null,
@@ -147,28 +253,54 @@ async function markTenantPaymentVerifiedAndProvision(
           existingSub.status,
           nextSubStatus,
           billingCycle,
-          Number(params.amountMinor ?? 0),
+          amountMinor,
           params.paymentRef || null,
-          now.toISOString(),
+          startDate.toISOString(),
           expiry.toISOString(),
           params.actorId || null,
           params.actorName || `${params.gateway || 'Payment'} Gateway`,
-          'Subscription payment verified; initiating/updating workspace.',
+          isEarlySamePlanRenewal
+            ? 'Early renewal payment verified; extended from existing expiry date.'
+            : 'Subscription payment verified; initiating/updating workspace.',
         ]
       );
     }
+
+    return {
+      alreadyProcessed: false,
+      tenant,
+    };
   });
+
+  if (txResult.alreadyProcessed) {
+    const provStatus = String(
+      txResult.tenant.provisioningStatus ?? txResult.tenant.provisioning_status ?? 'payment_verified'
+    );
+    const subscription = await getTenantSubscription(masterDb, params.tenantId, { skipCache: true });
+    return {
+      alreadyProcessed: true,
+      provisioning: {
+        tenantId: params.tenantId,
+        databaseName: txResult.tenant.databaseName ?? txResult.tenant.database_name ?? '',
+        databaseHost: txResult.tenant.databaseHost ?? txResult.tenant.database_host ?? null,
+        provisioningStatus:
+          provStatus === 'active' || provStatus === 'legacy_shared' ? provStatus : 'provisioning_failed',
+        alreadyProvisioned: provStatus === 'active' || provStatus === 'legacy_shared',
+      },
+      subscription,
+    };
+  }
 
   invalidateSubscriptionCache(params.tenantId);
 
-  // Trigger idempotent Neon database provisioning & migrations
+  // Trigger idempotent database readiness check / Neon database provisioning & migrations
   const provResult = await provisionTenantDatabase(masterDb, params.tenantId, {
     actorId: params.actorId || undefined,
     actorName: params.actorName || `${params.gateway || 'Payment'} Provisioner`,
   });
 
   const subscription = await getTenantSubscription(masterDb, params.tenantId, { skipCache: true });
-  return { provisioning: provResult, subscription };
+  return { alreadyProcessed: false, provisioning: provResult, subscription };
 }
 
 export function registerTenantBilling(r: Router) {
@@ -183,9 +315,28 @@ export function registerTenantBilling(r: Router) {
     const tenantId = ctx.user!.tenantId;
     assertTenantOwnerOrDeveloper(ctx.user, tenantId);
 
-    const body = (ctx.body ?? {}) as { planCode?: string; billingCycle?: 'monthly' | 'yearly' };
+    const body = (ctx.body ?? {}) as {
+      planCode?: string;
+      billingCycle?: 'monthly' | 'yearly';
+      proStoreOption?: number | null;
+    };
     const planCode = String(body.planCode || 'STANDARD').trim().toUpperCase();
     const billingCycle = body.billingCycle === 'yearly' ? 'yearly' : 'monthly';
+
+    let proStoreOption: number | null = null;
+    if (planCode === 'PRO') {
+      if (body.proStoreOption !== undefined && body.proStoreOption !== null) {
+        const parsedOpt = Number(body.proStoreOption);
+        if (parsedOpt !== 3 && parsedOpt !== 5) {
+          throw bad('PRO plan only supports 3 or 5 stores.', 'INVALID_PRO_STORE_OPTION');
+        }
+        proStoreOption = parsedOpt;
+      } else {
+        proStoreOption = 3;
+      }
+    } else if (body.proStoreOption !== undefined && body.proStoreOption !== null) {
+      throw bad('proStoreOption is only valid for the PRO plan.', 'INVALID_PRO_STORE_OPTION');
+    }
 
     const plan = await ctx.masterDb.one<any>(
       'SELECT * FROM subscription_plans WHERE upper(code) = ? AND active = TRUE LIMIT 1',
@@ -224,6 +375,7 @@ export function registerTenantBilling(r: Router) {
             tenantId,
             planCode: plan.code,
             billingCycle,
+            ...(proStoreOption ? { proStoreOption: String(proStoreOption) } : {}),
           },
         }),
       });
@@ -236,9 +388,19 @@ export function registerTenantBilling(r: Router) {
 
     await ctx.masterDb.exec(
       `INSERT INTO platform_payment_orders
-        (id, tenant_id, plan_code, billing_cycle, amount_minor, currency, gateway, gateway_order_id, status, metadata)
-       VALUES (?, ?, ?, ?, ?, 'INR', ?, ?, 'created', ?::jsonb)`,
-      [orderId, tenantId, plan.code, billingCycle, amountMinor, gateway, gatewayOrderId, j({ userId: ctx.user!.id })]
+        (id, tenant_id, plan_code, pro_store_option, billing_cycle, amount_minor, currency, gateway, gateway_order_id, status, metadata)
+       VALUES (?, ?, ?, ?, ?, ?, 'INR', ?, ?, 'created', ?::jsonb)`,
+      [
+        orderId,
+        tenantId,
+        plan.code,
+        proStoreOption,
+        billingCycle,
+        amountMinor,
+        gateway,
+        gatewayOrderId,
+        j({ userId: ctx.user!.id, ...(proStoreOption ? { proStoreOption } : {}) }),
+      ]
     );
 
     return {
@@ -250,6 +412,7 @@ export function registerTenantBilling(r: Router) {
       amountMinor,
       currency: 'INR',
       planCode: plan.code,
+      proStoreOption,
       billingCycle,
     };
   });
@@ -294,9 +457,6 @@ export function registerTenantBilling(r: Router) {
 
     const result = await markTenantPaymentVerifiedAndProvision(ctx.masterDb, {
       tenantId,
-      planCode: order.planCode ?? order.plan_code,
-      billingCycle: (order.billingCycle ?? order.billing_cycle) === 'yearly' ? 'yearly' : 'monthly',
-      amountMinor: Number(order.amountMinor ?? order.amount_minor ?? 0),
       paymentRef: rzpPaymentId,
       orderId: order.id,
       gateway: 'razorpay',
@@ -310,16 +470,64 @@ export function registerTenantBilling(r: Router) {
     };
   });
 
-  // 3. Server-to-server Razorpay Platform Subscription Webhook (idempotent + signature-verified)
+  // 2b. Retrieve payment order status securely for the authenticated tenant
+  r.get('/api/billing/subscription/order/:orderId', requireUser, async (ctx) => {
+    const tenantId = ctx.user!.tenantId;
+    assertTenantOwnerOrDeveloper(ctx.user, tenantId);
+    const orderParam = String(ctx.params.orderId || '').trim();
+    if (!orderParam) throw bad('Order ID is required.', 'VALIDATION');
+
+    const order = await ctx.masterDb.one<any>(
+      `SELECT id, tenant_id, plan_code, pro_store_option, billing_cycle, amount_minor, currency,
+              gateway, gateway_order_id, status, failure_reason, verified_at, created_at
+       FROM platform_payment_orders
+       WHERE tenant_id = ? AND (id = ? OR gateway_order_id = ?)
+       LIMIT 1`,
+      [tenantId, orderParam, orderParam]
+    );
+    if (!order) throw notFound('Subscription payment order');
+
+    const tenant = await ctx.masterDb.one<any>(
+      'SELECT provisioning_status FROM tenants WHERE id = ? LIMIT 1',
+      [tenantId]
+    );
+    const paymentVerified = order.status === 'paid';
+    const subscription = paymentVerified
+      ? await getTenantSubscription(ctx.masterDb, tenantId)
+      : undefined;
+
+    return {
+      success: true,
+      orderId: order.id,
+      gatewayOrderId: order.gatewayOrderId ?? order.gateway_order_id ?? null,
+      gateway: order.gateway,
+      status: order.status,
+      planCode: order.planCode ?? order.plan_code,
+      proStoreOption: order.proStoreOption ?? order.pro_store_option ?? null,
+      billingCycle: order.billingCycle ?? order.billing_cycle,
+      amountMinor: Number(order.amountMinor ?? order.amount_minor ?? 0),
+      currency: order.currency || 'INR',
+      paymentVerified,
+      failureReason: order.failureReason ?? order.failure_reason ?? null,
+      verifiedAt: order.verifiedAt ?? order.verified_at ?? null,
+      createdAt: order.createdAt ?? order.created_at ?? null,
+      provisioningStatus: tenant?.provisioningStatus ?? tenant?.provisioning_status ?? null,
+      ...(subscription ? { subscription } : {}),
+    };
+  });
+
+  // 3. Server-to-server Razorpay Platform Subscription Webhook (idempotent + strict raw-body signature-verified)
   r.post('/api/webhooks/platform/razorpay', async (ctx) => {
     const webhookSecret = env.platformRazorpayWebhookSecret?.trim();
     if (!webhookSecret) {
       throw forbidden('Platform Razorpay webhook secret is not configured.');
     }
+    if (!ctx.raw || ctx.raw.length === 0) {
+      throw bad('Raw request body is required for webhook signature verification.', 'MISSING_RAW_BODY');
+    }
 
     const signature = ctx.req.headers['x-razorpay-signature'] as string | undefined;
-    const rawBody = ctx.raw ? ctx.raw.toString('utf8') : JSON.stringify(ctx.body || {});
-    if (!verifyWebhookSignature(rawBody, signature, webhookSecret)) {
+    if (!verifyWebhookSignature(ctx.raw.toString('utf8'), signature, webhookSecret)) {
       throw forbidden('Invalid Razorpay platform webhook signature.');
     }
 
@@ -339,9 +547,10 @@ export function registerTenantBilling(r: Router) {
 
     const payEntity = event.payload?.payment?.entity;
     const orderEntity = event.payload?.order?.entity;
-    const notes = payEntity?.notes || orderEntity?.notes || {};
+    const refundEntity = event.payload?.refund?.entity;
+    const notes = payEntity?.notes || orderEntity?.notes || refundEntity?.notes || {};
     const rzpOrderId = payEntity?.order_id || orderEntity?.id || null;
-    const rzpPaymentId = payEntity?.id || null;
+    const rzpPaymentId = payEntity?.id || refundEntity?.payment_id || null;
     let tenantId = notes.tenantId || notes.tenant_id || null;
     let planCode = notes.planCode || notes.plan_code || undefined;
     let billingCycle = (notes.billingCycle || notes.billing_cycle) as 'monthly' | 'yearly' | undefined;
@@ -360,6 +569,15 @@ export function registerTenantBilling(r: Router) {
         orderId = ord.id;
         if (!amountMinor) amountMinor = Number(ord.amountMinor ?? ord.amount_minor ?? 0);
       }
+    } else if (rzpPaymentId) {
+      const ordByPay = await ctx.masterDb.one<any>(
+        'SELECT * FROM platform_payment_orders WHERE gateway_payment_id = ? LIMIT 1',
+        [rzpPaymentId]
+      );
+      if (ordByPay) {
+        tenantId = tenantId || ordByPay.tenantId || ordByPay.tenant_id;
+        orderId = ordByPay.id;
+      }
     }
 
     await ctx.masterDb.exec(
@@ -372,7 +590,7 @@ export function registerTenantBilling(r: Router) {
     const isPaidEvent =
       eventType === 'payment.captured' ||
       eventType === 'order.paid' ||
-      payEntity?.status === 'captured';
+      (eventType !== 'payment.failed' && payEntity?.status === 'captured');
 
     if (isPaidEvent && tenantId) {
       const res = await markTenantPaymentVerifiedAndProvision(ctx.masterDb, {
@@ -384,7 +602,59 @@ export function registerTenantBilling(r: Router) {
         orderId,
         gateway: 'razorpay',
       });
-      return { status: 'ok', processed: true, tenantId, provisioningStatus: res.provisioning.provisioningStatus };
+      return {
+        status: 'ok',
+        processed: true,
+        alreadyProcessed: res.alreadyProcessed,
+        tenantId,
+        provisioningStatus: res.provisioning.provisioningStatus,
+      };
+    }
+
+    if (eventType === 'payment.failed' && rzpOrderId) {
+      const reason = sanitizeFailureReason(
+        payEntity?.error_description || payEntity?.error_reason || payEntity?.error_code || 'Payment failed'
+      );
+      await ctx.masterDb.exec(
+        `UPDATE platform_payment_orders
+         SET status = 'failed',
+             gateway_payment_id = COALESCE(gateway_payment_id, ?),
+             failure_reason = ?,
+             updated_at = now()
+         WHERE gateway_order_id = ? AND status = 'created'`,
+        [rzpPaymentId, reason, rzpOrderId]
+      );
+      return { status: 'ok', processed: true, eventType: 'payment.failed', tenantId };
+    }
+
+    if (eventType.startsWith('refund.') || eventType === 'payment.refunded') {
+      if (tenantId) {
+        const subRow = await ctx.masterDb.one<any>(
+          'SELECT id, plan_id, status, billing_cycle FROM customer_subscriptions WHERE tenant_id = ? LIMIT 1',
+          [tenantId]
+        );
+        if (subRow) {
+          await ctx.masterDb.exec(
+            `INSERT INTO subscription_history
+              (id, subscription_id, tenant_id, action, previous_plan_id, new_plan_id, previous_status, new_status, billing_cycle, amount_minor, payment_status, payment_ref, performed_by_name, notes)
+             VALUES (?, ?, ?, 'refund_recorded', ?, ?, ?, ?, ?, ?, 'refunded', ?, 'Razorpay Webhook', ?)`,
+            [
+              newId('subh'),
+              subRow.id,
+              tenantId,
+              subRow.planId ?? subRow.plan_id,
+              subRow.planId ?? subRow.plan_id,
+              subRow.status,
+              subRow.status,
+              subRow.billingCycle ?? subRow.billing_cycle ?? 'monthly',
+              Number(refundEntity?.amount ?? payEntity?.amount_refunded ?? 0),
+              refundEntity?.id || rzpPaymentId || eventId,
+              `Razorpay ${eventType} recorded; active subscription preserved pending review.`,
+            ]
+          ).catch(() => {});
+        }
+      }
+      return { status: 'ok', processed: true, eventType, tenantId };
     }
 
     return { status: 'ok', ignored: true };
@@ -498,7 +768,11 @@ export function registerTenantBilling(r: Router) {
       actorName: ctx.user!.name,
     });
     const subscription = await getTenantSubscription(ctx.masterDb, tenantId, { skipCache: true });
-    return { success: res.provisioningStatus === 'active', provisioning: res, subscription };
+    return {
+      success: res.provisioningStatus === 'active' || res.provisioningStatus === 'legacy_shared',
+      provisioning: res,
+      subscription,
+    };
   });
 
   // 7. Developer-Only: List All Tenants & Provisioning Metadata (strictly no DB credentials exposed)
@@ -533,7 +807,11 @@ export function registerTenantBilling(r: Router) {
       actorName: ctx.user!.name,
     });
     const subscription = await getTenantSubscription(ctx.masterDb, targetTenantId, { skipCache: true });
-    return { success: res.provisioningStatus === 'active', provisioning: res, subscription };
+    return {
+      success: res.provisioningStatus === 'active' || res.provisioningStatus === 'legacy_shared',
+      provisioning: res,
+      subscription,
+    };
   });
 
   // 8b. Developer-Only: Run pending migrations on ONLY a single customer's isolated database

@@ -7,6 +7,12 @@ const { app, BrowserWindow, ipcMain, dialog, Menu, shell } = electron;
 const path = require('node:path');
 const fs = require('node:fs');
 const http = require('node:http');
+const {
+  isTrustedAppUrl,
+  classifyPopupUrl,
+  isAllowedPaymentWindowUrl,
+  sanitizeOfflineDisplayParams,
+} = require('./urlPolicy.cjs');
 
 try {
   if (typeof process.loadEnvFile === 'function') {
@@ -177,119 +183,15 @@ function pollServer(url, timeoutMs = 25000) {
   });
 }
 
-function getFallbackHtml(currentUrl, errorMsg) {
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <title>A2Z - Server Connection</title>
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-      background: #0f172a;
-      color: #f8fafc;
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 24px;
-    }
-    .card {
-      background: #1e293b;
-      border: 1px solid #334155;
-      border-radius: 16px;
-      padding: 36px 32px;
-      max-width: 520px;
-      width: 100%;
-      box-shadow: 0 20px 40px rgba(0,0,0,0.4);
-    }
-    .badge {
-      display: inline-block;
-      padding: 6px 14px;
-      background: rgba(239, 68, 68, 0.15);
-      color: #f87171;
-      border-radius: 9999px;
-      font-size: 13px;
-      font-weight: 600;
-      margin-bottom: 16px;
-    }
-    h1 { font-size: 24px; font-weight: 700; margin-bottom: 8px; color: #ffffff; }
-    p { font-size: 14px; color: #94a3b8; line-height: 1.5; margin-bottom: 24px; }
-    .label { display: block; font-size: 13px; font-weight: 600; color: #cbd5e1; margin-bottom: 8px; }
-    .input {
-      width: 100%;
-      padding: 12px 14px;
-      background: #0f172a;
-      border: 1px solid #475569;
-      border-radius: 8px;
-      color: #ffffff;
-      font-size: 14px;
-      margin-bottom: 20px;
-      outline: none;
-    }
-    .input:focus { border-color: #0f766e; }
-    .actions { display: flex; gap: 12px; }
-    .btn-primary {
-      flex: 1;
-      padding: 12px;
-      background: #0f766e;
-      color: #ffffff;
-      border: none;
-      border-radius: 8px;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background 0.15s ease;
-    }
-    .btn-primary:hover { background: #115e59; }
-    .btn-secondary {
-      padding: 12px 18px;
-      background: #334155;
-      color: #cbd5e1;
-      border: none;
-      border-radius: 8px;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .btn-secondary:hover { background: #475569; }
-    .tip { margin-top: 20px; font-size: 12px; color: #64748b; line-height: 1.4; border-top: 1px solid #334155; padding-top: 16px; }
-    .err-detail { font-size: 12px; color: #f87171; background: #291415; padding: 8px 12px; border-radius: 6px; margin-bottom: 16px; word-break: break-all; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="badge">Connection Offline</div>
-    <h1>Connecting to A2Z Server</h1>
-    <p>Could not reach the server at <strong>${currentUrl || LIVE_PRODUCTION_URL}</strong>.</p>
-    ${errorMsg ? `<div class="err-detail">Details: ${errorMsg}</div>` : ''}
-    
-    <label class="label">Server Address (URL):</label>
-    <input id="serverUrl" class="input" type="text" value="${currentUrl || LIVE_PRODUCTION_URL}" placeholder="${LIVE_PRODUCTION_URL}" />
-    
-    <div class="actions">
-      <button class="btn-primary" onclick="reconnect()">Save & Connect</button>
-      <button class="btn-secondary" onclick="window.location.reload()">Retry</button>
-    </div>
-
-    <div class="tip">
-      💡 Tip: Check your internet connection. For counter PCs, enter the store manager's IP address (e.g., <code>http://192.168.1.100:3001</code>).
-    </div>
-  </div>
-
-  <script>
-    async function reconnect() {
-      const url = document.getElementById('serverUrl').value.trim();
-      if (!url) return alert('Please enter a server URL');
-      if (window.electronAPI && window.electronAPI.saveServerUrl) {
-        await window.electronAPI.saveServerUrl(url);
-      }
-      window.location.href = url;
-    }
-  </script>
-</body>
-</html>`;
+function loadOfflineFallback(targetWin, failedUrl, errorDesc) {
+  if (!targetWin || targetWin.isDestroyed()) return;
+  if (typeof failedUrl === 'string' && failedUrl.startsWith('file:') && failedUrl.includes('offline.html')) {
+    return;
+  }
+  const query = sanitizeOfflineDisplayParams(failedUrl, errorDesc, LIVE_PRODUCTION_URL);
+  targetWin.loadFile(path.join(__dirname, 'offline.html'), { query }).catch((err) => {
+    logToFile(`Error loading static offline.html: ${err?.message || err}`);
+  });
 }
 
 async function createWindow() {
@@ -309,13 +211,100 @@ async function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
       contextIsolation: true,
-      sandbox: false,
+      sandbox: true,
+      webSecurity: true,
     },
   });
 
   mainWindow.setMenuBarVisibility(false);
 
-  // Show window smoothly when content is ready, with safety timeout fallback
+  const isDev = process.env.ELECTRON_DEV === 'true' || !app.isPackaged;
+  const configuredOriginUrl = getSavedServerUrl();
+
+  // Prevent main window from navigating away from trusted app origin (e.g. untrusted external redirects, data:, javascript:, file:)
+  mainWindow.webContents.on('will-navigate', (event, navUrl) => {
+    const policyOpts = { configuredServerUrl: getSavedServerUrl(), isDev };
+    if (!isTrustedAppUrl(navUrl, policyOpts)) {
+      event.preventDefault();
+      logToFile(`Blocked untrusted mainWindow navigation: ${navUrl}`);
+    }
+  });
+
+  mainWindow.webContents.on('will-redirect', (event, redirectUrl) => {
+    const policyOpts = { configuredServerUrl: getSavedServerUrl(), isDev };
+    if (!isTrustedAppUrl(redirectUrl, policyOpts)) {
+      event.preventDefault();
+      logToFile(`Blocked untrusted mainWindow redirect: ${redirectUrl}`);
+    }
+  });
+
+  // Strict popup policy: only Razorpay / about:blank payment popups and validated upi://pay intents
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    const policy = classifyPopupUrl(url);
+    if (policy.decision === 'allow_popup') {
+      logToFile(`Allowing Razorpay payment popup (${policy.reason})`);
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 560,
+          height: 720,
+          parent: mainWindow || undefined,
+          autoHideMenuBar: true,
+          backgroundColor: '#ffffff',
+          webPreferences: {
+            nodeIntegration: false,
+            contextIsolation: true,
+            sandbox: true,
+            webSecurity: true,
+          },
+        },
+      };
+    }
+
+    if (policy.decision === 'open_external_upi') {
+      logToFile('Opening external UPI intent via OS handler');
+      shell.openExternal(url).catch((err) => {
+        logToFile(`UPI intent openExternal failed: ${err?.message || err}`);
+      });
+      return { action: 'deny' };
+    }
+
+    logToFile(`Blocked untrusted popup (${policy.reason}): ${url}`);
+    return { action: 'deny' };
+  });
+
+  // Harden every Razorpay payment child window: allow HTTPS 3DS/bank redirects, deny all nested popups, clean up on close
+  mainWindow.webContents.on('did-create-window', (childWindow) => {
+    childWindow.setMenuBarVisibility(false);
+
+    const onWillNavigate = (event, navUrl) => {
+      if (!isAllowedPaymentWindowUrl(navUrl)) {
+        event.preventDefault();
+        logToFile(`Blocked unsafe payment popup navigation: ${navUrl}`);
+      }
+    };
+    const onWillRedirect = (event, redirectUrl) => {
+      if (!isAllowedPaymentWindowUrl(redirectUrl)) {
+        event.preventDefault();
+        logToFile(`Blocked unsafe payment popup redirect: ${redirectUrl}`);
+      }
+    };
+
+    childWindow.webContents.on('will-navigate', onWillNavigate);
+    childWindow.webContents.on('will-redirect', onWillRedirect);
+    childWindow.webContents.setWindowOpenHandler(({ url }) => {
+      logToFile(`Blocked nested popup from payment child window: ${url}`);
+      return { action: 'deny' };
+    });
+
+    childWindow.once('closed', () => {
+      if (!childWindow.isDestroyed() && childWindow.webContents) {
+        childWindow.webContents.removeListener('will-navigate', onWillNavigate);
+        childWindow.webContents.removeListener('will-redirect', onWillRedirect);
+      }
+    });
+  });
+
   mainWindow.once('ready-to-show', () => {
     if (mainWindow) {
       mainWindow.show();
@@ -330,8 +319,7 @@ async function createWindow() {
     }
   }, 1500);
 
-  const isDev = process.env.ELECTRON_DEV === 'true' || !app.isPackaged;
-  const baseUrl = getSavedServerUrl();
+  const baseUrl = configuredOriginUrl;
   const firstLaunch = isFirstLaunchPending();
   const targetUrl =
     firstLaunch && !String(baseUrl).includes('#')
@@ -340,15 +328,13 @@ async function createWindow() {
 
   logToFile(`Target URL: ${targetUrl}, firstLaunch: ${firstLaunch}, isDev: ${isDev}, isPackaged: ${app.isPackaged}`);
 
-  // Handle connection errors gracefully
-  mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL) => {
-    // Error code -3 is aborted (e.g. redirected or user cancelled), do not show error page for it
-    if (errorCode === -3) return;
+  // Handle connection errors gracefully using packaged static offline.html
+  mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    // Error code -3 is aborted (e.g. redirected or user cancelled); ignore subframe failures
+    if (errorCode === -3 || isMainFrame === false) return;
     console.warn(`[A2Z Desktop] Failed to load ${validatedURL}: ${errorDescription} (${errorCode})`);
     logToFile(`Failed to load ${validatedURL}: ${errorDescription} (${errorCode})`);
-    if (mainWindow) {
-      mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(getFallbackHtml(validatedURL || targetUrl, errorDescription))}`).catch(() => {});
-    }
+    loadOfflineFallback(mainWindow, validatedURL || targetUrl, errorDescription);
   });
 
   if (isDev) {
@@ -358,18 +344,14 @@ async function createWindow() {
       console.log(`[A2Z Desktop] Loading ${targetUrl}`);
       mainWindow.loadURL(targetUrl).catch((err) => {
         logToFile(`Error loading dev URL: ${err.message}`);
-        if (mainWindow) {
-          mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(getFallbackHtml(targetUrl, err.message))}`).catch(() => {});
-        }
+        loadOfflineFallback(mainWindow, targetUrl, err.message);
       });
     }
   } else {
     console.log(`[A2Z Desktop] Loading target URL: ${targetUrl}`);
     mainWindow.loadURL(targetUrl).catch((err) => {
       logToFile(`Error loading target URL: ${err.message}`);
-      if (mainWindow) {
-        mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(getFallbackHtml(targetUrl, err.message))}`).catch(() => {});
-      }
+      loadOfflineFallback(mainWindow, targetUrl, err.message);
     });
   }
 

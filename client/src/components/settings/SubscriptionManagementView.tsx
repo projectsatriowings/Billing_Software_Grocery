@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   ArrowUpRight,
   X,
+  CreditCard,
 } from 'lucide-react';
 import {
   DEFAULT_FEATURE_ADDON_PRICE_INR,
@@ -21,6 +22,7 @@ import {
   getSubscriptionLimits,
   renewMySubscription,
   requestAddonFeature,
+  retryTenantProvisioning,
   type FeatureKey,
   type PlanFeatureMeta,
   type SubscriptionPlan,
@@ -28,6 +30,7 @@ import {
   type TenantSubscriptionInfo,
 } from '../../api';
 import { PLAN_FEATURES } from '../../../../shared/plans.ts';
+import { RazorpayCheckout } from '../payment/RazorpayCheckout.tsx';
 import { DeveloperSubscriptionPortal } from './DeveloperSubscriptionPortal.tsx';
 import './SubscriptionManagementView.css';
 
@@ -83,10 +86,15 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
     usersCount: 0,
   });
   const [activePlans, setActivePlans] = useState<SubscriptionPlan[]>([]);
+  const [plansLoadError, setPlansLoadError] = useState<string | null>(null);
   const [featureCatalog, setFeatureCatalog] = useState<PlanFeatureMeta[]>(PLAN_FEATURES);
   const [defaultPrices, setDefaultPrices] = useState<Record<FeatureKey, number>>(DEFAULT_FEATURE_ADDON_PRICE_INR);
   const [myBillingCycle, setMyBillingCycle] = useState<'monthly' | 'yearly'>('monthly');
   const [myProStoreOption, setMyProStoreOption] = useState<3 | 5>(3);
+  const [selectedCheckoutPlanCode, setSelectedCheckoutPlanCode] = useState<string>('');
+  const [retryingProvisioning, setRetryingProvisioning] = useState(false);
+  const [showManualFallback, setShowManualFallback] = useState(false);
+  const [manualPaymentRef, setManualPaymentRef] = useState('');
   const [myRenewBusy, setMyRenewBusy] = useState(false);
 
   // Unlock Add-on Feature modal state
@@ -115,10 +123,14 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
       return;
     }
     setLoading(true);
+    setPlansLoadError(null);
     try {
       const [myRes, plansRes] = await Promise.all([
         fetchMySubscription(),
-        fetchActivePlans(),
+        fetchActivePlans().catch((err: any) => {
+          setPlansLoadError(err?.message || 'Unable to load subscription plan pricing.');
+          return null;
+        }),
       ]);
       if (myRes?.subscription) {
         setMySub(myRes.subscription);
@@ -130,6 +142,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
         } else {
           setMyProStoreOption(3);
         }
+        setSelectedCheckoutPlanCode((prev) => prev || String(myRes.subscription.planCode || 'STANDARD').toUpperCase());
         onSubscriptionChangedRef.current?.(myRes.subscription);
       }
       if (myRes?.usage) {
@@ -138,9 +151,14 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
       if (myRes?.defaultFeaturePrices) {
         setDefaultPrices(myRes.defaultFeaturePrices);
       }
-      if (plansRes?.plans) setActivePlans(plansRes.plans);
+      if (plansRes?.plans && plansRes.plans.length > 0) {
+        setActivePlans(plansRes.plans);
+      } else {
+        setActivePlans([]);
+        setPlansLoadError((prev) => prev || 'No active subscription plans could be loaded from the server.');
+      }
       if (myRes?.featureCatalog || plansRes?.featureCatalog) {
-        setFeatureCatalog(myRes.featureCatalog || plansRes.featureCatalog);
+        setFeatureCatalog(myRes.featureCatalog || plansRes?.featureCatalog || PLAN_FEATURES);
       }
     } catch (err: any) {
       showToastRef.current(err?.message || 'Failed to load subscription details', 'error');
@@ -155,7 +173,9 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
 
   const openPlanRequestModal = (preferredPlanCode?: string) => {
     const fallbackCode = mySub?.planCode || activePlans[0]?.code || 'STANDARD';
-    setModalPlanCode((preferredPlanCode || fallbackCode).toUpperCase());
+    const nextCode = (preferredPlanCode || fallbackCode).toUpperCase();
+    setModalPlanCode(nextCode);
+    setSelectedCheckoutPlanCode(nextCode);
     setModalCycle(myBillingCycle);
     setModalProStores(myProStoreOption);
     setModalPaymentRef('');
@@ -175,12 +195,65 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
         notes: modalNotes.trim() || undefined,
       });
       setMySub(res.subscription);
-      onSubscriptionChanged?.(res.subscription);
+      onSubscriptionChangedRef.current?.(res.subscription);
       setPlanModalOpen(false);
-      showToast(res.message || 'Subscription request submitted successfully!', 'success');
+      showToastRef.current(res.message || 'Subscription request submitted successfully!', 'success');
       await loadAllData();
     } catch (err: any) {
-      showToast(err?.message || 'Failed to submit subscription request', 'error');
+      showToastRef.current(err?.message || 'Failed to submit subscription request', 'error');
+    } finally {
+      setMyRenewBusy(false);
+    }
+  };
+
+  const handleRetryProvisioning = async () => {
+    if (retryingProvisioning) return;
+    setRetryingProvisioning(true);
+    try {
+      const res = await retryTenantProvisioning();
+      if (res.subscription) {
+        setMySub(res.subscription);
+        onSubscriptionChangedRef.current?.(res.subscription);
+      }
+      if (res.success && res.subscription?.isActive) {
+        showToastRef.current('Workspace setup completed and subscription activated!', 'success');
+      } else {
+        showToastRef.current(
+          res.provisioning?.error || 'Workspace setup is still pending. Your payment is safe—please try again.',
+          'warning'
+        );
+      }
+      await loadAllData();
+    } catch (err: any) {
+      showToastRef.current(err?.message || 'Failed to retry workspace setup', 'error');
+    } finally {
+      setRetryingProvisioning(false);
+    }
+  };
+
+  const handleManualReferenceSubmit = async (e: React.FormEvent, planCode: string) => {
+    e.preventDefault();
+    const ref = manualPaymentRef.trim();
+    if (!ref) {
+      showToastRef.current('Please enter a valid UPI / Bank Transfer Reference ID.', 'warning');
+      return;
+    }
+    setMyRenewBusy(true);
+    try {
+      const res = await renewMySubscription({
+        planCode,
+        proStoreOption: planCode === 'PRO' ? myProStoreOption : undefined,
+        billingCycle: myBillingCycle,
+        paymentRef: ref,
+      });
+      setMySub(res.subscription);
+      setManualPaymentRef('');
+      setShowManualFallback(false);
+      onSubscriptionChangedRef.current?.(res.subscription);
+      showToastRef.current(res.message || 'Manual payment reference submitted for Developer review.', 'info');
+      await loadAllData();
+    } catch (err: any) {
+      showToastRef.current(err?.message || 'Failed to submit manual payment reference', 'error');
     } finally {
       setMyRenewBusy(false);
     }
@@ -288,8 +361,19 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                     : `Account Registered — Plan Activation Pending Payment (${mySub.paymentStatus})`}
                 </div>
                 <div style={{ fontSize: '0.83rem', marginTop: '2px' }}>
-                  Selected Plan: <strong>{mySub.planName}</strong>. Paid modules unlock automatically once your payment is marked Paid and your database is provisioned.
+                  Selected Plan: <strong>{mySub.planName}</strong>. Paid modules unlock automatically once your payment is verified and your workspace is ready.
                 </div>
+                {mySub.effectiveStatus === 'provisioning_failed' && isSuperAdmin && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={handleRetryProvisioning}
+                    disabled={retryingProvisioning}
+                    style={{ marginTop: '0.6rem', padding: '0.45rem 0.9rem', fontSize: '0.8rem', fontWeight: 700 }}
+                  >
+                    {retryingProvisioning ? 'Retrying Workspace Setup...' : 'Retry Workspace Setup (No Extra Charge)'}
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -625,103 +709,319 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                 </div>
               </div>
 
-              <div className="sub-plans-grid">
-                {orderedPlans.map((p) => {
-                  const codeUpper = p.code.toUpperCase();
-                  const isCurrent = codeUpper === String(mySub.planCode || '').toUpperCase();
-                  const pLimits = getPlanLimits(p.code, codeUpper === 'PRO' ? myProStoreOption : null);
-                  const unlockedCount = featureCatalog.filter((f) => Boolean(p.features?.[f.key])).length;
-                  const currentRank = PLAN_RANK[String(mySub.planCode || '').toUpperCase()] ?? 1;
-                  const targetRank = PLAN_RANK[codeUpper] ?? 1;
-
-                  const primaryPrice =
-                    myBillingCycle === 'yearly' ? p.yearlyPriceMinor : p.monthlyPriceMinor;
-                  const secondaryPrice =
-                    myBillingCycle === 'yearly'
-                      ? `${fmtINR(p.monthlyPriceMinor)}/mo`
-                      : `${fmtINR(p.yearlyPriceMinor)}/yr`;
-
-                  return (
-                    <div key={p.id} className={`sub-plan-card ${isCurrent ? 'current' : ''}`}>
-                      <div>
-                        <div className="sub-plan-top">
-                          <span className="sub-plan-name">{p.name}</span>
-                          {isCurrent && <span className="sub-plan-current-badge">Current</span>}
-                        </div>
-
-                        <div className="sub-plan-price-row">
-                          <span className="sub-plan-price-main">{fmtINR(primaryPrice)}</span>
-                          <span className="sub-plan-price-unit">
-                            /{myBillingCycle === 'yearly' ? 'year' : 'month'}
-                          </span>
-                          <span className="sub-plan-price-alt">({secondaryPrice})</span>
-                        </div>
-
-                        <p className="sub-plan-desc">{p.description}</p>
-
-                        <ul className="sub-plan-bullets">
-                          <li>
-                            • Branches:{' '}
-                            <strong>{pLimits.maxBranches === null ? 'Unlimited' : pLimits.maxBranches}</strong>
-                          </li>
-                          <li>
-                            • Counters / Branch:{' '}
-                            <strong>
-                              {pLimits.maxCountersPerBranch === null ? 'Unlimited' : pLimits.maxCountersPerBranch}
-                            </strong>
-                          </li>
-                          <li>
-                            • Products DB:{' '}
-                            <strong>
-                              {pLimits.maxProducts === null
-                                ? 'Unlimited'
-                                : pLimits.maxProducts.toLocaleString('en-IN')}
-                            </strong>
-                          </li>
-                          <li>
-                            • Features: <strong>{unlockedCount} modules unlocked</strong>
-                          </li>
-                        </ul>
-
-                        {codeUpper === 'PRO' && (
-                          <div className="sub-pro-store-row">
-                            {([3, 5] as const).map((stores) => {
-                              const chosen = myProStoreOption === stores;
-                              return (
-                                <button
-                                  key={stores}
-                                  type="button"
-                                  className={`sub-pro-store-btn ${chosen ? 'active' : ''}`}
-                                  onClick={() => setMyProStoreOption(stores)}
-                                >
-                                  <div style={{ fontWeight: 800, fontSize: '0.76rem' }}>{stores} Stores</div>
-                                  <div style={{ fontSize: '0.67rem', opacity: 0.85 }}>
-                                    {stores} Br · {stores} Mgr · {stores === 5 ? 7 : 5} Cnt/Br
-                                  </div>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-
-                      <button
-                        type="button"
-                        className={isCurrent ? 'sub-btn-outline' : 'sub-btn-plum'}
-                        style={{ width: '100%', padding: '0.65rem 1rem' }}
-                        disabled={myRenewBusy}
-                        onClick={() => openPlanRequestModal(p.code)}
-                      >
-                        {isCurrent
-                          ? 'Renew This Plan'
-                          : targetRank > currentRank
-                          ? `Upgrade to ${p.name}`
-                          : `Switch to ${p.name}`}
-                      </button>
+              {plansLoadError || activePlans.length === 0 ? (
+                <div
+                  style={{
+                    padding: '1rem 1.25rem',
+                    borderRadius: '12px',
+                    background: '#fef2f2',
+                    border: '1px solid #fecaca',
+                    color: '#991b1b',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '0.75rem',
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 800, fontSize: '0.9rem' }}>Unable to Load Plan Pricing</div>
+                    <div style={{ fontSize: '0.82rem' }}>
+                      {plansLoadError || 'Plan pricing is currently unavailable. Paid checkout is disabled until live pricing loads.'}
                     </div>
-                  );
-                })}
-              </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={loadAllData}
+                    disabled={loading}
+                    style={{ fontWeight: 700, fontSize: '0.82rem' }}
+                  >
+                    Retry Loading Plans
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="sub-plans-grid">
+                    {orderedPlans.map((p) => {
+                      const codeUpper = p.code.toUpperCase();
+                      const isCurrent = codeUpper === String(mySub.planCode || '').toUpperCase();
+                      const isSelected = codeUpper === String(selectedCheckoutPlanCode || mySub.planCode || '').toUpperCase();
+                      const pLimits = getPlanLimits(p.code, codeUpper === 'PRO' ? myProStoreOption : null);
+                      const unlockedCount = featureCatalog.filter((f) => Boolean(p.features?.[f.key])).length;
+                      const currentRank = PLAN_RANK[String(mySub.planCode || '').toUpperCase()] ?? 1;
+                      const targetRank = PLAN_RANK[codeUpper] ?? 1;
+
+                      const primaryPrice =
+                        myBillingCycle === 'yearly' ? p.yearlyPriceMinor : p.monthlyPriceMinor;
+                      const secondaryPrice =
+                        myBillingCycle === 'yearly'
+                          ? `${fmtINR(p.monthlyPriceMinor)}/mo`
+                          : `${fmtINR(p.yearlyPriceMinor)}/yr`;
+
+                      return (
+                        <div
+                          key={p.id}
+                          className={`sub-plan-card ${isCurrent ? 'current' : ''}`}
+                          onClick={() => setSelectedCheckoutPlanCode(codeUpper)}
+                          style={{
+                            cursor: 'pointer',
+                            ...(isSelected && !isCurrent
+                              ? { borderColor: '#6d28d9', boxShadow: '0 0 0 1px #6d28d9' }
+                              : {}),
+                          }}
+                        >
+                          <div>
+                            <div className="sub-plan-top">
+                              <span className="sub-plan-name">{p.name}</span>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                                {isSelected && (
+                                  <span
+                                    style={{
+                                      fontSize: '0.68rem',
+                                      padding: '2px 8px',
+                                      borderRadius: '999px',
+                                      background: '#eef2ff',
+                                      color: '#4338ca',
+                                      border: '1px solid #c7d2fe',
+                                      fontWeight: 700,
+                                    }}
+                                  >
+                                    Selected
+                                  </span>
+                                )}
+                                {isCurrent && <span className="sub-plan-current-badge">Current</span>}
+                              </div>
+                            </div>
+
+                            <div className="sub-plan-price-row">
+                              <span className="sub-plan-price-main">{fmtINR(primaryPrice)}</span>
+                              <span className="sub-plan-price-unit">
+                                /{myBillingCycle === 'yearly' ? 'year' : 'month'}
+                              </span>
+                              <span className="sub-plan-price-alt">({secondaryPrice})</span>
+                            </div>
+
+                            <p className="sub-plan-desc">{p.description}</p>
+
+                            <ul className="sub-plan-bullets">
+                              <li>
+                                • Branches:{' '}
+                                <strong>{pLimits.maxBranches === null ? 'Unlimited' : pLimits.maxBranches}</strong>
+                              </li>
+                              <li>
+                                • Counters / Branch:{' '}
+                                <strong>
+                                  {pLimits.maxCountersPerBranch === null ? 'Unlimited' : pLimits.maxCountersPerBranch}
+                                </strong>
+                              </li>
+                              <li>
+                                • Products DB:{' '}
+                                <strong>
+                                  {pLimits.maxProducts === null
+                                    ? 'Unlimited'
+                                    : pLimits.maxProducts.toLocaleString('en-IN')}
+                                </strong>
+                              </li>
+                              <li>
+                                • Features: <strong>{unlockedCount} modules unlocked</strong>
+                              </li>
+                            </ul>
+
+                            {codeUpper === 'PRO' && (
+                              <div className="sub-pro-store-row" onClick={(e) => e.stopPropagation()}>
+                                {([3, 5] as const).map((stores) => {
+                                  const chosen = myProStoreOption === stores;
+                                  return (
+                                    <button
+                                      key={stores}
+                                      type="button"
+                                      className={`sub-pro-store-btn ${chosen ? 'active' : ''}`}
+                                      onClick={() => {
+                                        setMyProStoreOption(stores);
+                                        setSelectedCheckoutPlanCode(codeUpper);
+                                      }}
+                                    >
+                                      <div style={{ fontWeight: 800, fontSize: '0.76rem' }}>{stores} Stores</div>
+                                      <div style={{ fontSize: '0.67rem', opacity: 0.85 }}>
+                                        {stores} Br · {stores} Mgr · {stores === 5 ? 7 : 5} Cnt/Br
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                            <button
+                              type="button"
+                              className={isCurrent ? 'sub-btn-outline' : 'sub-btn-plum'}
+                              style={{ width: '100%', padding: '0.65rem 1rem' }}
+                              disabled={myRenewBusy}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openPlanRequestModal(p.code);
+                              }}
+                            >
+                              {isCurrent
+                                ? 'Renew This Plan'
+                                : targetRank > currentRank
+                                ? `Upgrade to ${p.name}`
+                                : `Switch to ${p.name}`}
+                            </button>
+                            <button
+                              type="button"
+                              className="sub-btn-outline"
+                              style={{ width: '100%', padding: '0.45rem 0.75rem', fontSize: '0.78rem' }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedCheckoutPlanCode(codeUpper);
+                              }}
+                            >
+                              {isSelected ? `Selected for Online Pay` : `Select for Online Pay`}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Authoritative Online Razorpay Checkout Panel */}
+                  {(() => {
+                    const chosenPlan =
+                      activePlans.find((p) => p.code.toUpperCase() === (selectedCheckoutPlanCode || mySub.planCode || '').toUpperCase()) ||
+                      activePlans[0];
+                    if (!chosenPlan) return null;
+                    const chosenAmountMinor =
+                      myBillingCycle === 'yearly' ? chosenPlan.yearlyPriceMinor : chosenPlan.monthlyPriceMinor;
+                    const isAlreadyPaidProvisioningIssue =
+                      mySub.paymentStatus === 'paid' &&
+                      ['payment_verified', 'provisioning', 'provisioning_failed'].includes(mySub.effectiveStatus);
+
+                    return (
+                      <div
+                        style={{
+                          marginTop: '1.25rem',
+                          padding: '1.15rem',
+                          borderRadius: '14px',
+                          border: '1.5px solid #e0e7ff',
+                          background: '#f8fafc',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '0.85rem',
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+                            <CreditCard size={18} color="#4f46e5" />
+                            <div>
+                              <div style={{ fontWeight: 800, fontSize: '0.96rem', color: '#0f172a' }}>
+                                Online Payment (Razorpay): {chosenPlan.name}
+                                {chosenPlan.code.toUpperCase() === 'PRO' ? ` (${myProStoreOption} Stores)` : ''} —{' '}
+                                {myBillingCycle === 'yearly' ? 'Yearly' : 'Monthly'}
+                              </div>
+                              <div style={{ fontSize: '0.8rem', color: '#64748b' }}>
+                                Payable Amount: <strong>{fmtINR(chosenAmountMinor)}</strong> (verified securely via Razorpay)
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        {isAlreadyPaidProvisioningIssue ? (
+                          <div style={{ fontSize: '0.84rem', color: '#92400e', fontWeight: 600 }}>
+                            Your payment is already verified. Please use &ldquo;Retry Workspace Setup&rdquo; above—no additional payment is needed.
+                          </div>
+                        ) : (
+                          <RazorpayCheckout
+                            paymentDetails={{
+                              planCode: chosenPlan.code,
+                              billingCycle: myBillingCycle,
+                              proStoreOption: chosenPlan.code.toUpperCase() === 'PRO' ? myProStoreOption : undefined,
+                              businessName: mySub.tenantName || 'Atriowings A2Z Billing',
+                              description: `${chosenPlan.name} Plan (${myBillingCycle})`,
+                              prefill: {
+                                name: mySub.customerName || undefined,
+                                email: mySub.customerEmail || undefined,
+                                contact: mySub.phone || undefined,
+                              },
+                            }}
+                            buttonLabel={`Pay ${fmtINR(chosenAmountMinor)} Online with Razorpay`}
+                            disabled={myRenewBusy || retryingProvisioning}
+                            onSuccess={async (result) => {
+                              if (result.subscription) {
+                                setMySub(result.subscription);
+                                onSubscriptionChangedRef.current?.(result.subscription);
+                              }
+                              showToastRef.current('Subscription activated successfully!', 'success');
+                              await loadAllData();
+                            }}
+                            onPending={async (result) => {
+                              showToastRef.current(result.message, 'warning');
+                              await loadAllData();
+                            }}
+                            onFailure={(result) => {
+                              showToastRef.current(result.message, 'error');
+                            }}
+                            onCancel={(result) => {
+                              showToastRef.current(result.message, 'info');
+                            }}
+                          />
+                        )}
+
+                        <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: '0.75rem' }}>
+                          <button
+                            type="button"
+                            onClick={() => setShowManualFallback((v) => !v)}
+                            style={{
+                              background: 'none',
+                              border: 'none',
+                              padding: 0,
+                              color: '#4f46e5',
+                              fontSize: '0.8rem',
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '0.35rem',
+                            }}
+                          >
+                            <ShieldCheck size={14} />
+                            {showManualFallback
+                              ? 'Hide Manual UPI / Bank Transfer Reference'
+                              : 'Paid via direct UPI / Bank Transfer? Submit Reference for Review'}
+                          </button>
+
+                          {showManualFallback && (
+                            <form
+                              onSubmit={(e) => handleManualReferenceSubmit(e, chosenPlan.code)}
+                              style={{ marginTop: '0.65rem', display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}
+                            >
+                              <input
+                                type="text"
+                                className="input"
+                                required
+                                placeholder="Enter UPI / Bank Transaction Reference ID"
+                                value={manualPaymentRef}
+                                onChange={(e) => setManualPaymentRef(e.target.value)}
+                                style={{ flex: '1 1 240px', padding: '0.5rem 0.75rem', borderRadius: '8px', border: '1px solid #cbd5e1' }}
+                              />
+                              <button
+                                type="submit"
+                                className="btn btn-secondary"
+                                disabled={myRenewBusy}
+                                style={{ fontWeight: 700, fontSize: '0.82rem' }}
+                              >
+                                {myRenewBusy ? 'Submitting...' : 'Submit for Developer Approval'}
+                              </button>
+                            </form>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </>
+              )}
             </section>
           )}
 

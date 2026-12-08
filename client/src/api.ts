@@ -4392,6 +4392,7 @@ export async function fetchPublicPlans() {
 export async function createSubscriptionPaymentOrder(payload: {
   planCode: string;
   billingCycle: BillingCycle;
+  proStoreOption?: ProStoreOption | null;
 }) {
   return api<{
     success: boolean;
@@ -4402,6 +4403,7 @@ export async function createSubscriptionPaymentOrder(payload: {
     amountMinor: number;
     currency: string;
     planCode: string;
+    proStoreOption?: number | null;
     billingCycle: BillingCycle;
   }>('/api/billing/subscription/create-order', {
     method: 'POST',
@@ -4417,6 +4419,7 @@ export async function verifySubscriptionPayment(payload: {
 }) {
   return api<{
     success: boolean;
+    alreadyProcessed?: boolean;
     provisioning: {
       tenantId: string;
       databaseName: string;
@@ -4428,6 +4431,27 @@ export async function verifySubscriptionPayment(payload: {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export async function fetchSubscriptionOrderStatus(orderId: string) {
+  return api<{
+    success: boolean;
+    orderId: string;
+    gatewayOrderId: string | null;
+    gateway: string;
+    status: 'created' | 'paid' | 'failed';
+    planCode: string;
+    proStoreOption: number | null;
+    billingCycle: BillingCycle;
+    amountMinor: number;
+    currency: string;
+    paymentVerified: boolean;
+    failureReason: string | null;
+    verifiedAt: string | null;
+    createdAt: string | null;
+    provisioningStatus: string | null;
+    subscription?: TenantSubscriptionInfo;
+  }>(`/api/billing/subscription/order/${encodeURIComponent(orderId)}`);
 }
 
 export async function fetchProvisioningStatus() {
