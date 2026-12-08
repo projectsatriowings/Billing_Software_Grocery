@@ -93,6 +93,7 @@ import { ModuleManagementView } from './components/settings/ModuleManagementView
 import { SubscriptionManagementView } from './components/settings/SubscriptionManagementView';
 import { DeveloperSubscriptionPortal, type DeveloperSection } from './components/settings/DeveloperSubscriptionPortal';
 import { PlanAccessControlView } from './components/settings/PlanAccessControlView';
+import { DefaultFeaturePricingView } from './components/settings/DefaultFeaturePricingView';
 import { SubscriptionRestrictedView } from './components/common/SubscriptionRestrictedView';
 import { DeveloperModeModal } from './components/common/DeveloperModeModal';
 import { DeveloperModeIndicator } from './components/common/DeveloperModeIndicator';
@@ -208,6 +209,7 @@ import {
   CheckCircle2,
   Database,
   Sliders,
+  IndianRupee,
 } from 'lucide-react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { PrintBarcodeModal } from './components/PrintBarcodeModal';
@@ -1539,6 +1541,7 @@ export function App() {
       'Active Customers',
       'Plan Management',
       'Plan Access Control',
+      'Default Feature Pricing',
       'Subscription History',
       'Tenant Databases',
       'Module Management',
@@ -9388,6 +9391,7 @@ export function App() {
                       { tab: 'Active Customers', label: 'Active Customers', icon: CheckCircle2 },
                       { tab: 'Plan Management', label: 'Plan Management', icon: Crown },
                       { tab: 'Plan Access Control', label: 'Plan Access Control', icon: Sliders },
+                      { tab: 'Default Feature Pricing', label: 'Default Feature Pricing', icon: IndianRupee },
                       { tab: 'Subscription History', label: 'Subscription History', icon: History },
                       { tab: 'Tenant Databases', label: 'Tenant Databases', icon: Database },
                       { tab: 'Module Management', label: 'Module Management', icon: Layers },
@@ -10363,7 +10367,7 @@ export function App() {
                 isDeveloperMode={isDeveloperMode}
                 onLock={() => {
                   setIsDeveloperMode(false);
-                  if (activeSettingsTab === 'Module Management' || activeSettingsTab === 'Plan Access Control') {
+                  if (activeSettingsTab === 'Module Management' || activeSettingsTab === 'Plan Access Control' || activeSettingsTab === 'Default Feature Pricing') {
                     setActiveSettingsTab('General');
                   }
                 }}
@@ -17341,6 +17345,8 @@ export function App() {
                       />
                     ) : isDeveloperUser && activeSettingsTab === 'Plan Access Control' ? (
                       <PlanAccessControlView showToast={showToast} />
+                    ) : isDeveloperUser && activeSettingsTab === 'Default Feature Pricing' ? (
+                      <DefaultFeaturePricingView showToast={showToast} />
                     ) : isDeveloperUser && activeSettingsTab === 'Module Management' ? (
                       <ModuleManagementView
                         onModuleAccessUpdated={(newCfg) => setModuleAccessConfig(newCfg)}

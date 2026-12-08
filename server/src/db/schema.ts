@@ -2955,6 +2955,23 @@ export const MIGRATIONS: Migration[] = [
       `ALTER TABLE purchases ALTER COLUMN supplier_id DROP NOT NULL`,
     ],
   },
+  {
+    version: 94,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS platform_feature_prices (
+        feature_key TEXT PRIMARY KEY,
+        monthly_price_inr INTEGER NOT NULL CHECK (monthly_price_inr >= 0),
+        updated_by TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+    ],
+  },
+  {
+    version: 95,
+    statements: [
+      `ALTER TABLE customer_subscriptions ADD COLUMN IF NOT EXISTS addon_requests JSONB NOT NULL DEFAULT '[]'::jsonb`,
+    ],
+  },
 ];
 
 /**

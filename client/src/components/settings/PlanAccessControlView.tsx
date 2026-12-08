@@ -12,8 +12,11 @@ import {
   Layers,
   ShieldCheck,
   Sparkles,
+  Clock,
+  XCircle,
 } from 'lucide-react';
 import {
+  decideAdminAddonRequest,
   fetchAdminPlans,
   fetchAdminSubscriptions,
   updateAdminPlan,
@@ -70,6 +73,7 @@ export const PlanAccessControlView: React.FC<PlanAccessControlViewProps> = ({ sh
   const [draftModules, setDraftModules] = useState<Partial<Record<FeatureKey, boolean>>>({});
   const [draftLimits, setDraftLimits] = useState<PlanLimitOverrides>({});
   const [savingClient, setSavingClient] = useState(false);
+  const [decidingRequestId, setDecidingRequestId] = useState<string | null>(null);
 
   const showToastRef = useRef(showToast);
   showToastRef.current = showToast;
@@ -133,7 +137,9 @@ export const PlanAccessControlView: React.FC<PlanAccessControlViewProps> = ({ sh
       );
     }
     setDraftModules(mergedFeatures);
-    setDraftLimits({ ...(selectedCustomer.limitOverrides || {}) });
+    const nextLimits = { ...(selectedCustomer.limitOverrides || {}) };
+    delete nextLimits.featurePrices;
+    setDraftLimits(nextLimits);
   }, [selectedCustomer, featureCatalog]);
 
   const filteredCustomers = useMemo(() => {
@@ -248,6 +254,27 @@ export const PlanAccessControlView: React.FC<PlanAccessControlViewProps> = ({ sh
     }
   };
 
+  const handleDecideAddonRequest = async (
+    tenantId: string,
+    requestId: string,
+    decision: 'approve' | 'reject'
+  ) => {
+    setDecidingRequestId(requestId);
+    try {
+      const res = await decideAdminAddonRequest(tenantId, requestId, decision);
+      if (res?.subscription) {
+        setCustomers((prev) =>
+          prev.map((c) => (c.tenantId === tenantId ? { ...c, ...res.subscription } : c))
+        );
+      }
+      showToast(res?.message || (decision === 'approve' ? 'Add-on enabled!' : 'Add-on request rejected.'), 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to process add-on request', 'error');
+    } finally {
+      setDecidingRequestId(null);
+    }
+  };
+
   const updateDraftLimit = <K extends keyof PlanLimitOverrides>(key: K, value: PlanLimitOverrides[K]) => {
     setDraftLimits((prev) => {
       const next = { ...prev, [key]: value };
@@ -326,8 +353,17 @@ export const PlanAccessControlView: React.FC<PlanAccessControlViewProps> = ({ sh
         <div className="pac-client-layout">
           {/* Left Panel: Client Picker */}
           <div className="pac-card">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.65rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.65rem', gap: '6px' }}>
               <span style={{ fontSize: '0.84rem', fontWeight: 800 }}>Customers ({filteredCustomers.length})</span>
+              {(() => {
+                const totalPending = customers.reduce((sum, c) => sum + (c.pendingAddonRequests?.length || 0), 0);
+                if (totalPending === 0) return null;
+                return (
+                  <span style={{ fontSize: '0.68rem', fontWeight: 800, padding: '2px 8px', borderRadius: '999px', background: '#fef3c7', color: '#b45309', border: '1px solid #fcd34d' }}>
+                    {totalPending} Pending Req{totalPending === 1 ? '' : 's'}
+                  </span>
+                );
+              })()}
             </div>
 
             <div style={{ position: 'relative', marginBottom: '0.6rem' }}>
@@ -373,6 +409,7 @@ export const PlanAccessControlView: React.FC<PlanAccessControlViewProps> = ({ sh
                 const modCnt = Object.keys(c.moduleOverrides || {}).length;
                 const limCnt = Object.keys(c.limitOverrides || {}).length;
                 const customCnt = modCnt + limCnt;
+                const pendingCnt = (c.pendingAddonRequests || []).length;
                 return (
                   <button
                     key={c.tenantId}
@@ -384,11 +421,18 @@ export const PlanAccessControlView: React.FC<PlanAccessControlViewProps> = ({ sh
                       <span style={{ fontWeight: 800, fontSize: '0.84rem', color: '#1f1620', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {c.tenantName || c.tenantId}
                       </span>
-                      {customCnt > 0 && (
-                        <span style={{ fontSize: '0.65rem', fontWeight: 800, padding: '1px 6px', borderRadius: '999px', background: '#f3e8ff', color: '#6b21a8', flexShrink: 0 }}>
-                          {customCnt} Custom
-                        </span>
-                      )}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                        {pendingCnt > 0 && (
+                          <span style={{ fontSize: '0.64rem', fontWeight: 800, padding: '1px 6px', borderRadius: '999px', background: '#fef3c7', color: '#b45309', border: '1px solid #f59e0b' }}>
+                            {pendingCnt} Pending
+                          </span>
+                        )}
+                        {customCnt > 0 && (
+                          <span style={{ fontSize: '0.65rem', fontWeight: 800, padding: '1px 6px', borderRadius: '999px', background: '#f3e8ff', color: '#6b21a8' }}>
+                            {customCnt} Custom
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                       <span style={{ ...planPillStyle(c.planCode), fontSize: '0.67rem', fontWeight: 700, padding: '1px 7px', borderRadius: '999px' }}>
@@ -466,6 +510,122 @@ export const PlanAccessControlView: React.FC<PlanAccessControlViewProps> = ({ sh
                   </button>
                 </div>
               </div>
+
+              {/* Pending Add-on Feature Requests for this Customer */}
+              {(selectedCustomer.pendingAddonRequests || []).length > 0 && (
+                <div
+                  className="pac-card"
+                  style={{
+                    background: '#fffbeb',
+                    border: '1.5px solid #fcd34d',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.75rem',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                      <Clock size={18} color="#b45309" />
+                      <h4 style={{ margin: 0, fontSize: '0.95rem', fontWeight: 800, color: '#92400e' }}>
+                        Pending Add-on Feature Requests ({selectedCustomer.pendingAddonRequests!.length})
+                      </h4>
+                    </div>
+                    <span style={{ fontSize: '0.74rem', fontWeight: 700, color: '#b45309' }}>
+                      Accept to enable immediately for this client
+                    </span>
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                    {selectedCustomer.pendingAddonRequests!.map((req) => {
+                      const busy = decidingRequestId === req.id;
+                      return (
+                        <div
+                          key={req.id}
+                          style={{
+                            background: '#ffffff',
+                            border: '1px solid #fde68a',
+                            borderRadius: '11px',
+                            padding: '0.8rem 0.95rem',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            flexWrap: 'wrap',
+                            gap: '0.75rem',
+                          }}
+                        >
+                          <div style={{ minWidth: '220px', flex: 1 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                              <span style={{ fontWeight: 800, fontSize: '0.88rem', color: '#0f172a' }}>
+                                {req.featureLabel}
+                              </span>
+                              <span style={{ fontSize: '0.7rem', fontWeight: 800, padding: '2px 8px', borderRadius: '999px', background: '#fef3c7', color: '#b45309' }}>
+                                {req.billingCycle.toUpperCase()} • {fmtINR(req.amountMinor)}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: '0.75rem', color: '#64748b', marginTop: '3px' }}>
+                              Requested by <strong>{req.requestedByName || 'Business Owner'}</strong> on{' '}
+                              {new Date(req.requestedAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}
+                              {req.paymentRef ? ` • TXN/UTR: ${req.paymentRef}` : ''}
+                            </div>
+                            {req.notes && (
+                              <div style={{ fontSize: '0.75rem', color: '#475569', marginTop: '3px', fontStyle: 'italic' }}>
+                                &ldquo;{req.notes}&rdquo;
+                              </div>
+                            )}
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleDecideAddonRequest(selectedCustomer.tenantId, req.id, 'approve')}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                padding: '0.48rem 0.9rem',
+                                borderRadius: '8px',
+                                border: 'none',
+                                background: '#059669',
+                                color: '#ffffff',
+                                fontSize: '0.78rem',
+                                fontWeight: 700,
+                                cursor: busy ? 'not-allowed' : 'pointer',
+                                opacity: busy ? 0.6 : 1,
+                              }}
+                            >
+                              <Check size={14} />
+                              <span>{busy ? 'Processing...' : 'Accept & Enable'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleDecideAddonRequest(selectedCustomer.tenantId, req.id, 'reject')}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                padding: '0.48rem 0.85rem',
+                                borderRadius: '8px',
+                                border: '1px solid #fecaca',
+                                background: '#fef2f2',
+                                color: '#dc2626',
+                                fontSize: '0.78rem',
+                                fontWeight: 700,
+                                cursor: busy ? 'not-allowed' : 'pointer',
+                                opacity: busy ? 0.6 : 1,
+                              }}
+                            >
+                              <XCircle size={14} />
+                              <span>Reject</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Capacity & Multi-Branch Overrides */}
               <div className="pac-card">
@@ -742,30 +902,42 @@ export const PlanAccessControlView: React.FC<PlanAccessControlViewProps> = ({ sh
                           const enabled = Boolean(draftModules[f.key]);
                           const planDefault = Boolean(selectedCustomer.planFeatures?.[f.key]);
                           const isOverride = enabled !== planDefault;
+                          const pendingFeatureReq = (selectedCustomer.pendingAddonRequests || []).find((r) => r.featureKey === f.key && r.status === 'pending');
                           return (
-                            <div key={f.key} className={`pac-feature-tile ${isOverride ? 'override' : ''}`}>
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontWeight: 700, fontSize: '0.82rem', display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
-                                  <span>{f.label}</span>
-                                  {isOverride && (
-                                    <span style={{ fontSize: '0.62rem', fontWeight: 800, padding: '1px 5px', borderRadius: '999px', background: '#f3e8ff', color: '#6b21a8' }}>
-                                      Override
-                                    </span>
-                                  )}
+                            <div
+                              key={f.key}
+                              className={`pac-feature-tile ${isOverride ? 'override' : ''}`}
+                              style={pendingFeatureReq ? { borderColor: '#f59e0b', background: '#fffbeb' } : undefined}
+                            >
+                              <div className="pac-feature-tile-top">
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontWeight: 700, fontSize: '0.82rem', display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                                    <span>{f.label}</span>
+                                    {pendingFeatureReq && (
+                                      <span style={{ fontSize: '0.62rem', fontWeight: 800, padding: '1px 6px', borderRadius: '999px', background: '#fef3c7', color: '#b45309', border: '1px solid #f59e0b' }}>
+                                        Pending Request
+                                      </span>
+                                    )}
+                                    {isOverride && (
+                                      <span style={{ fontSize: '0.62rem', fontWeight: 800, padding: '1px 5px', borderRadius: '999px', background: '#f3e8ff', color: '#6b21a8' }}>
+                                        Override
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div style={{ fontSize: '0.7rem', color: '#64748b', marginTop: '2px' }}>
+                                    Plan default: {planDefault ? 'On' : 'Off'}
+                                  </div>
                                 </div>
-                                <div style={{ fontSize: '0.7rem', color: '#64748b', marginTop: '2px' }}>
-                                  Plan default: {planDefault ? 'On' : 'Off'}
-                                </div>
+                                <button
+                                  type="button"
+                                  className={`pac-switch ${enabled ? 'on' : ''}`}
+                                  onClick={() => setDraftModules((prev) => ({ ...prev, [f.key]: !enabled }))}
+                                  aria-pressed={enabled}
+                                  aria-label={`Toggle ${f.label}`}
+                                >
+                                  <span className="pac-switch-thumb" />
+                                </button>
                               </div>
-                              <button
-                                type="button"
-                                className={`pac-switch ${enabled ? 'on' : ''}`}
-                                onClick={() => setDraftModules((prev) => ({ ...prev, [f.key]: !enabled }))}
-                                aria-pressed={enabled}
-                                aria-label={`Toggle ${f.label}`}
-                              >
-                                <span className="pac-switch-thumb" />
-                              </button>
                             </div>
                           );
                         })}

@@ -246,13 +246,78 @@
 .pac-feature-tile {
   border: 1px solid #eae4ea;
   border-radius: 11px;
-  padding: 0.72rem 0.85rem;
+  padding: 0.75rem 0.85rem;
   background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.pac-feature-tile-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.65rem;
-  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.pac-feature-price-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-top: 0.48rem;
+  border-top: 1px dashed #ece6ec;
+}
+
+.pac-feature-price-label {
+  font-size: 0.71rem;
+  font-weight: 700;
+  color: #64748b;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pac-feature-price-input-wrap {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid #d8cfd8;
+  border-radius: 7px;
+  background: #faf8fa;
+  padding: 0 0.45rem;
+  height: 28px;
+  gap: 2px;
+}
+
+.pac-feature-price-input-wrap:focus-within {
+  border-color: #3b1e36;
+  background: #ffffff;
+  box-shadow: 0 0 0 2px rgba(59, 30, 54, 0.12);
+}
+
+.pac-feature-price-currency {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: #475569;
+}
+
+.pac-feature-price-input {
+  width: 56px;
+  border: none;
+  background: transparent;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #1f1620;
+  text-align: right;
+  outline: none;
+  font-family: inherit;
+}
+
+.pac-feature-price-unit {
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: #64748b;
 }
 
 .pac-feature-tile.override {

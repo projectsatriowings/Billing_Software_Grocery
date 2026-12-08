@@ -1091,6 +1091,79 @@ export function registerWholesaleInvoices(r: Router) {
     return { invoice: mapWholesaleInvoiceRow(updated) };
   });
 
+  // 5b. DELETE WHOLESALE INVOICE (Restores stock & removes invoice, lines, and payments)
+  r.delete('/api/wholesale/invoices/:id', requireFeature('wholesale'), requirePerm('sell'), async (ctx) => {
+    const tenantId = ctx.user!.tenantId;
+    let deletedId = '';
+    let deletedNumber = '';
+
+    await ctx.db.tx(async (q) => {
+      const inv = await q.one<any>(
+        'SELECT * FROM wholesale_invoices WHERE id = ? AND tenant_id = ? FOR UPDATE',
+        [ctx.params.id, tenantId]
+      );
+      if (!inv) throw notFound('Wholesale invoice');
+
+      const linkedChildren = await q.one<{ cnt: number }>(
+        'SELECT COUNT(*)::int AS cnt FROM wholesale_invoices WHERE linked_invoice_id = ? AND tenant_id = ?',
+        [inv.id, tenantId]
+      );
+      if (Number(linkedChildren?.cnt || 0) > 0) {
+        throw bad('Cannot delete this wholesale invoice because it has linked returns/credit notes. Delete those first.');
+      }
+
+      const lines = await q.query<any>(
+        'SELECT item_id FROM wholesale_invoice_lines WHERE wholesale_invoice_id = ?',
+        [inv.id]
+      );
+      const affectedItemIds = Array.from(
+        new Set(lines.map((l: any) => l.itemId ?? l.item_id).filter(Boolean))
+      ) as string[];
+      const invBranchId = inv.branchId ?? inv.branch_id ?? null;
+
+      await q.exec(
+        `DELETE FROM stock_moves
+         WHERE tenant_id = ? AND ref_id = ? AND ref_type IN ('wholesale_invoice', 'wholesale_void', 'wholesale_credit_note', 'wholesale', 'wholesale_return')`,
+        [tenantId, inv.id]
+      );
+
+      await q.exec(
+        'DELETE FROM wholesale_payments WHERE wholesale_invoice_id = ? AND tenant_id = ?',
+        [inv.id, tenantId]
+      );
+      await q.exec(
+        'DELETE FROM wholesale_invoice_lines WHERE wholesale_invoice_id = ? AND tenant_id = ?',
+        [inv.id, tenantId]
+      );
+      await q.exec(
+        'DELETE FROM wholesale_invoices WHERE id = ? AND tenant_id = ?',
+        [inv.id, tenantId]
+      );
+
+      if (affectedItemIds.length > 0 && invBranchId) {
+        await syncItemStockStatus(q, tenantId, affectedItemIds, invBranchId);
+      }
+
+      await audit(q, ctx, {
+        action: 'wholesale_invoice.delete',
+        entity: 'wholesale_invoice',
+        entityId: inv.id,
+        detail: {
+          number: inv.number,
+          customerName: inv.customerName ?? inv.customer_name ?? null,
+          totalMinor: Number(inv.totalMinor ?? inv.total_minor ?? 0),
+        },
+      });
+
+      deletedId = inv.id;
+      deletedNumber = inv.number;
+    });
+
+    invalidateTodayDashboardCache(tenantId);
+
+    return { ok: true, id: deletedId, number: deletedNumber };
+  });
+
   // 6. WHOLESALE PRODUCT RETURN / CREDIT NOTE
   r.post('/api/wholesale/invoices/:id/returns', requireFeature('wholesale'), requirePerm('sell'), async (ctx) => {
     const tenantId = ctx.user!.tenantId;
