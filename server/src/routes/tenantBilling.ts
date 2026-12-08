@@ -293,14 +293,34 @@ async function markTenantPaymentVerifiedAndProvision(
 
   invalidateSubscriptionCache(params.tenantId);
 
-  // Trigger idempotent database readiness check / Neon database provisioning & migrations
-  const provResult = await provisionTenantDatabase(masterDb, params.tenantId, {
+  // Start idempotent database readiness check / Neon provisioning.
+  // Race against a 400ms budget so verify-payment responds immediately instead of blocking 30-60s on remote Neon migrations.
+  const provPromise = provisionTenantDatabase(masterDb, params.tenantId, {
     actorId: params.actorId || undefined,
     actorName: params.actorName || `${params.gateway || 'Payment'} Provisioner`,
   });
+  provPromise.catch(() => {});
+
+  const fastResult = await Promise.race([
+    provPromise,
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 400)),
+  ]);
 
   const subscription = await getTenantSubscription(masterDb, params.tenantId, { skipCache: true });
-  return { alreadyProcessed: false, provisioning: provResult, subscription };
+  if (fastResult) {
+    return { alreadyProcessed: false, provisioning: fastResult, subscription };
+  }
+
+  return {
+    alreadyProcessed: false,
+    provisioning: {
+      tenantId: params.tenantId,
+      databaseName: '',
+      databaseHost: null,
+      provisioningStatus: 'provisioning',
+    },
+    subscription,
+  };
 }
 
 export function registerTenantBilling(r: Router) {
@@ -477,7 +497,7 @@ export function registerTenantBilling(r: Router) {
     const orderParam = String(ctx.params.orderId || '').trim();
     if (!orderParam) throw bad('Order ID is required.', 'VALIDATION');
 
-    const order = await ctx.masterDb.one<any>(
+    let order = await ctx.masterDb.one<any>(
       `SELECT id, tenant_id, plan_code, pro_store_option, billing_cycle, amount_minor, currency,
               gateway, gateway_order_id, status, failure_reason, verified_at, created_at
        FROM platform_payment_orders
@@ -486,6 +506,55 @@ export function registerTenantBilling(r: Router) {
       [tenantId, orderParam, orderParam]
     );
     if (!order) throw notFound('Subscription payment order');
+
+    // Self-healing reconciliation: if order is still 'created' in DB, check Razorpay order payments directly
+    const gwOrderId = order.gatewayOrderId ?? order.gateway_order_id ?? null;
+    if (
+      order.status === 'created' &&
+      order.gateway === 'razorpay' &&
+      gwOrderId &&
+      env.platformRazorpayKeyId &&
+      env.platformRazorpayKeySecret
+    ) {
+      try {
+        const basicAuth = Buffer.from(
+          `${env.platformRazorpayKeyId.trim()}:${env.platformRazorpayKeySecret.trim()}`
+        ).toString('base64');
+        const rzpRes = await fetch(
+          `https://api.razorpay.com/v1/orders/${encodeURIComponent(String(gwOrderId))}/payments`,
+          {
+            method: 'GET',
+            headers: { Authorization: `Basic ${basicAuth}` },
+            signal: AbortSignal.timeout(4000),
+          }
+        );
+        if (rzpRes.ok) {
+          const rzpData = (await rzpRes.json().catch(() => ({}))) as any;
+          const items = Array.isArray(rzpData?.items) ? rzpData.items : [];
+          const captured = items.find((p: any) => p?.status === 'captured');
+          if (captured?.id) {
+            await markTenantPaymentVerifiedAndProvision(ctx.masterDb, {
+              tenantId,
+              paymentRef: String(captured.id),
+              orderId: order.id,
+              gateway: 'razorpay',
+              actorId: ctx.user!.id,
+              actorName: ctx.user!.name,
+            });
+            order = await ctx.masterDb.one<any>(
+              `SELECT id, tenant_id, plan_code, pro_store_option, billing_cycle, amount_minor, currency,
+                      gateway, gateway_order_id, status, failure_reason, verified_at, created_at
+               FROM platform_payment_orders
+               WHERE id = ?
+               LIMIT 1`,
+              [order.id]
+            );
+          }
+        }
+      } catch {
+        /* ignore transient Razorpay lookup errors and return stored DB state */
+      }
+    }
 
     const tenant = await ctx.masterDb.one<any>(
       'SELECT provisioning_status FROM tenants WHERE id = ? LIMIT 1',

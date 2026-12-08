@@ -1175,126 +1175,226 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
         );
       })()}
 
-      {/* MODAL 2: REQUEST PLAN RENEWAL / UPGRADE */}
-      {planModalOpen && mySub && (
-        <div
-          className="sub-modal-backdrop"
-          role="presentation"
-          onClick={() => !myRenewBusy && setPlanModalOpen(false)}
-        >
+      {/* MODAL 2: PLAN RENEWAL / UPGRADE WITH RAZORPAY CHECKOUT */}
+      {planModalOpen && mySub && (() => {
+        const modalPlanObj = orderedPlans.find((p) => p.code.toUpperCase() === modalPlanCode.toUpperCase());
+        const modalAmountMinor = modalPlanObj
+          ? modalCycle === 'yearly'
+            ? modalPlanObj.yearlyPriceMinor
+            : modalPlanObj.monthlyPriceMinor
+          : 0;
+        const isAlreadyPaidProvIssue =
+          mySub.paymentStatus === 'paid' &&
+          ['payment_verified', 'provisioning', 'provisioning_failed'].includes(mySub.effectiveStatus);
+
+        return (
           <div
-            className="sub-modal-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="sub-plan-modal-title"
-            onClick={(e) => e.stopPropagation()}
+            className="sub-modal-backdrop"
+            role="presentation"
+            onClick={() => !myRenewBusy && setPlanModalOpen(false)}
           >
-            <div className="sub-modal-header">
-              <h3 id="sub-plan-modal-title" className="sub-modal-title">Request Plan Renewal / Upgrade</h3>
-              <button
-                type="button"
-                className="sub-modal-close"
-                onClick={() => !myRenewBusy && setPlanModalOpen(false)}
-                aria-label="Close"
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <form onSubmit={handleSubmitPlanRequest} className="sub-modal-body">
-              <div className="sub-modal-field">
-                <label className="sub-modal-label" htmlFor="sub-plan-select">Select Plan</label>
-                <select
-                  id="sub-plan-select"
-                  className="sub-modal-select"
-                  value={modalPlanCode}
-                  onChange={(e) => setModalPlanCode(e.target.value)}
-                >
-                  {orderedPlans.map((p) => (
-                    <option key={p.id} value={p.code.toUpperCase()}>
-                      {p.name} ({p.code.toUpperCase()})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {modalPlanCode === 'PRO' && (
-                <div className="sub-modal-field">
-                  <span className="sub-modal-label">Pro Store Tier</span>
-                  <div className="sub-pro-store-row" style={{ marginTop: 0 }}>
-                    {([3, 5] as const).map((stores) => (
-                      <button
-                        key={stores}
-                        type="button"
-                        className={`sub-pro-store-btn ${modalProStores === stores ? 'active' : ''}`}
-                        onClick={() => setModalProStores(stores)}
-                      >
-                        <div style={{ fontWeight: 800, fontSize: '0.78rem' }}>{stores} Stores</div>
-                        <div style={{ fontSize: '0.7rem', opacity: 0.85 }}>
-                          {stores} Br · {stores} Mgr · {stores === 5 ? 7 : 5} Cnt/Br
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div className="sub-modal-field">
-                <label className="sub-modal-label" htmlFor="sub-plan-cycle">Billing Cycle</label>
-                <select
-                  id="sub-plan-cycle"
-                  className="sub-modal-select"
-                  value={modalCycle}
-                  onChange={(e) => setModalCycle(e.target.value as 'monthly' | 'yearly')}
-                >
-                  <option value="monthly">Monthly</option>
-                  <option value="yearly">Yearly</option>
-                </select>
-              </div>
-
-              <div className="sub-modal-field">
-                <label className="sub-modal-label" htmlFor="sub-plan-ref">Payment Reference / UPI TXN ID (Optional)</label>
-                <input
-                  id="sub-plan-ref"
-                  type="text"
-                  className="sub-modal-input"
-                  placeholder="Enter UTR / Transaction ID if paid"
-                  value={modalPaymentRef}
-                  onChange={(e) => setModalPaymentRef(e.target.value)}
-                />
-              </div>
-
-              <div className="sub-modal-field">
-                <label className="sub-modal-label" htmlFor="sub-plan-notes">Notes (Optional)</label>
-                <textarea
-                  id="sub-plan-notes"
-                  className="sub-modal-textarea"
-                  placeholder="Any remarks for verification..."
-                  value={modalNotes}
-                  onChange={(e) => setModalNotes(e.target.value)}
-                />
-              </div>
-
-              <div className="sub-modal-footer">
+            <div
+              className="sub-modal-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="sub-plan-modal-title"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="sub-modal-header">
+                <h3 id="sub-plan-modal-title" className="sub-modal-title">Plan Renewal / Upgrade</h3>
                 <button
                   type="button"
-                  className="sub-modal-btn-cancel"
-                  onClick={() => setPlanModalOpen(false)}
-                  disabled={myRenewBusy}
+                  className="sub-modal-close"
+                  onClick={() => !myRenewBusy && setPlanModalOpen(false)}
+                  aria-label="Close"
                 >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="sub-btn-plum"
-                  disabled={myRenewBusy}
-                >
-                  {myRenewBusy ? 'Submitting...' : 'Submit Request'}
+                  <X size={18} />
                 </button>
               </div>
-            </form>
+              <div className="sub-modal-body">
+                <div className="sub-modal-field">
+                  <label className="sub-modal-label" htmlFor="sub-plan-select">Select Plan</label>
+                  <select
+                    id="sub-plan-select"
+                    className="sub-modal-select"
+                    value={modalPlanCode}
+                    onChange={(e) => setModalPlanCode(e.target.value)}
+                  >
+                    {orderedPlans.map((p) => (
+                      <option key={p.id} value={p.code.toUpperCase()}>
+                        {p.name} ({p.code.toUpperCase()})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {modalPlanCode === 'PRO' && (
+                  <div className="sub-modal-field">
+                    <span className="sub-modal-label">Pro Store Tier</span>
+                    <div className="sub-pro-store-row" style={{ marginTop: 0 }}>
+                      {([3, 5] as const).map((stores) => (
+                        <button
+                          key={stores}
+                          type="button"
+                          className={`sub-pro-store-btn ${modalProStores === stores ? 'active' : ''}`}
+                          onClick={() => setModalProStores(stores)}
+                        >
+                          <div style={{ fontWeight: 800, fontSize: '0.78rem' }}>{stores} Stores</div>
+                          <div style={{ fontSize: '0.7rem', opacity: 0.85 }}>
+                            {stores} Br · {stores} Mgr · {stores === 5 ? 7 : 5} Cnt/Br
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="sub-modal-field">
+                  <label className="sub-modal-label" htmlFor="sub-plan-cycle">Billing Cycle</label>
+                  <select
+                    id="sub-plan-cycle"
+                    className="sub-modal-select"
+                    value={modalCycle}
+                    onChange={(e) => setModalCycle(e.target.value as 'monthly' | 'yearly')}
+                  >
+                    <option value="monthly">Monthly</option>
+                    <option value="yearly">Yearly</option>
+                  </select>
+                </div>
+
+                {modalPlanObj && (
+                  <div className="sub-addon-summary-box" style={{ marginBottom: '0.5rem' }}>
+                    <div className="sub-addon-tariff-row" style={{ marginTop: 0 }}>
+                      <span className="sub-addon-tariff-label">
+                        {modalPlanObj.name}
+                        {modalPlanCode === 'PRO' ? ` (${modalProStores} Stores)` : ''} —{' '}
+                        {modalCycle === 'yearly' ? 'Yearly' : 'Monthly'}
+                      </span>
+                      <span className="sub-addon-tariff-price">{fmtINR(modalAmountMinor)}</span>
+                    </div>
+                  </div>
+                )}
+
+                {plansLoadError || !modalPlanObj ? (
+                  <div style={{ fontSize: '0.84rem', color: '#991b1b', fontWeight: 600 }}>
+                    {plansLoadError || 'Live plan pricing is unavailable. Please close and retry loading plans.'}
+                  </div>
+                ) : isAlreadyPaidProvIssue ? (
+                  <div style={{ fontSize: '0.84rem', color: '#92400e', fontWeight: 600 }}>
+                    Your payment is already verified. Please use &ldquo;Retry Workspace Setup&rdquo; on the main subscription banner—no additional payment is needed.
+                  </div>
+                ) : (
+                  <RazorpayCheckout
+                    paymentDetails={{
+                      planCode: modalPlanObj.code,
+                      billingCycle: modalCycle,
+                      proStoreOption: modalPlanCode === 'PRO' ? modalProStores : undefined,
+                      businessName: mySub.tenantName || 'Atriowings A2Z Billing',
+                      description: `${modalPlanObj.name} Plan (${modalCycle})`,
+                      prefill: {
+                        name: mySub.customerName || undefined,
+                        email: mySub.customerEmail || undefined,
+                        contact: mySub.phone || undefined,
+                      },
+                    }}
+                    buttonLabel={`Pay ${fmtINR(modalAmountMinor)} Online with Razorpay`}
+                    disabled={myRenewBusy || retryingProvisioning}
+                    onSuccess={async (result) => {
+                      setPlanModalOpen(false);
+                      if (result.subscription) {
+                        setMySub(result.subscription);
+                        onSubscriptionChangedRef.current?.(result.subscription);
+                      }
+                      showToastRef.current('Subscription activated successfully!', 'success');
+                      await loadAllData();
+                    }}
+                    onPending={async (result) => {
+                      showToastRef.current(result.message, 'warning');
+                      await loadAllData();
+                    }}
+                    onFailure={(result) => {
+                      showToastRef.current(result.message, 'error');
+                    }}
+                    onCancel={(result) => {
+                      showToastRef.current(result.message, 'info');
+                    }}
+                  />
+                )}
+
+                <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: '0.75rem', marginTop: '0.25rem' }}>
+                  <button
+                    type="button"
+                    onClick={() => setShowManualFallback((v) => !v)}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      padding: 0,
+                      color: '#4f46e5',
+                      fontSize: '0.8rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.35rem',
+                    }}
+                  >
+                    <ShieldCheck size={14} />
+                    {showManualFallback
+                      ? 'Hide Manual UPI / Bank Transfer Reference'
+                      : 'Or submit manual UPI / Bank Transfer reference for Developer approval'}
+                  </button>
+
+                  {showManualFallback && (
+                    <form onSubmit={handleSubmitPlanRequest} style={{ marginTop: '0.65rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                      <div className="sub-modal-field" style={{ marginBottom: 0 }}>
+                        <label className="sub-modal-label" htmlFor="sub-plan-ref">Payment Reference / UPI TXN ID *</label>
+                        <input
+                          id="sub-plan-ref"
+                          type="text"
+                          className="sub-modal-input"
+                          required
+                          placeholder="Enter UTR / Transaction ID if paid"
+                          value={modalPaymentRef}
+                          onChange={(e) => setModalPaymentRef(e.target.value)}
+                        />
+                      </div>
+
+                      <div className="sub-modal-field" style={{ marginBottom: 0 }}>
+                        <label className="sub-modal-label" htmlFor="sub-plan-notes">Notes (Optional)</label>
+                        <textarea
+                          id="sub-plan-notes"
+                          className="sub-modal-textarea"
+                          placeholder="Any remarks for verification..."
+                          value={modalNotes}
+                          onChange={(e) => setModalNotes(e.target.value)}
+                        />
+                      </div>
+
+                      <div className="sub-modal-footer" style={{ marginTop: '0.25rem' }}>
+                        <button
+                          type="button"
+                          className="sub-modal-btn-cancel"
+                          onClick={() => setPlanModalOpen(false)}
+                          disabled={myRenewBusy}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className="sub-btn-plum"
+                          disabled={myRenewBusy}
+                        >
+                          {myRenewBusy ? 'Submitting...' : 'Submit for Developer Approval'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };
