@@ -4393,6 +4393,7 @@ export async function createSubscriptionPaymentOrder(payload: {
   planCode: string;
   billingCycle: BillingCycle;
   proStoreOption?: ProStoreOption | null;
+  featureKey?: string;
 }) {
   return api<{
     success: boolean;
@@ -4405,6 +4406,7 @@ export async function createSubscriptionPaymentOrder(payload: {
     planCode: string;
     proStoreOption?: number | null;
     billingCycle: BillingCycle;
+    featureKey?: string;
   }>('/api/billing/subscription/create-order', {
     method: 'POST',
     body: JSON.stringify(payload),

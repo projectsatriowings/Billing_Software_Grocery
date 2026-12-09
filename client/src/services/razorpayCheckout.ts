@@ -23,6 +23,7 @@ export interface PaymentApiAdapter {
     planCode: string;
     billingCycle: RazorpayPaymentInput['billingCycle'];
     proStoreOption?: RazorpayPaymentInput['proStoreOption'];
+    featureKey?: RazorpayPaymentInput['featureKey'];
   }) => Promise<SubscriptionOrderResponse>;
   verifyPayment: (payload: {
     orderId?: string;
@@ -343,6 +344,7 @@ export class RazorpayCheckoutController {
         planCode: input.planCode,
         billingCycle: input.billingCycle,
         ...(input.proStoreOption != null ? { proStoreOption: input.proStoreOption } : {}),
+        ...(input.featureKey ? { featureKey: input.featureKey } : {}),
       });
       callbacks.onOrderCreated?.(order);
 

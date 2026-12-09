@@ -1090,11 +1090,12 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
         </>
       )}
 
-      {/* MODAL 1: UNLOCK ADD-ON FEATURE */}
+      {/* MODAL 1: UNLOCK ADD-ON FEATURE WITH RAZORPAY CHECKOUT */}
       {addonModalFeature && mySub && (() => {
         const monthlyInr = getFeatureAddonPriceInr(addonModalFeature.key);
         const yearlyInr = monthlyInr * 10;
         const chosenPrice = addonCycle === 'yearly' ? yearlyInr : monthlyInr;
+        const canPayAddonOnline = mySub.isActive && !mySub.isExpired && !mySub.isSuspended;
         return (
           <div
             className="sub-modal-backdrop"
@@ -1119,13 +1120,15 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                   <X size={18} />
                 </button>
               </div>
-              <form onSubmit={handleSubmitAddonRequest} className="sub-modal-body">
+              <div className="sub-modal-body">
                 <div className="sub-addon-summary-box">
                   <div className="sub-addon-title">{addonModalFeature.label}</div>
                   <div className="sub-addon-desc">{addonModalFeature.description}</div>
                   <div className="sub-addon-tariff-row">
                     <span className="sub-addon-tariff-label">{mySub.planCode} Add-on Tariff</span>
-                    <span className="sub-addon-tariff-price">₹{monthlyInr.toLocaleString('en-IN')} / mo</span>
+                    <span className="sub-addon-tariff-price">
+                      ₹{chosenPrice.toLocaleString('en-IN')} / {addonCycle === 'yearly' ? 'yr' : 'mo'}
+                    </span>
                   </div>
                 </div>
 
@@ -1142,47 +1145,118 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                   </select>
                 </div>
 
-                <div className="sub-modal-field">
-                  <label className="sub-modal-label" htmlFor="sub-addon-ref">Payment Reference / UPI TXN ID (Optional)</label>
-                  <input
-                    id="sub-addon-ref"
-                    type="text"
-                    className="sub-modal-input"
-                    placeholder="Enter UTR / Transaction ID if paid"
-                    value={addonPaymentRef}
-                    onChange={(e) => setAddonPaymentRef(e.target.value)}
+                {!canPayAddonOnline ? (
+                  <div style={{ fontSize: '0.84rem', color: '#991b1b', fontWeight: 600 }}>
+                    Please ensure your base subscription plan is active before purchasing an add-on feature.
+                  </div>
+                ) : (
+                  <RazorpayCheckout
+                    paymentDetails={{
+                      planCode: mySub.planCode,
+                      billingCycle: addonCycle,
+                      featureKey: addonModalFeature.key,
+                      businessName: mySub.tenantName || 'Atriowings A2Z Billing',
+                      description: `Add-on: ${addonModalFeature.label} (${addonCycle})`,
+                      prefill: {
+                        name: mySub.customerName || undefined,
+                        email: mySub.customerEmail || undefined,
+                        contact: mySub.phone || undefined,
+                      },
+                    }}
+                    buttonLabel={`Pay ₹${chosenPrice.toLocaleString('en-IN')} Online with Razorpay`}
+                    disabled={addonSubmitting}
+                    onSuccess={async (result) => {
+                      setAddonModalFeature(null);
+                      if (result.subscription) {
+                        setMySub(result.subscription);
+                        onSubscriptionChangedRef.current?.(result.subscription);
+                      }
+                      showToastRef.current(`${addonModalFeature.label} unlocked and activated!`, 'success');
+                      await loadAllData();
+                    }}
+                    onPending={async (result) => {
+                      showToastRef.current(result.message, 'warning');
+                      await loadAllData();
+                    }}
+                    onFailure={(result) => {
+                      showToastRef.current(result.message, 'error');
+                    }}
+                    onCancel={(result) => {
+                      showToastRef.current(result.message, 'info');
+                    }}
                   />
-                </div>
+                )}
 
-                <div className="sub-modal-field">
-                  <label className="sub-modal-label" htmlFor="sub-addon-notes">Notes (Optional)</label>
-                  <textarea
-                    id="sub-addon-notes"
-                    className="sub-modal-textarea"
-                    placeholder="Any remarks for verification..."
-                    value={addonNotes}
-                    onChange={(e) => setAddonNotes(e.target.value)}
-                  />
-                </div>
-
-                <div className="sub-modal-footer">
+                <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: '0.75rem', marginTop: '0.25rem' }}>
                   <button
                     type="button"
-                    className="sub-modal-btn-cancel"
-                    onClick={() => setAddonModalFeature(null)}
-                    disabled={addonSubmitting}
+                    onClick={() => setShowManualFallback((v) => !v)}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      padding: 0,
+                      color: '#4f46e5',
+                      fontSize: '0.8rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.35rem',
+                    }}
                   >
-                    Cancel
+                    <ShieldCheck size={14} />
+                    {showManualFallback
+                      ? 'Hide Manual UPI / Bank Transfer Reference'
+                      : 'Or submit manual UPI / Bank Transfer reference for Developer approval'}
                   </button>
-                  <button
-                    type="submit"
-                    className="sub-btn-plum"
-                    disabled={addonSubmitting}
-                  >
-                    {addonSubmitting ? 'Submitting...' : `Request Add-on (₹${chosenPrice.toLocaleString('en-IN')})`}
-                  </button>
+
+                  {showManualFallback && (
+                    <form onSubmit={handleSubmitAddonRequest} style={{ marginTop: '0.65rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                      <div className="sub-modal-field" style={{ marginBottom: 0 }}>
+                        <label className="sub-modal-label" htmlFor="sub-addon-ref">Payment Reference / UPI TXN ID *</label>
+                        <input
+                          id="sub-addon-ref"
+                          type="text"
+                          className="sub-modal-input"
+                          required
+                          placeholder="Enter UTR / Transaction ID if paid"
+                          value={addonPaymentRef}
+                          onChange={(e) => setAddonPaymentRef(e.target.value)}
+                        />
+                      </div>
+
+                      <div className="sub-modal-field" style={{ marginBottom: 0 }}>
+                        <label className="sub-modal-label" htmlFor="sub-addon-notes">Notes (Optional)</label>
+                        <textarea
+                          id="sub-addon-notes"
+                          className="sub-modal-textarea"
+                          placeholder="Any remarks for verification..."
+                          value={addonNotes}
+                          onChange={(e) => setAddonNotes(e.target.value)}
+                        />
+                      </div>
+
+                      <div className="sub-modal-footer" style={{ marginTop: '0.25rem' }}>
+                        <button
+                          type="button"
+                          className="sub-modal-btn-cancel"
+                          onClick={() => setAddonModalFeature(null)}
+                          disabled={addonSubmitting}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className="sub-btn-plum"
+                          disabled={addonSubmitting}
+                        >
+                          {addonSubmitting ? 'Submitting...' : 'Submit for Developer Approval'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
                 </div>
-              </form>
+              </div>
             </div>
           </div>
         );

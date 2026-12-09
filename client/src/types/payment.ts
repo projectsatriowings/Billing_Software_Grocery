@@ -1,4 +1,4 @@
-import type { BillingCycle, ProStoreOption, TenantSubscriptionInfo } from '../../../shared/plans.ts';
+import type { BillingCycle, FeatureKey, ProStoreOption, TenantSubscriptionInfo } from '../../../shared/plans.ts';
 
 export type PaymentState =
   | 'idle'
@@ -24,6 +24,7 @@ export interface RazorpayPaymentInput {
   planCode: string;
   billingCycle: BillingCycle;
   proStoreOption?: ProStoreOption | null;
+  featureKey?: FeatureKey;
   businessName?: string;
   description?: string;
   prefill?: RazorpayPrefill;

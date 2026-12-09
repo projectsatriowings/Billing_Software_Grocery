@@ -623,7 +623,7 @@ function createInMemoryBillingDb() {
     async exec(sql: string, params: unknown[] = []): Promise<number> {
       const s = sql.replace(/\s+/g, ' ').trim();
       if (s.startsWith('INSERT INTO platform_payment_orders')) {
-        const [id, tenantId, planCode, proStoreOption, billingCycle, amountMinor, gateway, gatewayOrderId] = params as any[];
+        const [id, tenantId, planCode, proStoreOption, billingCycle, amountMinor, gateway, gatewayOrderId, metadata] = params as any[];
         orders.set(id, {
           id,
           tenantId,
@@ -636,6 +636,7 @@ function createInMemoryBillingDb() {
           gatewayOrderId,
           gatewayPaymentId: null,
           status: 'created',
+          metadata: typeof metadata === 'string' ? JSON.parse(metadata) : metadata || {},
           failureReason: null,
           verifiedAt: null,
           createdAt: new Date().toISOString(),
@@ -716,6 +717,14 @@ function createInMemoryBillingDb() {
         sub.status = status;
         sub.paymentStatus = 'paid';
         sub.notes = notes;
+        return 1;
+      }
+      if (s.startsWith('UPDATE customer_subscriptions SET module_overrides = ?::jsonb, addon_requests = ?::jsonb')) {
+        const [modOv, addonReqs, tenantId] = params as any[];
+        const sub = subscriptions.get(tenantId);
+        if (!sub) return 0;
+        sub.moduleOverrides = typeof modOv === 'string' ? JSON.parse(modOv) : modOv;
+        sub.addonRequests = typeof addonReqs === 'string' ? JSON.parse(addonReqs) : addonReqs;
         return 1;
       }
       if (s.startsWith('UPDATE customer_subscriptions SET status = ?')) {
@@ -1041,6 +1050,31 @@ test('Phase 1 Razorpay unit & HTTP contract suite (no local Postgres required)',
       assert.equal((await callUnit('GET', '/api/admin/plans', undefined, token1)).status, 403);
       assert.equal((await callUnit('GET', '/api/admin/tenants', undefined, token1)).status, 403);
       assert.equal((await callUnit('GET', '/api/admin/plans', undefined, roleTokens.manager)).status, 403);
+    });
+
+    await t.test('Add-on Razorpay purchase unlocks feature via module_overrides while preserving existing plan', async () => {
+      const prevPlan = subscriptions.get('t_u1').planId;
+      const prevExpiry = subscriptions.get('t_u1').expiryDate;
+
+      const addonOrd = await callUnit('POST', '/api/billing/subscription/create-order', {
+        planCode: 'PRO',
+        billingCycle: 'monthly',
+        featureKey: 'photo_to_excel',
+      }, token1);
+      assert.equal(addonOrd.status, 200);
+      assert.equal(addonOrd.body.featureKey, 'photo_to_excel');
+      assert.equal(addonOrd.body.amountMinor, 39900);
+
+      const addonVer = await callUnit('POST', '/api/billing/subscription/verify-payment', {
+        orderId: addonOrd.body.orderId,
+        razorpay_order_id: addonOrd.body.gatewayOrderId,
+        razorpay_payment_id: 'pay_addon_1',
+        razorpay_signature: signCheckout(addonOrd.body.gatewayOrderId, 'pay_addon_1'),
+      }, token1);
+      assert.equal(addonVer.status, 200);
+      assert.equal(addonVer.body.subscription.effectiveFeatures.photo_to_excel, true);
+      assert.equal(subscriptions.get('t_u1').planId, prevPlan);
+      assert.equal(subscriptions.get('t_u1').expiryDate, prevExpiry);
     });
   } finally {
     globalThis.fetch = savedFetch;

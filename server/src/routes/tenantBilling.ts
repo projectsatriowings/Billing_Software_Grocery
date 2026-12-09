@@ -6,10 +6,12 @@ import { newId, verifyWebhookSignature } from '../security.ts';
 import { j } from '../db/index.ts';
 import { getActiveTenantPoolStats, sanitizeDbErrorMessage } from '../db/tenantManager.ts';
 import {
+  getDefaultFeaturePrices,
   getTenantSubscription,
   invalidateSubscriptionCache,
   listPlans,
 } from '../services/subscriptionService.ts';
+import { DEFAULT_FEATURE_ADDON_PRICE_INR, PLAN_FEATURES } from '../../../shared/plans.ts';
 import {
   backupCustomerDatabase,
   deleteTenantDatabase,
@@ -88,6 +90,136 @@ async function markTenantPaymentVerifiedAndProvision(
           tenant,
         };
       }
+    }
+
+    const orderMetaRaw = lockedOrder?.metadata;
+    const orderMeta =
+      typeof orderMetaRaw === 'string'
+        ? (() => {
+            try {
+              return JSON.parse(orderMetaRaw);
+            } catch {
+              return {};
+            }
+          })()
+        : orderMetaRaw || {};
+
+    // Add-on module purchase: unlock the single add-on feature without altering the existing plan or dates
+    if (orderMeta?.orderType === 'addon' && orderMeta?.featureKey) {
+      const featureKey = String(orderMeta.featureKey);
+      const featureMeta = PLAN_FEATURES.find((f) => f.key === featureKey);
+      const featureLabel = featureMeta?.label || String(orderMeta.featureLabel || featureKey);
+
+      const existingSub = await q.one(
+        'SELECT * FROM customer_subscriptions WHERE tenant_id = ? FOR UPDATE',
+        [params.tenantId]
+      );
+      if (!existingSub) throw notFound('Customer subscription');
+
+      const billingCycle: 'monthly' | 'yearly' =
+        (lockedOrder?.billingCycle ?? lockedOrder?.billing_cycle ?? params.billingCycle) === 'yearly'
+          ? 'yearly'
+          : 'monthly';
+      const amountMinor = Number(
+        lockedOrder?.amountMinor ?? lockedOrder?.amount_minor ?? params.amountMinor ?? 0
+      );
+
+      if (lockedOrder) {
+        await q.exec(
+          `UPDATE platform_payment_orders
+           SET status = 'paid',
+               gateway_payment_id = COALESCE(?, gateway_payment_id),
+               failure_reason = NULL,
+               verified_at = now(),
+               updated_at = now()
+           WHERE id = ?`,
+          [params.paymentRef || null, lockedOrder.id]
+        );
+      }
+
+      const rawOverrides = existingSub.moduleOverrides ?? existingSub.module_overrides ?? {};
+      const nextOverrides: Record<string, boolean> =
+        typeof rawOverrides === 'string' ? JSON.parse(rawOverrides || '{}') : { ...rawOverrides };
+      nextOverrides[featureKey] = true;
+
+      const rawAddonReqs = existingSub.addonRequests ?? existingSub.addon_requests ?? [];
+      const addonList: any[] = Array.isArray(rawAddonReqs)
+        ? rawAddonReqs
+        : typeof rawAddonReqs === 'string'
+        ? JSON.parse(rawAddonReqs || '[]')
+        : [];
+      const nowIso = new Date().toISOString();
+      let matchedReq = false;
+      const nextAddonList = addonList.map((req: any) => {
+        if (req?.featureKey === featureKey && req?.status === 'pending') {
+          matchedReq = true;
+          return {
+            ...req,
+            status: 'approved',
+            paymentRef: params.paymentRef || req.paymentRef || null,
+            decidedAt: nowIso,
+            decidedByName: 'Razorpay Auto-Activation',
+            rejectionReason: null,
+          };
+        }
+        return req;
+      });
+      if (!matchedReq) {
+        nextAddonList.unshift({
+          id: newId('addon'),
+          featureKey,
+          featureLabel,
+          billingCycle,
+          amountMinor,
+          paymentRef: params.paymentRef || null,
+          notes: 'Purchased & unlocked online via Razorpay',
+          requestedAt: nowIso,
+          requestedByName: params.actorName || 'Business Owner',
+          status: 'approved',
+          decidedAt: nowIso,
+          decidedByName: 'Razorpay Auto-Activation',
+          rejectionReason: null,
+        });
+      }
+
+      await q.exec(
+        `UPDATE customer_subscriptions
+         SET module_overrides = ?::jsonb,
+             addon_requests = ?::jsonb,
+             updated_at = now()
+         WHERE tenant_id = ?`,
+        [JSON.stringify(nextOverrides), JSON.stringify(nextAddonList), params.tenantId]
+      );
+
+      await q.exec(
+        `INSERT INTO subscription_history
+          (id, subscription_id, tenant_id, customer_user_id, action, previous_plan_id, new_plan_id, previous_status, new_status, billing_cycle, amount_minor, payment_status, payment_ref, start_date, expiry_date, performed_by, performed_by_name, notes)
+         VALUES (?, ?, ?, ?, 'addon_approved', ?, ?, ?, ?, ?, ?, 'paid', ?, ?, ?, ?, ?, ?)`,
+        [
+          newId('subh'),
+          existingSub.id,
+          params.tenantId,
+          existingSub.customerUserId ?? existingSub.customer_user_id ?? null,
+          existingSub.planId ?? existingSub.plan_id,
+          existingSub.planId ?? existingSub.plan_id,
+          existingSub.status,
+          existingSub.status,
+          billingCycle,
+          amountMinor,
+          params.paymentRef || null,
+          existingSub.startDate ?? existingSub.start_date,
+          existingSub.expiryDate ?? existingSub.expiry_date,
+          params.actorId || null,
+          params.actorName || `${params.gateway || 'Razorpay'} Gateway`,
+          `Add-on module "${featureLabel}" (${billingCycle}) unlocked via Razorpay payment.`,
+        ]
+      );
+
+      return {
+        alreadyProcessed: false,
+        isAddonOrder: true,
+        tenant,
+      };
     }
 
     // Use the stored payment order as the authoritative source for plan, cycle, amount, and store option
@@ -293,6 +425,23 @@ async function markTenantPaymentVerifiedAndProvision(
 
   invalidateSubscriptionCache(params.tenantId);
 
+  if ((txResult as any).isAddonOrder) {
+    const provStatus = String(
+      txResult.tenant.provisioningStatus ?? txResult.tenant.provisioning_status ?? 'legacy_shared'
+    );
+    const subscription = await getTenantSubscription(masterDb, params.tenantId, { skipCache: true });
+    return {
+      alreadyProcessed: false,
+      provisioning: {
+        tenantId: params.tenantId,
+        databaseName: txResult.tenant.databaseName ?? txResult.tenant.database_name ?? 'shared',
+        databaseHost: txResult.tenant.databaseHost ?? txResult.tenant.database_host ?? null,
+        provisioningStatus: provStatus === 'active' ? 'active' : 'legacy_shared',
+      },
+      subscription,
+    };
+  }
+
   // Start idempotent database readiness check / Neon provisioning.
   // Race against a 400ms budget so verify-payment responds immediately instead of blocking 30-60s on remote Neon migrations.
   const provPromise = provisionTenantDatabase(masterDb, params.tenantId, {
@@ -339,9 +488,107 @@ export function registerTenantBilling(r: Router) {
       planCode?: string;
       billingCycle?: 'monthly' | 'yearly';
       proStoreOption?: number | null;
+      featureKey?: string;
     };
-    const planCode = String(body.planCode || 'STANDARD').trim().toUpperCase();
     const billingCycle = body.billingCycle === 'yearly' ? 'yearly' : 'monthly';
+    const featureKey = body.featureKey ? String(body.featureKey).trim() : '';
+
+    // Add-on feature order creation (uses authoritative backend feature pricing)
+    if (featureKey) {
+      const featureMeta = PLAN_FEATURES.find((f) => f.key === featureKey);
+      if (!featureMeta) {
+        throw bad(`Unknown add-on feature "${featureKey}".`, 'INVALID_FEATURE');
+      }
+      const currentSub = await getTenantSubscription(ctx.masterDb, tenantId, { skipCache: true });
+      if (currentSub.effectiveFeatures?.[featureMeta.key]) {
+        throw bad(`${featureMeta.label} is already unlocked on your current plan.`, 'ALREADY_UNLOCKED');
+      }
+      const defaultFeaturePrices = await getDefaultFeaturePrices(ctx.masterDb);
+      const monthlyInr = Number(
+        currentSub.limitOverrides?.featurePrices?.[featureMeta.key] ??
+          defaultFeaturePrices[featureMeta.key] ??
+          DEFAULT_FEATURE_ADDON_PRICE_INR[featureMeta.key] ??
+          0
+      );
+      if (monthlyInr <= 0) {
+        throw bad('Invalid add-on feature pricing configured.', 'INVALID_FEATURE_PRICE');
+      }
+      const amountMinor = billingCycle === 'yearly' ? monthlyInr * 10 * 100 : monthlyInr * 100;
+
+      const orderId = newId('pord');
+      let gatewayOrderId: string | null = null;
+      let gateway = 'manual';
+
+      if (env.platformRazorpayKeyId && env.platformRazorpayKeySecret) {
+        gateway = 'razorpay';
+        const basicAuth = Buffer.from(
+          `${env.platformRazorpayKeyId.trim()}:${env.platformRazorpayKeySecret.trim()}`
+        ).toString('base64');
+
+        const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${basicAuth}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            amount: amountMinor,
+            currency: 'INR',
+            receipt: orderId,
+            notes: {
+              tenantId,
+              orderType: 'addon',
+              featureKey: featureMeta.key,
+              planCode: currentSub.planCode,
+              billingCycle,
+            },
+          }),
+        });
+        const rzpData = (await rzpRes.json().catch(() => ({}))) as any;
+        if (!rzpRes.ok || !rzpData?.id) {
+          throw bad(rzpData?.error?.description || 'Failed to create Razorpay add-on order.', 'GATEWAY_ERROR');
+        }
+        gatewayOrderId = String(rzpData.id);
+      }
+
+      await ctx.masterDb.exec(
+        `INSERT INTO platform_payment_orders
+          (id, tenant_id, plan_code, pro_store_option, billing_cycle, amount_minor, currency, gateway, gateway_order_id, status, metadata)
+         VALUES (?, ?, ?, ?, ?, ?, 'INR', ?, ?, 'created', ?::jsonb)`,
+        [
+          orderId,
+          tenantId,
+          currentSub.planCode,
+          null,
+          billingCycle,
+          amountMinor,
+          gateway,
+          gatewayOrderId,
+          j({
+            userId: ctx.user!.id,
+            orderType: 'addon',
+            featureKey: featureMeta.key,
+            featureLabel: featureMeta.label,
+          }),
+        ]
+      );
+
+      return {
+        success: true,
+        orderId,
+        gatewayOrderId,
+        gateway,
+        keyId: gateway === 'razorpay' ? env.platformRazorpayKeyId : null,
+        amountMinor,
+        currency: 'INR',
+        planCode: currentSub.planCode,
+        proStoreOption: null,
+        billingCycle,
+        featureKey: featureMeta.key,
+      };
+    }
+
+    const planCode = String(body.planCode || 'STANDARD').trim().toUpperCase();
 
     let proStoreOption: number | null = null;
     if (planCode === 'PRO') {

@@ -68,6 +68,7 @@ test('SubscriptionManagementView.tsx removes synthetic REN- refs, integrates Raz
     'Must pass proStoreOption only for PRO'
   );
   assert.ok(src.includes('{isSuperAdmin && ('), 'Must enforce isSuperAdmin owner gate in UI');
+  assert.ok(src.includes('featureKey: addonModalFeature.key'), 'Unlock Add-on modal must wire RazorpayCheckout with featureKey');
 });
 
 test('17. Subscription tab remains accessible to trial, expired, pending_payment, and provisioning_failed customers', () => {
