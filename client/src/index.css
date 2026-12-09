@@ -777,7 +777,7 @@ body.theme-super-admin .sidebar-nav-item.plan-locked,
 .sidebar-action-row-btn.plan-locked {
   opacity: 0.5;
   color: rgba(203, 213, 225, 0.72) !important;
-  cursor: not-allowed !important;
+  cursor: pointer !important;
   background: transparent !important;
   border-color: transparent !important;
   box-shadow: none !important;

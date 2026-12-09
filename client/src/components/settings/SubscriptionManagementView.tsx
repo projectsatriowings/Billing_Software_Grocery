@@ -622,6 +622,10 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                 const pendingReq = (mySub.pendingAddonRequests || []).find((r) => r.featureKey === f.key && r.status === 'pending');
                 const addonPrice = getFeatureAddonPriceInr(f.key);
                 if (isEnabled) {
+                  const addonVal =
+                    !mySub.planFeatures?.[f.key]
+                      ? mySub.addonValidity?.[f.key] || mySub.limitOverrides?.addonValidity?.[f.key]
+                      : undefined;
                   return (
                     <div
                       key={f.key}
@@ -634,7 +638,11 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                         </span>
                         <span className="sub-feat-name">{f.label}</span>
                       </div>
-                      <span className="sub-feat-status-active">Active</span>
+                      <span className="sub-feat-status-active">
+                        {addonVal?.expiryDate
+                          ? `Active • Exp ${fmtDate(addonVal.expiryDate)}`
+                          : 'Active'}
+                      </span>
                     </div>
                   );
                 }

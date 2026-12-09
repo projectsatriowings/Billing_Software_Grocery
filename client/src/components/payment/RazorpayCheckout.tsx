@@ -54,6 +54,7 @@ export const RazorpayCheckout: React.FC<RazorpayCheckoutProps> = ({
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [lastOrder, setLastOrder] = useState<SubscriptionOrderResponse | null>(null);
   const [lastOutcome, setLastOutcome] = useState<PaymentOutcomeResult | null>(null);
+  const [isAutoPolling, setIsAutoPolling] = useState(false);
 
   const handleStateChange = useCallback(
     (nextState: PaymentState, message?: string) => {
@@ -113,43 +114,85 @@ export const RazorpayCheckout: React.FC<RazorpayCheckoutProps> = ({
     );
   }, [dispatchOutcome, handleStateChange, lastOrder?.gatewayOrderId, lastOrder?.orderId, paymentState]);
 
+  const handleStateChangeRef = useRef(handleStateChange);
+  handleStateChangeRef.current = handleStateChange;
+  const dispatchOutcomeRef = useRef(dispatchOutcome);
+  dispatchOutcomeRef.current = dispatchOutcome;
+
   // Automatically poll order/provisioning status when payment is verified and workspace setup is still running
   useEffect(() => {
-    if (paymentState !== 'provisioning_pending' || !lastOrder?.orderId) return;
+    if (paymentState !== 'provisioning_pending' || !lastOrder?.orderId) {
+      setIsAutoPolling(false);
+      return;
+    }
     let cancelled = false;
     let attempts = 0;
-    const timer = setInterval(async () => {
-      if (cancelled) return;
+    let consecutiveNetworkErrors = 0;
+    const maxAttempts = 90; // up to ~3 minutes at 2s intervals
+    setIsAutoPolling(true);
+
+    const pollOnce = async () => {
+      if (cancelled) return true;
       attempts += 1;
-      if (attempts > 24) {
-        clearInterval(timer);
-        return;
-      }
       const outcome = await controllerRef.current!.reconcileOrder(lastOrder.orderId, {
         onStateChange: (st, msg) => {
           if (cancelled) return;
-          // Keep provisioning_pending banner smooth instead of flickering to checking_status
-          if (st !== 'checking_status') {
-            handleStateChange(st, msg);
-          }
+          // Keep provisioning_pending banner smooth instead of flickering to checking_status or transient fetch errors
+          if (st === 'checking_status') return;
+          if (st === 'error' && consecutiveNetworkErrors < 5) return;
+          handleStateChangeRef.current(st, msg);
         },
         onOutcome: (res) => {
           if (cancelled) return;
+          if (res.state === 'error') {
+            consecutiveNetworkErrors += 1;
+            if (consecutiveNetworkErrors < 5) return;
+          } else {
+            consecutiveNetworkErrors = 0;
+          }
           if (res.state !== 'provisioning_pending') {
-            clearInterval(timer);
-            dispatchOutcome(res);
+            setIsAutoPolling(false);
+            dispatchOutcomeRef.current(res);
           }
         },
       });
-      if (outcome.state !== 'provisioning_pending') {
-        clearInterval(timer);
+      if (outcome.state === 'error' && consecutiveNetworkErrors < 5) {
+        if (attempts >= maxAttempts) {
+          setIsAutoPolling(false);
+          return true;
+        }
+        return false;
       }
-    }, 2500);
+      if (outcome.state !== 'provisioning_pending') {
+        setIsAutoPolling(false);
+        return true;
+      }
+      if (attempts >= maxAttempts) {
+        setIsAutoPolling(false);
+        return true;
+      }
+      return false;
+    };
+
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const initialKickoff = setTimeout(async () => {
+      const done = await pollOnce();
+      if (done || cancelled) return;
+      timer = setInterval(async () => {
+        const finished = await pollOnce();
+        if (finished && timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      }, 2000);
+    }, 1000);
+
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      clearTimeout(initialKickoff);
+      if (timer) clearInterval(timer);
     };
-  }, [dispatchOutcome, handleStateChange, lastOrder?.orderId, paymentState]);
+  }, [lastOrder?.orderId, paymentState]);
 
   const isBusy = IN_FLIGHT_STATES.has(paymentState);
   const isSuccess = paymentState === 'payment_success';
@@ -212,6 +255,8 @@ export const RazorpayCheckout: React.FC<RazorpayCheckoutProps> = ({
             lineHeight: 1.45,
             background: isSuccess
               ? '#ecfdf5'
+              : isAutoPolling
+              ? '#eef2ff'
               : isPending || isCancelled
               ? '#fffbeb'
               : isErrorOrFailed
@@ -220,6 +265,8 @@ export const RazorpayCheckout: React.FC<RazorpayCheckoutProps> = ({
             border: `1px solid ${
               isSuccess
                 ? '#a7f3d0'
+                : isAutoPolling
+                ? '#c7d2fe'
                 : isPending || isCancelled
                 ? '#fde68a'
                 : isErrorOrFailed
@@ -228,6 +275,8 @@ export const RazorpayCheckout: React.FC<RazorpayCheckoutProps> = ({
             }`,
             color: isSuccess
               ? '#065f46'
+              : isAutoPolling
+              ? '#3730a3'
               : isPending || isCancelled
               ? '#92400e'
               : isErrorOrFailed
@@ -238,6 +287,8 @@ export const RazorpayCheckout: React.FC<RazorpayCheckoutProps> = ({
           <span style={{ flexShrink: 0, marginTop: '2px' }}>
             {isSuccess ? (
               <CheckCircle2 size={18} />
+            ) : isAutoPolling ? (
+              <Loader2 size={18} className="animate-spin" />
             ) : isPending || isCancelled ? (
               <AlertTriangle size={18} />
             ) : isErrorOrFailed ? (
@@ -247,8 +298,12 @@ export const RazorpayCheckout: React.FC<RazorpayCheckoutProps> = ({
             )}
           </span>
           <div style={{ flex: 1 }}>
-            <div>{statusMessage}</div>
-            {(lastOutcome?.canCheckStatus || (isErrorOrFailed && lastOrder?.orderId)) && !isBusy && (
+            <div>
+              {isAutoPolling
+                ? 'Payment confirmed! Activating your subscription and setting up your workspace...'
+                : statusMessage}
+            </div>
+            {(lastOutcome?.canCheckStatus || (isErrorOrFailed && lastOrder?.orderId)) && !isBusy && !isAutoPolling && (
               <button
                 type="button"
                 onClick={handleCheckStatus}

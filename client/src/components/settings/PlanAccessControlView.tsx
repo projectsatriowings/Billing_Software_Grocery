@@ -31,7 +31,7 @@ import {
   type PlanLimits,
   type SubscriptionPlan,
 } from '../../api.ts';
-import { PLAN_FEATURES } from '../../../../shared/plans.ts';
+import { PLAN_FEATURES, computeAddonExpiryIso, type AddonValidityMap } from '../../../../shared/plans.ts';
 import './PlanAccessControlView.css';
 
 interface PlanAccessControlViewProps {
@@ -282,6 +282,52 @@ export const PlanAccessControlView: React.FC<PlanAccessControlViewProps> = ({ sh
         delete next[key];
       }
       return next;
+    });
+  };
+
+  const toggleDraftModule = (key: FeatureKey, nextEnabled: boolean, planDefault: boolean) => {
+    setDraftModules((prev) => ({ ...prev, [key]: nextEnabled }));
+    setDraftLimits((prev) => {
+      const nextValidity: AddonValidityMap = { ...(prev.addonValidity || {}) };
+      if (nextEnabled && !planDefault) {
+        if (!nextValidity[key]) {
+          const nowIso = new Date().toISOString();
+          nextValidity[key] = {
+            months: 1,
+            startDate: nowIso,
+            expiryDate: computeAddonExpiryIso(nowIso, 1),
+          };
+        }
+      } else {
+        delete nextValidity[key];
+      }
+      const next: PlanLimitOverrides = { ...prev };
+      if (Object.keys(nextValidity).length > 0) {
+        next.addonValidity = nextValidity;
+      } else {
+        delete next.addonValidity;
+      }
+      return next;
+    });
+  };
+
+  const updateAddonMonths = (key: FeatureKey, months: number) => {
+    const safeMonths = Math.max(1, Math.min(120, Math.floor(months || 1)));
+    setDraftLimits((prev) => {
+      const existing = prev.addonValidity?.[key];
+      const existingExpired =
+        existing?.expiryDate ? new Date(existing.expiryDate).getTime() <= Date.now() : true;
+      const startIso =
+        existing?.startDate && !existingExpired ? existing.startDate : new Date().toISOString();
+      const nextValidity: AddonValidityMap = {
+        ...(prev.addonValidity || {}),
+        [key]: {
+          months: safeMonths,
+          startDate: startIso,
+          expiryDate: computeAddonExpiryIso(startIso, safeMonths),
+        },
+      };
+      return { ...prev, addonValidity: nextValidity };
     });
   };
 
@@ -903,6 +949,10 @@ export const PlanAccessControlView: React.FC<PlanAccessControlViewProps> = ({ sh
                           const planDefault = Boolean(selectedCustomer.planFeatures?.[f.key]);
                           const isOverride = enabled !== planDefault;
                           const pendingFeatureReq = (selectedCustomer.pendingAddonRequests || []).find((r) => r.featureKey === f.key && r.status === 'pending');
+                          const validity = draftLimits.addonValidity?.[f.key];
+                          const isAddonExpired = Boolean(
+                            validity?.expiryDate && new Date(validity.expiryDate).getTime() <= Date.now()
+                          );
                           return (
                             <div
                               key={f.key}
@@ -931,13 +981,73 @@ export const PlanAccessControlView: React.FC<PlanAccessControlViewProps> = ({ sh
                                 <button
                                   type="button"
                                   className={`pac-switch ${enabled ? 'on' : ''}`}
-                                  onClick={() => setDraftModules((prev) => ({ ...prev, [f.key]: !enabled }))}
+                                  onClick={() => toggleDraftModule(f.key, !enabled, planDefault)}
                                   aria-pressed={enabled}
                                   aria-label={`Toggle ${f.label}`}
                                 >
                                   <span className="pac-switch-thumb" />
                                 </button>
                               </div>
+
+                              {enabled && !planDefault && (
+                                <div
+                                  style={{
+                                    marginTop: '0.5rem',
+                                    paddingTop: '0.45rem',
+                                    borderTop: '1px dashed #e2e8f0',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: '0.45rem',
+                                    flexWrap: 'wrap',
+                                  }}
+                                >
+                                  <label
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '0.35rem',
+                                      fontSize: '0.71rem',
+                                      fontWeight: 700,
+                                      color: '#475569',
+                                    }}
+                                  >
+                                    <span>Months</span>
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={120}
+                                      value={validity?.months ?? 1}
+                                      onChange={(e) => updateAddonMonths(f.key, Number(e.target.value || 1))}
+                                      aria-label={`${f.label} add-on months`}
+                                      style={{
+                                        width: '52px',
+                                        padding: '2px 6px',
+                                        borderRadius: '6px',
+                                        border: '1px solid #cbd5e1',
+                                        fontSize: '0.74rem',
+                                        fontWeight: 700,
+                                        color: '#0f172a',
+                                      }}
+                                    />
+                                  </label>
+                                  <span
+                                    style={{
+                                      fontSize: '0.68rem',
+                                      fontWeight: 700,
+                                      padding: '2px 7px',
+                                      borderRadius: '999px',
+                                      background: isAddonExpired ? '#fee2e2' : '#ecfdf5',
+                                      color: isAddonExpired ? '#b91c1c' : '#047857',
+                                      border: `1px solid ${isAddonExpired ? '#fecaca' : '#a7f3d0'}`,
+                                    }}
+                                  >
+                                    {validity?.expiryDate
+                                      ? `${isAddonExpired ? 'Expired' : 'Exp'}: ${new Date(validity.expiryDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}`
+                                      : 'Set months'}
+                                  </span>
+                                </div>
+                              )}
                             </div>
                           );
                         })}

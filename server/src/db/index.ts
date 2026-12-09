@@ -94,7 +94,7 @@ function camelKeys(row: Record<string, unknown>): Record<string, unknown> {
 export function createDB(pool: RawPool, driver: string): DB {
   const bind = (c: RawConn): Queryable => {
     const run = async (sql: string, params: unknown[] = []) => {
-      const r = await c.run(toPgPlaceholders(sql), params);
+      const r = await c.run(params.length > 0 ? toPgPlaceholders(sql) : sql, params);
       return { rows: r.rows.map(camelKeys), rowCount: r.rowCount };
     };
     return {
@@ -200,8 +200,10 @@ export async function connectPg(url: string, opts: ConnectPgOptions = {}): Promi
       const client = await pool.connect();
       return {
         async run(sql, params) {
-          const r = await client.query(sql, params);
-          return { rows: (r.rows as any[]).map(normalizeRow), rowCount: r.rowCount ?? r.rows.length };
+          const rawRes = params.length > 0 ? await client.query(sql, params) : await client.query(sql);
+          const r = Array.isArray(rawRes) ? rawRes[rawRes.length - 1] : rawRes;
+          const rows = Array.isArray(r?.rows) ? r.rows : [];
+          return { rows: rows.map(normalizeRow), rowCount: r?.rowCount ?? rows.length };
         },
         release: () => client.release(),
       };
@@ -235,12 +237,37 @@ export async function migrate(
   await db.tx(async (q) => {
     await q.exec('SELECT pg_advisory_xact_lock(727274)');
     const done = new Set((await q.query<{ version: number }>('SELECT version FROM schema_migrations')).map((r) => r.version));
-    for (const m of allMigrations) {
-      if (done.has(m.version)) continue;
-      for (const stmt of m.statements) await q.exec(stmt);
-      await q.exec('INSERT INTO schema_migrations(version) VALUES (?)', [m.version]);
-      done.add(m.version);
-      applied.push(m.version);
+    const pending = allMigrations.filter((m) => !done.has(m.version));
+
+    if (db.driver === 'pg' && pending.length > 1) {
+      // Batch pending DDL statements in chunks over the pg simple-query protocol so remote DBs
+      // (e.g. fresh Neon tenant provisioning) apply 90+ migrations in ~4 round-trips instead of ~500.
+      const CHUNK_SIZE = 25;
+      for (let i = 0; i < pending.length; i += CHUNK_SIZE) {
+        const chunk = pending.slice(i, i + CHUNK_SIZE);
+        const parts: string[] = [];
+        for (const m of chunk) {
+          for (const stmt of m.statements) {
+            const trimmed = stmt.trim().replace(/;+\s*$/, '');
+            if (trimmed) parts.push(trimmed);
+          }
+          parts.push(`INSERT INTO schema_migrations(version) VALUES (${Number(m.version)}) ON CONFLICT DO NOTHING`);
+        }
+        if (parts.length > 0) {
+          await q.exec(parts.join(';\n') + ';');
+        }
+        for (const m of chunk) {
+          done.add(m.version);
+          applied.push(m.version);
+        }
+      }
+    } else {
+      for (const m of pending) {
+        for (const stmt of m.statements) await q.exec(stmt);
+        await q.exec('INSERT INTO schema_migrations(version) VALUES (?)', [m.version]);
+        done.add(m.version);
+        applied.push(m.version);
+      }
     }
   });
   return applied;

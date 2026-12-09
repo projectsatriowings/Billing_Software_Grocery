@@ -135,7 +135,11 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
       onSelectSettingsTab?.(tab);
       return;
     }
-    if (checkLocked(moduleKey)) return;
+    if (checkLocked(moduleKey)) {
+      setShowMoreMenu(false);
+      setActiveTab('subscription');
+      return;
+    }
     setShowMoreMenu(false);
     if (tab === 'purchases') {
       onPurchasesClick();
@@ -163,7 +167,11 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
           type="button"
           className={`sheet-item-card ${!locked && activeTab === tab ? 'active' : ''} ${locked ? 'plan-locked' : ''}`}
           onClick={() => {
-            if (locked) return;
+            if (locked) {
+              setShowMoreMenu(false);
+              setActiveTab('subscription');
+              return;
+            }
             if (onSelectOverride) {
               setShowMoreMenu(false);
               onSelectOverride();

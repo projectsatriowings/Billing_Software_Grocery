@@ -120,8 +120,8 @@ function sanitizeCustomerMessage(err: unknown, fallback: string): string {
   const raw = err instanceof Error ? err.message : String(err ?? '');
   const trimmed = raw.trim();
   if (!trimmed) return fallback;
-  // Avoid leaking internal SQL/stack details
-  if (/SELECT |INSERT |UPDATE |DELETE |pg_|ECONNREFUSED|at\s+\S+\s+\(/i.test(trimmed)) {
+  // Avoid leaking internal SQL/stack details or raw browser fetch errors
+  if (/SELECT |INSERT |UPDATE |DELETE |pg_|ECONNREFUSED|at\s+\S+\s+\(|failed to fetch|networkerror|load failed|fetch failed/i.test(trimmed)) {
     return fallback;
   }
   return trimmed.slice(0, 220);

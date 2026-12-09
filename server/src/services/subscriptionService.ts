@@ -8,6 +8,7 @@ import { env } from '../env.ts';
 import {
   DEFAULT_FEATURE_ADDON_PRICE_INR,
   PLAN_FEATURES,
+  computeAddonExpiryIso,
   getPlanLimits,
   mergePlanLimits,
   normalizeLimitOverrides,
@@ -355,7 +356,15 @@ function computeSubscriptionInfo(row: any): TenantSubscriptionInfo {
     const merged: PlanFeatureMap = { ...planFeatures };
     for (const f of PLAN_FEATURES) {
       if (moduleOverrides[f.key] !== undefined) {
-        merged[f.key] = Boolean(moduleOverrides[f.key]);
+        const overrideVal = Boolean(moduleOverrides[f.key]);
+        if (overrideVal && !planFeatures[f.key]) {
+          const validity = limitOverrides.addonValidity?.[f.key];
+          if (validity?.expiryDate && new Date(validity.expiryDate).getTime() <= nowMs) {
+            merged[f.key] = false;
+            continue;
+          }
+        }
+        merged[f.key] = overrideVal;
       }
     }
     effectiveFeatures = merged;
@@ -412,6 +421,10 @@ function computeSubscriptionInfo(row: any): TenantSubscriptionInfo {
     featurePriceOverrides:
       limitOverrides.featurePrices && Object.keys(limitOverrides.featurePrices).length > 0
         ? limitOverrides.featurePrices
+        : undefined,
+    addonValidity:
+      limitOverrides.addonValidity && Object.keys(limitOverrides.addonValidity).length > 0
+        ? limitOverrides.addonValidity
         : undefined,
     addonRequests,
     pendingAddonRequests,
@@ -1525,8 +1538,8 @@ export async function decideCustomerAddonRequest(
   let decidedEntry: AddonFeatureRequest | null = null;
 
   await db.tx(async (q) => {
-    const subRow = await q.one<{ addonRequests?: unknown; addon_requests?: unknown; moduleOverrides?: unknown; module_overrides?: unknown }>(
-      'SELECT addon_requests, module_overrides FROM customer_subscriptions WHERE tenant_id = ? FOR UPDATE',
+    const subRow = await q.one<{ addonRequests?: unknown; addon_requests?: unknown; moduleOverrides?: unknown; module_overrides?: unknown; limitOverrides?: unknown; limit_overrides?: unknown }>(
+      'SELECT addon_requests, module_overrides, limit_overrides FROM customer_subscriptions WHERE tenant_id = ? FOR UPDATE',
       [targetTenantId]
     );
     const list = normalizeAddonRequests(subRow?.addonRequests ?? subRow?.addon_requests);
@@ -1550,12 +1563,23 @@ export async function decideCustomerAddonRequest(
     const nextList = list.map((r, i) => (i === idx ? updatedReq : r));
 
     const nextOverrides: Record<string, boolean | undefined> = { ...(current.moduleOverrides || {}) };
+    const nextLimitOverrides = normalizeLimitOverrides(subRow?.limitOverrides ?? subRow?.limit_overrides ?? current.limitOverrides);
     if (decision === 'approve') {
       const planDefault = Boolean(current.planFeatures?.[targetReq.featureKey]);
       if (planDefault) {
         delete nextOverrides[targetReq.featureKey];
       } else {
         nextOverrides[targetReq.featureKey] = true;
+        const months = targetReq.billingCycle === 'yearly' ? 12 : 1;
+        const expiryDate = computeAddonExpiryIso(nowIso, months);
+        nextLimitOverrides.addonValidity = {
+          ...(nextLimitOverrides.addonValidity || {}),
+          [targetReq.featureKey]: {
+            months,
+            startDate: nowIso,
+            expiryDate,
+          },
+        };
       }
     }
 
@@ -1563,9 +1587,10 @@ export async function decideCustomerAddonRequest(
       `UPDATE customer_subscriptions
        SET addon_requests = ?::jsonb,
            module_overrides = ?::jsonb,
+           limit_overrides = ?::jsonb,
            updated_at = now()
        WHERE tenant_id = ?`,
-      [JSON.stringify(nextList), JSON.stringify(nextOverrides), targetTenantId]
+      [JSON.stringify(nextList), JSON.stringify(nextOverrides), JSON.stringify(nextLimitOverrides), targetTenantId]
     );
 
     const actionLabel = decision === 'approve' ? 'addon_approved' : 'addon_rejected';
@@ -1680,7 +1705,7 @@ export async function updateCustomerModuleOverrides(
     }
     const clean = normalizeLimitOverrides(mergedRaw);
     for (const [k, val] of Object.entries(clean)) {
-      if (k === 'featurePrices') {
+      if (k === 'featurePrices' || k === 'addonValidity') {
         if (!val || Object.keys(val as Record<string, unknown>).length === 0) {
           delete (clean as any)[k];
         }
@@ -1688,6 +1713,16 @@ export async function updateCustomerModuleOverrides(
       }
       if ((baseLimits as any)[k] === val) {
         delete (clean as any)[k];
+      }
+    }
+    if (clean.addonValidity) {
+      for (const f of PLAN_FEATURES) {
+        if (nextOverrides[f.key] !== true) {
+          delete clean.addonValidity[f.key];
+        }
+      }
+      if (Object.keys(clean.addonValidity).length === 0) {
+        delete clean.addonValidity;
       }
     }
     nextLimitOverrides = clean;

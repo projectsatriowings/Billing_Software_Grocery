@@ -720,11 +720,18 @@ function createInMemoryBillingDb() {
         return 1;
       }
       if (s.startsWith('UPDATE customer_subscriptions SET module_overrides = ?::jsonb, addon_requests = ?::jsonb')) {
-        const [modOv, addonReqs, tenantId] = params as any[];
+        const hasLimits = s.includes('limit_overrides = ?::jsonb');
+        const modOv = params[0];
+        const addonReqs = params[1];
+        const limitOv = hasLimits ? params[2] : undefined;
+        const tenantId = (hasLimits ? params[3] : params[2]) as string;
         const sub = subscriptions.get(tenantId);
         if (!sub) return 0;
         sub.moduleOverrides = typeof modOv === 'string' ? JSON.parse(modOv) : modOv;
         sub.addonRequests = typeof addonReqs === 'string' ? JSON.parse(addonReqs) : addonReqs;
+        if (hasLimits) {
+          sub.limitOverrides = typeof limitOv === 'string' ? JSON.parse(limitOv) : limitOv;
+        }
         return 1;
       }
       if (s.startsWith('UPDATE customer_subscriptions SET status = ?')) {

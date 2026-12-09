@@ -182,13 +182,29 @@ async function markTenantPaymentVerifiedAndProvision(
         });
       }
 
+      const rawLimits = existingSub.limitOverrides ?? existingSub.limit_overrides ?? {};
+      const nextLimits: Record<string, any> =
+        typeof rawLimits === 'string' ? JSON.parse(rawLimits || '{}') : { ...rawLimits };
+      const addonMonths = billingCycle === 'yearly' ? 12 : 1;
+      const addonExp = new Date(nowIso);
+      addonExp.setMonth(addonExp.getMonth() + addonMonths);
+      nextLimits.addonValidity = {
+        ...(nextLimits.addonValidity || {}),
+        [featureKey]: {
+          months: addonMonths,
+          startDate: nowIso,
+          expiryDate: addonExp.toISOString(),
+        },
+      };
+
       await q.exec(
         `UPDATE customer_subscriptions
          SET module_overrides = ?::jsonb,
              addon_requests = ?::jsonb,
+             limit_overrides = ?::jsonb,
              updated_at = now()
          WHERE tenant_id = ?`,
-        [JSON.stringify(nextOverrides), JSON.stringify(nextAddonList), params.tenantId]
+        [JSON.stringify(nextOverrides), JSON.stringify(nextAddonList), JSON.stringify(nextLimits), params.tenantId]
       );
 
       await q.exec(
@@ -443,7 +459,7 @@ async function markTenantPaymentVerifiedAndProvision(
   }
 
   // Start idempotent database readiness check / Neon provisioning.
-  // Race against a 400ms budget so verify-payment responds immediately instead of blocking 30-60s on remote Neon migrations.
+  // Race against a 2500ms budget so fast/shared setups complete synchronously while slow Neon migrations don't block the HTTP request.
   const provPromise = provisionTenantDatabase(masterDb, params.tenantId, {
     actorId: params.actorId || undefined,
     actorName: params.actorName || `${params.gateway || 'Payment'} Provisioner`,
@@ -452,7 +468,7 @@ async function markTenantPaymentVerifiedAndProvision(
 
   const fastResult = await Promise.race([
     provPromise,
-    new Promise<null>((resolve) => setTimeout(() => resolve(null), 400)),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
   ]);
 
   const subscription = await getTenantSubscription(masterDb, params.tenantId, { skipCache: true });
@@ -803,13 +819,33 @@ export function registerTenantBilling(r: Router) {
       }
     }
 
-    const tenant = await ctx.masterDb.one<any>(
+    let tenant = await ctx.masterDb.one<any>(
       'SELECT provisioning_status FROM tenants WHERE id = ? LIMIT 1',
       [tenantId]
     );
+    const currentProvStatus = String(
+      tenant?.provisioningStatus ?? tenant?.provisioning_status ?? ''
+    ).toLowerCase();
+    // Self-healing: if payment is already paid but provisioning is still at 'payment_verified' (not yet started), trigger it idempotently
+    if (order.status === 'paid' && currentProvStatus === 'payment_verified') {
+      const provPromise = provisionTenantDatabase(ctx.masterDb, tenantId, {
+        actorId: ctx.user!.id,
+        actorName: ctx.user!.name || 'Order Status Reconciler',
+      });
+      provPromise.catch(() => {});
+      await Promise.race([
+        provPromise,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000)),
+      ]);
+      tenant = await ctx.masterDb.one<any>(
+        'SELECT provisioning_status FROM tenants WHERE id = ? LIMIT 1',
+        [tenantId]
+      );
+    }
+
     const paymentVerified = order.status === 'paid';
     const subscription = paymentVerified
-      ? await getTenantSubscription(ctx.masterDb, tenantId)
+      ? await getTenantSubscription(ctx.masterDb, tenantId, { skipCache: true })
       : undefined;
 
     return {
