@@ -59,7 +59,14 @@
       }
 
       if (window.electronAPI && typeof window.electronAPI.saveServerUrl === 'function') {
-        await window.electronAPI.saveServerUrl(target);
+        const ok = await window.electronAPI.saveServerUrl(target);
+        if (!ok) {
+          if (errorDetailEl) {
+            errorDetailEl.textContent = 'Server URL is not an approved application origin.';
+            errorDetailEl.style.display = 'block';
+          }
+          return;
+        }
       }
       window.location.href = target;
     });

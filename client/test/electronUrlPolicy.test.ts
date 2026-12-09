@@ -10,6 +10,9 @@ const {
   isTrustedAppUrl,
   classifyPopupUrl,
   isAllowedPaymentWindowUrl,
+  isAllowedDevCertificateUrl,
+  validateSaveServerUrl,
+  isAuthorizedOfflineOrAppSenderUrl,
 } = require('../../electron/urlPolicy.cjs');
 
 test('1-4. Popup policy accepts Razorpay/about:blank and rejects arbitrary HTTPS, lookalikes, ports, and credentials', () => {
@@ -135,4 +138,45 @@ test('14, 19, 20. main.cjs denies nested popups, isolates child windows without 
   assert.ok(openHandlerBlock.includes('contextIsolation: true'));
   assert.ok(openHandlerBlock.includes('sandbox: true'));
   assert.ok(openHandlerBlock.includes('webSecurity: true'));
+});
+
+test('Phase 6.1: TLS certificate-error rejects production domains and only allows local dev hosts in dev mode', () => {
+  assert.equal(isAllowedDevCertificateUrl('https://rbs.atriowings.in/', false), false);
+  assert.equal(isAllowedDevCertificateUrl('https://billing.atriowings.in/', false), false);
+  assert.equal(isAllowedDevCertificateUrl('https://rbs.atriowings.in/', true), false);
+  assert.equal(isAllowedDevCertificateUrl('https://billing.atriowings.in/', true), false);
+  assert.equal(isAllowedDevCertificateUrl('https://evil.example.com/', true), false);
+  assert.equal(isAllowedDevCertificateUrl('http://localhost:3001/', false), false);
+  assert.equal(isAllowedDevCertificateUrl('http://localhost:3001/', true), true);
+  assert.equal(isAllowedDevCertificateUrl('https://127.0.0.1:3443/', true), true);
+
+  const mainSrc = fs.readFileSync(path.resolve('electron/main.cjs'), 'utf8');
+  const certIdx = mainSrc.indexOf("app.on('certificate-error'");
+  const certBlock = mainSrc.slice(certIdx, certIdx + 450);
+  assert.equal(certBlock.includes("parsed.hostname === 'rbs.atriowings.in'"), false);
+  assert.ok(certBlock.includes('isAllowedDevCertificateUrl'));
+});
+
+test('Phase 6.1: validateSaveServerUrl and IPC sender validation protect save-server-url', () => {
+  assert.equal(validateSaveServerUrl('https://rbs.atriowings.in/', { isDev: false }).valid, true);
+  assert.equal(validateSaveServerUrl('https://billing.atriowings.in/', { isDev: false }).valid, true);
+  assert.equal(validateSaveServerUrl('https://rbs.atriowings.in:8443/', { isDev: false }).valid, false);
+  assert.equal(validateSaveServerUrl('https://evil.example.com/', { isDev: false }).valid, false);
+  assert.equal(validateSaveServerUrl('http://192.168.1.50:3001/', { isDev: false }).valid, false);
+  assert.equal(validateSaveServerUrl('javascript:alert(1)', { isDev: true }).valid, false);
+  assert.equal(validateSaveServerUrl('file:///C:/test.html', { isDev: true }).valid, false);
+  assert.equal(validateSaveServerUrl('https://user:pass@rbs.atriowings.in/', { isDev: false }).valid, false);
+  assert.equal(validateSaveServerUrl('http://localhost:3001/', { isDev: true }).valid, true);
+
+  assert.equal(isAuthorizedOfflineOrAppSenderUrl('https://rbs.atriowings.in/', { isDev: false }), true);
+  assert.equal(isAuthorizedOfflineOrAppSenderUrl('file:///C:/app/electron/offline.html?url=x', { isDev: false }), true);
+  assert.equal(isAuthorizedOfflineOrAppSenderUrl('https://api.razorpay.com/v1/checkout', { isDev: false }), false);
+  assert.equal(isAuthorizedOfflineOrAppSenderUrl('https://evil.example.com/', { isDev: false }), false);
+  assert.equal(isAuthorizedOfflineOrAppSenderUrl('file:///C:/other.html', { isDev: false }), false);
+
+  const mainSrc = fs.readFileSync(path.resolve('electron/main.cjs'), 'utf8');
+  const ipcIdx = mainSrc.indexOf("ipcMain.handle('save-server-url'");
+  const ipcBlock = mainSrc.slice(ipcIdx, ipcIdx + 650);
+  assert.ok(ipcBlock.includes('event.senderFrame !== mainWindow.webContents.mainFrame'));
+  assert.ok(ipcBlock.includes('isAuthorizedOfflineOrAppSenderUrl'));
 });

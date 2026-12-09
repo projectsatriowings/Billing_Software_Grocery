@@ -62,7 +62,11 @@ test('SubscriptionManagementView.tsx removes synthetic REN- refs, integrates Raz
   assert.ok(src.includes('<RazorpayCheckout'), 'Must render <RazorpayCheckout />');
   assert.ok(src.includes('plansLoadError || activePlans.length === 0'), 'Must disable paid checkout when pricing fails to load');
   assert.ok(src.includes('Retry Workspace Setup'), 'Must expose provisioning retry action');
-  assert.ok(src.includes("proStoreOption: chosenPlan.code === 'PRO' ? myProStoreOption : undefined"), 'Must pass proStoreOption only for PRO');
+  assert.ok(
+    src.includes("proStoreOption: chosenPlan.code.toUpperCase() === 'PRO' ? myProStoreOption : undefined") &&
+      src.includes("proStoreOption: modalPlanCode === 'PRO' ? modalProStores : undefined"),
+    'Must pass proStoreOption only for PRO'
+  );
   assert.ok(src.includes('{isSuperAdmin && ('), 'Must enforce isSuperAdmin owner gate in UI');
 });
 

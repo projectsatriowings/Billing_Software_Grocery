@@ -12,6 +12,9 @@ const {
   classifyPopupUrl,
   isAllowedPaymentWindowUrl,
   sanitizeOfflineDisplayParams,
+  isAllowedDevCertificateUrl,
+  validateSaveServerUrl,
+  isAuthorizedOfflineOrAppSenderUrl,
 } = require('./urlPolicy.cjs');
 
 try {
@@ -49,23 +52,15 @@ process.on('unhandledRejection', (reason) => {
   logToFile(`UNHANDLED REJECTION: ${reason ? (reason.stack || reason.message || reason) : 'Unknown rejection'}`);
 });
 
-// Ignore certificate errors for the production domain and local counter endpoints
+// Only allow local development certificate exceptions when explicitly in dev mode.
+// Production HTTPS origins (rbs.atriowings.in, billing.atriowings.in) ALWAYS use strict TLS validation.
 app.on('certificate-error', (event, webContents, url, error, certificate, callback) => {
-  try {
-    const parsed = new URL(url);
-    if (
-      parsed.hostname === 'rbs.atriowings.in' ||
-      parsed.hostname === 'billing.atriowings.in' ||
-      parsed.hostname === 'localhost' ||
-      parsed.hostname === '127.0.0.1' ||
-      parsed.hostname.startsWith('192.168.') ||
-      parsed.hostname.startsWith('10.')
-    ) {
-      event.preventDefault();
-      callback(true);
-      return;
-    }
-  } catch {}
+  const isDevMode = process.env.ELECTRON_DEV === 'true' || !app.isPackaged;
+  if (isAllowedDevCertificateUrl(url, isDevMode)) {
+    event.preventDefault();
+    callback(true);
+    return;
+  }
   callback(false);
 });
 
@@ -111,12 +106,16 @@ function markFirstLaunchDone() {
 }
 
 function getSavedServerUrl() {
+  const isDevMode = process.env.ELECTRON_DEV === 'true' || !app.isPackaged;
   if (process.env.ELECTRON_DEV === 'true') {
     return process.env.APP_URL || `http://localhost:${process.env.PORT || 3001}`;
   }
   try {
     const data = readDesktopConfig();
-    if (data && data.serverUrl) return data.serverUrl;
+    if (data && data.serverUrl) {
+      const check = validateSaveServerUrl(data.serverUrl, { isDev: isDevMode });
+      if (check.valid) return check.normalizedUrl;
+    }
   } catch (err) {
     console.error('[A2Z Desktop] Error reading server config:', err);
     logToFile(`Error reading server config: ${err.message}`);
@@ -128,13 +127,22 @@ function getSavedServerUrl() {
   return process.env.APP_URL || LIVE_PRODUCTION_URL;
 }
 
-function saveServerUrl(url) {
+function saveServerUrl(url, opts = {}) {
+  const isDevMode = opts.isDev !== undefined ? Boolean(opts.isDev) : process.env.ELECTRON_DEV === 'true' || !app.isPackaged;
+  const check = validateSaveServerUrl(url, { isDev: isDevMode });
+  if (!check.valid) {
+    logToFile(`Rejected saveServerUrl (${check.reason})`);
+    return false;
+  }
   try {
     const cfgPath = getConfigPath();
     fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
     const existing = readDesktopConfig();
-    fs.writeFileSync(cfgPath, JSON.stringify({ ...existing, serverUrl: url.trim(), updatedAt: new Date().toISOString() }, null, 2));
-    logToFile(`Saved server URL: ${url.trim()}`);
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({ ...existing, serverUrl: check.normalizedUrl, updatedAt: new Date().toISOString() }, null, 2)
+    );
+    logToFile(`Saved validated server URL: ${check.normalizedUrl}`);
     return true;
   } catch (err) {
     console.error('[A2Z Desktop] Error saving server config:', err);
@@ -400,7 +408,19 @@ ipcMain.handle('get-app-version', () => app.getVersion());
 
 ipcMain.handle('get-server-url', () => getSavedServerUrl());
 
-ipcMain.handle('save-server-url', (event, url) => saveServerUrl(url));
+ipcMain.handle('save-server-url', (event, url) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (!event.senderFrame || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
+    logToFile('Rejected save-server-url IPC from non-main frame or external window.');
+    return false;
+  }
+  const isDevMode = process.env.ELECTRON_DEV === 'true' || !app.isPackaged;
+  if (!isAuthorizedOfflineOrAppSenderUrl(event.senderFrame.url, { configuredServerUrl: getSavedServerUrl(), isDev: isDevMode })) {
+    logToFile('Rejected save-server-url IPC from untrusted senderFrame URL.');
+    return false;
+  }
+  return saveServerUrl(url, { isDev: isDevMode });
+});
 
 ipcMain.handle('is-first-launch', () => isFirstLaunchPending());
 

@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -83,6 +83,8 @@ export const RazorpayCheckout: React.FC<RazorpayCheckoutProps> = ({
   const handleStartPayment = useCallback(async () => {
     if (disabled || IN_FLIGHT_STATES.has(paymentState)) return;
     setLastOutcome(null);
+    setStatusMessage('');
+    setPaymentState('creating_order');
     const outcome = await controllerRef.current!.startCheckout(paymentDetails, {
       onStateChange: handleStateChange,
       onOrderCreated: (order) => setLastOrder(order),
@@ -110,6 +112,44 @@ export const RazorpayCheckout: React.FC<RazorpayCheckoutProps> = ({
       }
     );
   }, [dispatchOutcome, handleStateChange, lastOrder?.gatewayOrderId, lastOrder?.orderId, paymentState]);
+
+  // Automatically poll order/provisioning status when payment is verified and workspace setup is still running
+  useEffect(() => {
+    if (paymentState !== 'provisioning_pending' || !lastOrder?.orderId) return;
+    let cancelled = false;
+    let attempts = 0;
+    const timer = setInterval(async () => {
+      if (cancelled) return;
+      attempts += 1;
+      if (attempts > 24) {
+        clearInterval(timer);
+        return;
+      }
+      const outcome = await controllerRef.current!.reconcileOrder(lastOrder.orderId, {
+        onStateChange: (st, msg) => {
+          if (cancelled) return;
+          // Keep provisioning_pending banner smooth instead of flickering to checking_status
+          if (st !== 'checking_status') {
+            handleStateChange(st, msg);
+          }
+        },
+        onOutcome: (res) => {
+          if (cancelled) return;
+          if (res.state !== 'provisioning_pending') {
+            clearInterval(timer);
+            dispatchOutcome(res);
+          }
+        },
+      });
+      if (outcome.state !== 'provisioning_pending') {
+        clearInterval(timer);
+      }
+    }, 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [dispatchOutcome, handleStateChange, lastOrder?.orderId, paymentState]);
 
   const isBusy = IN_FLIGHT_STATES.has(paymentState);
   const isSuccess = paymentState === 'payment_success';

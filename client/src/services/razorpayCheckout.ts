@@ -383,9 +383,15 @@ export class RazorpayCheckoutController {
       const activeOrder = order;
       return await new Promise<PaymentOutcomeResult>((resolve) => {
         let settled = false;
+        let handlerInvoked = false;
+        let dismissTimer: ReturnType<typeof setTimeout> | null = null;
         const finish = (outcome: PaymentOutcomeResult) => {
           if (settled) return;
           settled = true;
+          if (dismissTimer) {
+            clearTimeout(dismissTimer);
+            dismissTimer = null;
+          }
           this.activeLock = false;
           callbacks.onStateChange?.(outcome.state, outcome.message);
           callbacks.onOutcome?.(outcome);
@@ -406,25 +412,36 @@ export class RazorpayCheckoutController {
             theme: { color: input.themeColor || '#4f46e5' },
             modal: {
               ondismiss: () => {
-                if (settled) return;
-                void (async () => {
-                  callbacks.onStateChange?.('checking_status', 'Verifying checkout status...');
-                  try {
-                    const statusRes = await this.deps.api.fetchOrderStatus(activeOrder.orderId);
-                    finish(classifyOrderStatusOutcome(statusRes));
-                  } catch {
-                    finish({
-                      state: 'payment_cancelled',
-                      orderId: activeOrder.orderId,
-                      gatewayOrderId: activeOrder.gatewayOrderId,
-                      canCheckStatus: true,
-                      message: 'Checkout was closed. If you completed payment, click "Check Payment Status".',
-                    });
-                  }
-                })();
+                if (settled || handlerInvoked) return;
+                // Give Razorpay Checkout a brief grace window in case handler() fires right after modal close
+                dismissTimer = setTimeout(() => {
+                  if (settled || handlerInvoked) return;
+                  void (async () => {
+                    callbacks.onStateChange?.('checking_status', 'Verifying checkout status...');
+                    try {
+                      const statusRes = await this.deps.api.fetchOrderStatus(activeOrder.orderId);
+                      if (handlerInvoked || settled) return;
+                      finish(classifyOrderStatusOutcome(statusRes));
+                    } catch {
+                      if (handlerInvoked || settled) return;
+                      finish({
+                        state: 'payment_cancelled',
+                        orderId: activeOrder.orderId,
+                        gatewayOrderId: activeOrder.gatewayOrderId,
+                        canCheckStatus: true,
+                        message: 'Checkout was closed. If you completed payment, click "Check Payment Status".',
+                      });
+                    }
+                  })();
+                }, 350);
               },
             },
             handler: (response: RazorpaySuccessResponse) => {
+              handlerInvoked = true;
+              if (dismissTimer) {
+                clearTimeout(dismissTimer);
+                dismissTimer = null;
+              }
               if (settled) return;
               void (async () => {
                 callbacks.onStateChange?.('verifying_payment', 'Verifying payment signature...');

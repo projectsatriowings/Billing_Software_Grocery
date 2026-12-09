@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -65,6 +65,8 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
   const [proStoreOption, setProStoreOption] = useState<3 | 5>(3);
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
   const [publicPlans, setPublicPlans] = useState<SubscriptionPlan[]>([]);
+  const [plansLoading, setPlansLoading] = useState<boolean>(true);
+  const [plansError, setPlansError] = useState<string>('');
 
   // Optional Store Details (collapsed by default)
   const [showOptional, setShowOptional] = useState<boolean>(false);
@@ -77,15 +79,28 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
   const [manualPaymentRef, setManualPaymentRef] = useState('');
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
 
-  useEffect(() => {
-    api<{ success: boolean; plans: SubscriptionPlan[] }>('/api/plans/public')
-      .then((res) => {
-        if (Array.isArray(res?.plans)) {
-          setPublicPlans(res.plans);
-        }
-      })
-      .catch(() => {});
+  const loadPublicPlans = useCallback(async () => {
+    setPlansLoading(true);
+    setPlansError('');
+    try {
+      const res = await api<{ success: boolean; plans: SubscriptionPlan[] }>('/api/plans/public');
+      if (Array.isArray(res?.plans) && res.plans.length > 0) {
+        setPublicPlans(res.plans);
+      } else {
+        setPublicPlans([]);
+        setPlansError('Live subscription pricing is currently unavailable. Please retry.');
+      }
+    } catch (err: any) {
+      setPublicPlans([]);
+      setPlansError(err?.message || 'Unable to load live subscription pricing. Please retry.');
+    } finally {
+      setPlansLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void loadPublicPlans();
+  }, [loadPublicPlans]);
 
   const planCatalog: Array<{
     code: 'STANDARD' | 'PRO' | 'PREMIUM';
@@ -93,34 +108,37 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
     desc: string;
     monthlyMinor: number;
     yearlyMinor: number;
-  }> = (['STANDARD', 'PRO', 'PREMIUM'] as const).map((code) => {
-    const dbPlan = publicPlans.find((p) => String(p.code).toUpperCase() === code);
-    if (code === 'STANDARD') {
+  }> = (['STANDARD', 'PRO', 'PREMIUM'] as const)
+    .map((code) => {
+      const dbPlan = publicPlans.find((p) => String(p.code).toUpperCase() === code);
+      if (!dbPlan) return null;
+      if (code === 'STANDARD') {
+        return {
+          code,
+          title: dbPlan.name || 'Standard',
+          desc: '1 Branch • 3 Counters',
+          monthlyMinor: dbPlan.monthlyPriceMinor,
+          yearlyMinor: dbPlan.yearlyPriceMinor,
+        };
+      }
+      if (code === 'PRO') {
+        return {
+          code,
+          title: dbPlan.name || 'Pro',
+          desc: `${proStoreOption} Branches • Full POS & Stock`,
+          monthlyMinor: dbPlan.monthlyPriceMinor,
+          yearlyMinor: dbPlan.yearlyPriceMinor,
+        };
+      }
       return {
         code,
-        title: dbPlan?.name || 'Standard',
-        desc: '1 Branch • 3 Counters',
-        monthlyMinor: dbPlan?.monthlyPriceMinor ?? 99900,
-        yearlyMinor: dbPlan?.yearlyPriceMinor ?? 999000,
+        title: dbPlan.name || 'Premium',
+        desc: 'Unlimited • B2B & Analytics',
+        monthlyMinor: dbPlan.monthlyPriceMinor,
+        yearlyMinor: dbPlan.yearlyPriceMinor,
       };
-    }
-    if (code === 'PRO') {
-      return {
-        code,
-        title: dbPlan?.name || 'Pro',
-        desc: `${proStoreOption} Branches • Full POS & Stock`,
-        monthlyMinor: dbPlan?.monthlyPriceMinor ?? 249900,
-        yearlyMinor: dbPlan?.yearlyPriceMinor ?? 2499000,
-      };
-    }
-    return {
-      code,
-      title: dbPlan?.name || 'Premium',
-      desc: 'Unlimited • B2B & Analytics',
-      monthlyMinor: dbPlan?.monthlyPriceMinor ?? 499900,
-      yearlyMinor: dbPlan?.yearlyPriceMinor ?? 4999000,
-    };
-  });
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
 
   const completeRegistrationIntoApp = (authData: { token: string; user: User; shop: Shop }) => {
     setToken(authData.token);
@@ -165,6 +183,10 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
     }
     if (gstin.trim() && gstin.trim().length !== 15) {
       setError('GSTIN must be 15 characters (or leave blank for now).');
+      return;
+    }
+    if (!startTrial && (plansLoading || Boolean(plansError) || planCatalog.length === 0)) {
+      setError(plansError || 'Live subscription pricing is unavailable. Please retry loading plans or start with the 7-Day Free Trial.');
       return;
     }
     if (!startTrial && !selectedPlan) {
@@ -480,35 +502,52 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
                       </div>
                     </div>
 
-                    <div className="plum-reg-plan-grid">
-                      {planCatalog.map((p) => {
-                        const isSel = selectedPlan === p.code;
-                        const priceMinor = billingCycle === 'yearly' ? p.yearlyMinor : p.monthlyMinor;
-                        return (
-                          <button
-                            key={p.code}
-                            type="button"
-                            className={`plum-reg-plan-card ${isSel ? 'active' : ''}`}
-                            onClick={() => {
-                              setSelectedPlan(p.code);
-                              setError('');
-                            }}
-                          >
-                            <div className="plum-reg-plan-head">
-                              <span className="plum-reg-plan-name">{p.title}</span>
-                              <span className="plum-reg-plan-tag">{isSel ? 'Selected' : 'Choose'}</span>
-                            </div>
-                            <div style={{ fontSize: '1.05rem', fontWeight: 900, color: '#261427' }}>
-                              {fmtINR(priceMinor)}
-                              <span style={{ fontSize: '0.72rem', fontWeight: 600, color: '#6b5e6d' }}>
-                                /{billingCycle === 'yearly' ? 'yr' : 'mo'}
-                              </span>
-                            </div>
-                            <span style={{ fontSize: '0.74rem', color: '#524253' }}>{p.desc}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
+                    {plansLoading ? (
+                      <div style={{ padding: '1rem', fontSize: '0.86rem', color: '#524253', textAlign: 'center' }}>
+                        Loading live subscription plans...
+                      </div>
+                    ) : plansError || planCatalog.length === 0 ? (
+                      <div className="plum-reg-error" role="alert" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.65rem' }}>
+                        <span>{plansError || 'Live subscription pricing is unavailable. Paid checkout is disabled until pricing loads.'}</span>
+                        <button
+                          type="button"
+                          className="plum-reg-chip active"
+                          onClick={() => void loadPublicPlans()}
+                        >
+                          Retry Loading Plans
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="plum-reg-plan-grid">
+                        {planCatalog.map((p) => {
+                          const isSel = selectedPlan === p.code;
+                          const priceMinor = billingCycle === 'yearly' ? p.yearlyMinor : p.monthlyMinor;
+                          return (
+                            <button
+                              key={p.code}
+                              type="button"
+                              className={`plum-reg-plan-card ${isSel ? 'active' : ''}`}
+                              onClick={() => {
+                                setSelectedPlan(p.code);
+                                setError('');
+                              }}
+                            >
+                              <div className="plum-reg-plan-head">
+                                <span className="plum-reg-plan-name">{p.title}</span>
+                                <span className="plum-reg-plan-tag">{isSel ? 'Selected' : 'Choose'}</span>
+                              </div>
+                              <div style={{ fontSize: '1.05rem', fontWeight: 900, color: '#261427' }}>
+                                {fmtINR(priceMinor)}
+                                <span style={{ fontSize: '0.72rem', fontWeight: 600, color: '#6b5e6d' }}>
+                                  /{billingCycle === 'yearly' ? 'yr' : 'mo'}
+                                </span>
+                              </div>
+                              <span style={{ fontSize: '0.74rem', color: '#524253' }}>{p.desc}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
 
                     {selectedPlan === 'PRO' && (
                       <div className="plum-reg-pro-stores">
@@ -615,7 +654,11 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
                 <button type="button" onClick={onNavigateLogin} className="plum-reg-link-btn">
                   Already have an account? Sign In →
                 </button>
-                <button type="submit" disabled={isSubmitting} className="plum-reg-submit-btn">
+                <button
+                  type="submit"
+                  disabled={isSubmitting || (!startTrial && (plansLoading || Boolean(plansError) || planCatalog.length === 0))}
+                  className="plum-reg-submit-btn"
+                >
                   <span>
                     {isSubmitting
                       ? 'Creating Account...'
