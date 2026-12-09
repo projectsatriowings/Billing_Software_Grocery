@@ -321,6 +321,23 @@ export interface PlanLimits {
   maxProducts: number | null; // null = unlimited
 }
 
+export type AddonValidityEntry = {
+  months: number;
+  startDate: string;
+  expiryDate: string;
+};
+
+export type AddonValidityMap = Partial<Record<FeatureKey, AddonValidityEntry>>;
+
+export function computeAddonExpiryIso(startDateIso: string, months: number): string {
+  const start = new Date(startDateIso);
+  const base = Number.isNaN(start.getTime()) ? new Date() : start;
+  const safeMonths = Math.max(1, Math.min(120, Math.floor(months || 1)));
+  const exp = new Date(base.getTime());
+  exp.setMonth(exp.getMonth() + safeMonths);
+  return exp.toISOString();
+}
+
 export type PlanLimitOverrides = {
   allowBranchCreation?: boolean;
   maxBranches?: number | null;
@@ -330,6 +347,7 @@ export type PlanLimitOverrides = {
   maxCashiersPerBranch?: number | null;
   maxProducts?: number | null;
   featurePrices?: FeaturePriceMap;
+  addonValidity?: AddonValidityMap;
 };
 
 const LIMIT_OVERRIDE_NUM_KEYS = [
@@ -375,6 +393,32 @@ export function normalizeLimitOverrides(raw: unknown): PlanLimitOverrides {
     }
     if (Object.keys(fp).length > 0) {
       out.featurePrices = fp;
+    }
+  }
+  if (obj.addonValidity && typeof obj.addonValidity === 'object' && !Array.isArray(obj.addonValidity)) {
+    const av: AddonValidityMap = {};
+    const rawAv = obj.addonValidity as Record<string, unknown>;
+    for (const f of PLAN_FEATURES) {
+      const entry = rawAv[f.key] as Record<string, unknown> | undefined;
+      if (!entry || typeof entry !== 'object') continue;
+      const monthsNum = Number(entry.months);
+      const startStr = typeof entry.startDate === 'string' ? entry.startDate : '';
+      const expiryStr = typeof entry.expiryDate === 'string' ? entry.expiryDate : '';
+      if (
+        Number.isFinite(monthsNum) &&
+        monthsNum >= 1 &&
+        !Number.isNaN(Date.parse(startStr)) &&
+        !Number.isNaN(Date.parse(expiryStr))
+      ) {
+        av[f.key] = {
+          months: Math.max(1, Math.min(120, Math.floor(monthsNum))),
+          startDate: new Date(startStr).toISOString(),
+          expiryDate: new Date(expiryStr).toISOString(),
+        };
+      }
+    }
+    if (Object.keys(av).length > 0) {
+      out.addonValidity = av;
     }
   }
   return out;
@@ -497,6 +541,7 @@ export interface TenantSubscriptionInfo {
   moduleOverrides?: Partial<PlanFeatureMap>;
   limitOverrides?: PlanLimitOverrides;
   featurePriceOverrides?: FeaturePriceMap;
+  addonValidity?: AddonValidityMap;
   addonRequests?: AddonFeatureRequest[];
   pendingAddonRequests?: AddonFeatureRequest[];
   effectiveFeatures: PlanFeatureMap;

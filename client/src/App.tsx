@@ -95,6 +95,7 @@ import { DeveloperSubscriptionPortal, type DeveloperSection } from './components
 import { PlanAccessControlView } from './components/settings/PlanAccessControlView';
 import { DefaultFeaturePricingView } from './components/settings/DefaultFeaturePricingView';
 import { SubscriptionRestrictedView } from './components/common/SubscriptionRestrictedView';
+import { SubscriptionExpiryReminderModal } from './components/common/SubscriptionExpiryReminderModal';
 import { DeveloperModeModal } from './components/common/DeveloperModeModal';
 import { DeveloperModeIndicator } from './components/common/DeveloperModeIndicator';
 import { Crown, ScanLine } from 'lucide-react';
@@ -1613,7 +1614,11 @@ export function App() {
           type="button"
           className={`sidebar-nav-item ${!locked && active ? 'active' : ''} ${!locked ? extraClassName : ''} ${locked ? 'plan-locked' : ''}`.trim()}
           onClick={() => {
-            if (!locked) onClick();
+            if (locked) {
+              setActiveTab('subscription');
+              return;
+            }
+            onClick();
           }}
           aria-label={tooltipLabel || undefined}
           aria-disabled={locked || undefined}
@@ -10014,7 +10019,10 @@ export function App() {
                       type="button"
                       className={`sidebar-action-row-btn ${!locked && activeTab === 'user-management' ? 'active' : ''} ${locked ? 'plan-locked' : ''}`}
                       onClick={() => {
-                        if (locked) return;
+                        if (locked) {
+                          setActiveTab('subscription');
+                          return;
+                        }
                         setActiveTab('user-management');
                         try {
                           const url = new URL(window.location.href);
@@ -11073,7 +11081,7 @@ export function App() {
           </div>
 
           {/* Subscription Activation / Expiry / Renewal Alert Banner */}
-          {!isDeveloperUser && subscription && (['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(subscription.effectiveStatus) || subscription.isExpired || subscription.isSuspended || (!subscription.isExpired && subscription.daysRemaining <= 5)) && displayTab !== 'subscription' && (() => {
+          {!isDeveloperUser && subscription && (['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(subscription.effectiveStatus) || subscription.isExpired || subscription.isSuspended || (!subscription.isExpired && subscription.daysRemaining <= 7)) && displayTab !== 'subscription' && (() => {
             const isPendingActivation = ['new', 'pending_payment', 'payment_verified', 'provisioning', 'provisioning_failed'].includes(subscription.effectiveStatus);
             return (
               <div
@@ -11125,6 +11133,13 @@ export function App() {
               </div>
             );
           })()}
+
+          <SubscriptionExpiryReminderModal
+            subscription={subscription}
+            isDeveloper={isDeveloperUser}
+            isSuperAdmin={isSuperAdminUser}
+            onManageSubscription={() => setActiveTab('subscription')}
+          />
 
           {/* View Transition Stage (SPA Bento Transition) */}
           <div key={displayTab} className={`app-view-stage ${hideBusinessBar ? 'stage-business-bar-hidden' : ''}`}>
@@ -12316,7 +12331,7 @@ export function App() {
                                 aria-disabled={!canPosCamera || undefined}
                                 onClick={() => {
                                   if (!canPosCamera) {
-                                    showToast('Open Camera requires Premium plan. Upgrade Plan to unlock.', 'warning');
+                                    setActiveTab('subscription');
                                     return;
                                   }
                                   if (isPosCameraActive) stopPosCamera();
@@ -12358,7 +12373,7 @@ export function App() {
                                 aria-disabled={!canPhoneScanner || undefined}
                                 onClick={() => {
                                   if (!canPhoneScanner) {
-                                    showToast('Phone as Scanner requires Pro or Premium plan. Upgrade Plan to unlock.', 'warning');
+                                    setActiveTab('subscription');
                                     return;
                                   }
                                   setShowMobileScannerModal(true);
@@ -14885,7 +14900,7 @@ export function App() {
                               aria-disabled={!canBarcodeMgmt || undefined}
                               onClick={() => {
                                 if (!canBarcodeMgmt) {
-                                  showToast('Barcode scanning requires Pro or Premium plan. Upgrade Plan to unlock.', 'warning');
+                                  setActiveTab('subscription');
                                   return;
                                 }
                                 setScanMfrInitialItemId(null);
@@ -14909,7 +14924,7 @@ export function App() {
                               aria-disabled={!canBarcodeMgmt || undefined}
                               onClick={() => {
                                 if (!canBarcodeMgmt) {
-                                  showToast('Bulk Barcode Printing requires Pro or Premium plan. Upgrade Plan to unlock.', 'warning');
+                                  setActiveTab('subscription');
                                   return;
                                 }
                                 setShowBulkBarcodeModal(true);
@@ -14933,7 +14948,7 @@ export function App() {
                               aria-disabled={!canPhotoToExcel || undefined}
                               onClick={() => {
                                 if (!canPhotoToExcel) {
-                                  showToast('Photo to Excel (Supplier Invoice Converter) requires Premium plan. Upgrade Plan to unlock.', 'warning');
+                                  setActiveTab('subscription');
                                   return;
                                 }
                                 setShowSupplierInvoiceConverter(true);

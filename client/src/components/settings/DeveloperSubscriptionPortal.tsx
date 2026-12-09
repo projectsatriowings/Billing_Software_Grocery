@@ -1030,6 +1030,36 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                             icon: <Eye size={15} strokeWidth={2.1} />,
                             onClick: () => openViewCustomer(c),
                           })}
+
+                          {renderDevActionBtn({
+                            label: 'Delete Client & DB',
+                            variant: 'danger',
+                            icon: <Trash2 size={15} strokeWidth={2.1} />,
+                            onClick: () => {
+                              const existingDbRow = tenantDbs.find((t) => t.id === c.tenantId);
+                              setDeletingDbTarget(
+                                existingDbRow || {
+                                  id: c.tenantId,
+                                  shopName: c.tenantName || c.tenantId,
+                                  ownerName: c.customerName || null,
+                                  email: c.customerEmail || null,
+                                  mobileNumber: c.phone || null,
+                                  databaseName: c.databaseName || null,
+                                  databaseHost: null,
+                                  subscriptionPlan: c.planCode,
+                                  subscriptionStatus: c.effectiveStatus,
+                                  paymentStatus: c.paymentStatus,
+                                  provisioningStatus: c.provisioningStatus || null,
+                                  provisioningError: null,
+                                  provisionedAt: null,
+                                  createdAt: c.registeredAt || c.startDate,
+                                  updatedAt: c.startDate,
+                                }
+                              );
+                              setDeleteConfirmText('');
+                              setDeleteTenantRecord(true);
+                            },
+                          })}
                         </div>
                       </td>
                     </tr>

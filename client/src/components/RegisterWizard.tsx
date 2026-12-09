@@ -19,7 +19,6 @@ import {
 import { STATES } from '../../../shared/states';
 import {
   api,
-  renewMySubscription,
   setToken,
   type BillingCycle,
   type Shop,
@@ -76,8 +75,6 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
 
   // Payment Step State (when startTrial === false)
   const [registeredAuth, setRegisteredAuth] = useState<{ token: string; user: User; shop: Shop } | null>(null);
-  const [manualPaymentRef, setManualPaymentRef] = useState('');
-  const [isProcessingPayment, setIsProcessingPayment] = useState(false);
 
   const loadPublicPlans = useCallback(async () => {
     setPlansLoading(true);
@@ -233,35 +230,6 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
       setError(err.message || 'Registration failed. Please check your details.');
     } finally {
       setIsSubmitting(false);
-    }
-  };
-
-  const handleSubmitManualPayment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!registeredAuth) return;
-    setError('');
-    if (!manualPaymentRef.trim()) {
-      setError('Please enter your UPI / Bank Transaction Reference ID.');
-      return;
-    }
-
-    setIsProcessingPayment(true);
-    try {
-      const res = await renewMySubscription({
-        planCode: (selectedPlan as string) || 'STANDARD',
-        proStoreOption: selectedPlan === 'PRO' ? proStoreOption : undefined,
-        billingCycle,
-        paymentRef: manualPaymentRef.trim(),
-        notes: 'Submitted during registration (manual reference)',
-      });
-      completeRegistrationIntoApp({
-        ...registeredAuth,
-        subscription: res.subscription,
-      } as any);
-    } catch (err: any) {
-      setError(err?.message || 'Failed to record payment reference.');
-    } finally {
-      setIsProcessingPayment(false);
     }
   };
 
@@ -734,7 +702,6 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
                       },
                     }}
                     buttonLabel={`Pay ${fmtINR(payableAmountMinor)} Now`}
-                    disabled={isProcessingPayment}
                     onSuccess={(result) => {
                       completeRegistrationIntoApp({
                         ...registeredAuth,
@@ -742,7 +709,7 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
                       } as any);
                     }}
                     onPending={() => {
-                      // Keep user on payment step; RazorpayCheckout shows status-check / retry-setup controls
+                      // Keep user on payment step; RazorpayCheckout auto-polls and invokes onSuccess once active
                     }}
                     onFailure={() => {
                       // Keep user on payment step with registration data intact
@@ -752,51 +719,6 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
                     }}
                   />
                 </div>
-
-                <form onSubmit={handleSubmitManualPayment} className="plum-reg-module-card" style={{ gap: '0.85rem' }}>
-                  <h4 className="plum-reg-module-head">
-                    <ShieldCheck size={17} strokeWidth={2.2} />
-                    <span>Or Submit UPI / Bank Transfer Reference</span>
-                  </h4>
-                  <div className="plum-reg-field">
-                    <label className="plum-reg-label">UPI / Transaction Reference Number *</label>
-                    <input
-                      type="text"
-                      className="plum-reg-input"
-                      required
-                      placeholder="e.g. UPI-REF-892341 or TXN-2026-01"
-                      value={manualPaymentRef}
-                      onChange={(e) => setManualPaymentRef(e.target.value)}
-                    />
-                    <span className="plum-reg-hint">
-                      Your plan activates as soon as payment is verified.
-                    </span>
-                  </div>
-
-                  {error && (
-                    <div className="plum-reg-error" role="alert">
-                      {error}
-                    </div>
-                  )}
-
-                  <div className="plum-reg-footer" style={{ marginTop: '0.25rem' }}>
-                    <button
-                      type="button"
-                      className="plum-reg-link-btn"
-                      onClick={() => completeRegistrationIntoApp(registeredAuth)}
-                    >
-                      Pay Later &amp; Continue to Dashboard →
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={isProcessingPayment}
-                      className="plum-reg-submit-btn"
-                    >
-                      <span>{isProcessingPayment ? 'Submitting...' : 'Submit Reference & Continue'}</span>
-                      <ArrowRight size={16} strokeWidth={2.3} />
-                    </button>
-                  </div>
-                </form>
               </div>
             </div>
           )}

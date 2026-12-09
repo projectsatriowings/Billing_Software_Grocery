@@ -551,11 +551,36 @@ export async function deleteTenantDatabase(
   const deleteTenantRecord = Boolean(opts?.deleteTenantRecord);
   if (deleteTenantRecord) {
     await masterDb.tx(async (q) => {
-      await q.exec('DELETE FROM master_bill_shares WHERE tenant_id = ?', [tenantId]).catch(() => {});
-      await q.exec('DELETE FROM master_user_directory WHERE tenant_id = ?', [tenantId]).catch(() => {});
-      await q.exec('DELETE FROM subscription_history WHERE tenant_id = ?', [tenantId]).catch(() => {});
-      await q.exec('DELETE FROM customer_subscriptions WHERE tenant_id = ?', [tenantId]).catch(() => {});
-      await q.exec('DELETE FROM users WHERE tenant_id = ?', [tenantId]).catch(() => {});
+      const cols = await q.query<{ tableName?: string; table_name?: string }>(
+        `SELECT table_name
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND column_name = 'tenant_id'
+           AND table_name <> 'tenants'`
+      );
+      let remaining = cols
+        .map((r) => String(r.tableName ?? r.table_name ?? '').trim())
+        .filter((t) => /^[a-zA-Z0-9_]+$/.test(t));
+
+      // Multi-pass SAVEPOINT deletion clears leaf/child tables first, then parent tables (e.g. branches, users)
+      for (let pass = 0; pass < 6 && remaining.length > 0; pass++) {
+        const nextRemaining: string[] = [];
+        let deletedAny = false;
+        for (const tbl of remaining) {
+          await q.exec('SAVEPOINT del_tenant_sp');
+          try {
+            await q.exec(`DELETE FROM "${tbl}" WHERE tenant_id = ?`, [tenantId]);
+            await q.exec('RELEASE SAVEPOINT del_tenant_sp');
+            deletedAny = true;
+          } catch {
+            await q.exec('ROLLBACK TO SAVEPOINT del_tenant_sp');
+            nextRemaining.push(tbl);
+          }
+        }
+        remaining = nextRemaining;
+        if (!deletedAny) break;
+      }
+
       await q.exec('DELETE FROM tenants WHERE id = ?', [tenantId]);
     });
   } else {
