@@ -71,23 +71,41 @@ function normalizeAddonRequests(raw: unknown): AddonFeatureRequest[] {
   for (const item of arr) {
     if (!item || typeof item !== 'object') continue;
     const r = item as Record<string, unknown>;
-    const key = String(r.featureKey || '') as FeatureKey;
+    const key = String(r.featureKey ?? r.feature_key ?? '') as FeatureKey;
     if (!key || !PLAN_FEATURES.some((f) => f.key === key)) continue;
     const status = r.status === 'approved' || r.status === 'rejected' ? r.status : 'pending';
+    const rawCycle = String(r.billingCycle ?? r.billing_cycle ?? 'monthly');
+    const billingCycle: BillingCycle =
+      rawCycle === 'yearly' ? 'yearly' : rawCycle === 'custom' ? 'custom' : 'monthly';
+    const rawPayStatus = String(r.paymentStatus ?? r.payment_status ?? '');
+    const paymentStatus = (
+      ['paid', 'pending', 'failed', 'trial', 'waived', 'expired'].includes(rawPayStatus)
+        ? rawPayStatus
+        : status === 'approved'
+        ? 'paid'
+        : 'pending'
+    ) as AddonFeatureRequest['paymentStatus'];
+    const startRaw = r.startDate ?? r.start_date;
+    const expiryRaw = r.expiryDate ?? r.expiry_date;
     out.push({
       id: String(r.id || newId('addon')),
       featureKey: key,
-      featureLabel: String(r.featureLabel || PLAN_FEATURES.find((f) => f.key === key)?.label || key),
-      billingCycle: (r.billingCycle === 'yearly' ? 'yearly' : 'monthly') as BillingCycle,
-      amountMinor: Math.max(0, Math.round(Number(r.amountMinor || 0))),
-      paymentRef: r.paymentRef ? String(r.paymentRef) : null,
+      featureLabel: String(
+        r.featureLabel ?? r.feature_label ?? (PLAN_FEATURES.find((f) => f.key === key)?.label || key)
+      ),
+      billingCycle,
+      amountMinor: Math.max(0, Math.round(Number(r.amountMinor ?? r.amount_minor ?? 0))),
+      paymentStatus,
+      paymentRef: r.paymentRef ?? r.payment_ref ? String(r.paymentRef ?? r.payment_ref) : null,
       notes: r.notes ? String(r.notes) : null,
-      requestedAt: r.requestedAt ? String(r.requestedAt) : new Date().toISOString(),
-      requestedByName: r.requestedByName ? String(r.requestedByName) : null,
+      requestedAt: r.requestedAt ?? r.requested_at ? new Date(String(r.requestedAt ?? r.requested_at)).toISOString() : new Date().toISOString(),
+      requestedByName: r.requestedByName ?? r.requested_by_name ? String(r.requestedByName ?? r.requested_by_name) : null,
       status,
-      decidedAt: r.decidedAt ? String(r.decidedAt) : null,
-      decidedByName: r.decidedByName ? String(r.decidedByName) : null,
-      rejectionReason: r.rejectionReason ? String(r.rejectionReason) : null,
+      decidedAt: r.decidedAt ?? r.decided_at ? new Date(String(r.decidedAt ?? r.decided_at)).toISOString() : null,
+      decidedByName: r.decidedByName ?? r.decided_by_name ? String(r.decidedByName ?? r.decided_by_name) : null,
+      rejectionReason: r.rejectionReason ?? r.rejection_reason ? String(r.rejectionReason ?? r.rejection_reason) : null,
+      startDate: startRaw ? new Date(String(startRaw)).toISOString() : null,
+      expiryDate: expiryRaw ? new Date(String(expiryRaw)).toISOString() : null,
     });
   }
   return out;
@@ -315,7 +333,14 @@ function computeSubscriptionInfo(row: any): TenantSubscriptionInfo {
   const planFeatures = normalizePlanFeatures(row.planFeatures ?? row.plan_features, planCode);
   const moduleOverrides = normalizeModuleOverrides(row.moduleOverrides ?? row.module_overrides);
   const limitOverrides = normalizeLimitOverrides(row.limitOverrides ?? row.limit_overrides);
-  const addonRequests = normalizeAddonRequests(row.addonRequests ?? row.addon_requests);
+  const jsonAddonRequests = normalizeAddonRequests(row.addonRequests ?? row.addon_requests);
+  const tableAddonRequests = normalizeAddonRequests(row._tableAddonRequests);
+  const addonById = new Map<string, AddonFeatureRequest>();
+  for (const r of jsonAddonRequests) addonById.set(r.id, r);
+  for (const r of tableAddonRequests) addonById.set(r.id, r);
+  const addonRequests = Array.from(addonById.values()).sort(
+    (a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime()
+  );
   const pendingAddonRequests = addonRequests.filter((r) => r.status === 'pending');
   const limits = mergePlanLimits(baseLimits, limitOverrides);
   const planActive = row.planActive !== false && row.plan_active !== false;
@@ -349,12 +374,35 @@ function computeSubscriptionInfo(row: any): TenantSubscriptionInfo {
   const isActive = !isNew && !isExpired && !isSuspended && planActive && (isTrialActive || isPaidActive);
   const daysRemaining = isNew || isExpired ? 0 : Math.max(0, Math.ceil((expiryDate.getTime() - nowMs) / 86400_000));
 
+  // Group approved add-on requests by featureKey to govern time-limited add-on access
+  const approvedByFeature = new Map<FeatureKey, AddonFeatureRequest[]>();
+  for (const req of addonRequests) {
+    if (req.status !== 'approved') continue;
+    if (req.paymentStatus === 'expired' || req.paymentStatus === 'failed') continue;
+    const list = approvedByFeature.get(req.featureKey) || [];
+    list.push(req);
+    approvedByFeature.set(req.featureKey, list);
+  }
+
   let effectiveFeatures: PlanFeatureMap;
   if (!isActive) {
     effectiveFeatures = buildLockedFeatureMap();
   } else {
     const merged: PlanFeatureMap = { ...planFeatures };
     for (const f of PLAN_FEATURES) {
+      if (moduleOverrides[f.key] === false) {
+        merged[f.key] = false;
+        continue;
+      }
+      const approvedRows = approvedByFeature.get(f.key);
+      if (approvedRows && approvedRows.length > 0 && !planFeatures[f.key]) {
+        // Grant access ONLY if at least one approved row has no expiry or expiry_date > now
+        const hasValidRow = approvedRows.some(
+          (r) => !r.expiryDate || new Date(r.expiryDate).getTime() > nowMs
+        );
+        merged[f.key] = hasValidRow;
+        continue;
+      }
       if (moduleOverrides[f.key] !== undefined) {
         const overrideVal = Boolean(moduleOverrides[f.key]);
         if (overrideVal && !planFeatures[f.key]) {
@@ -747,6 +795,14 @@ export async function getTenantSubscription(
     row.status = 'expired';
   }
 
+  const tableAddons = await db
+    .query<any>(
+      'SELECT * FROM subscription_addon_requests WHERE tenant_id = ? ORDER BY requested_at DESC',
+      [tenantId]
+    )
+    .catch(() => []);
+  row._tableAddonRequests = tableAddons;
+
   const info = computeSubscriptionInfo(row);
   tenantSubCache.set(tenantId, { info, ts: Date.now() });
 
@@ -860,14 +916,30 @@ export async function listAllCustomerSubscriptions(
     [DEVELOPER_PLATFORM_TENANT_ID]
   );
 
-  let list = rows.map((row) => ({
-    ...computeSubscriptionInfo(row),
-    businessType: row.businessType ?? row.business_type,
-    phone: row.phone ?? null,
-    gstin: row.gstin ?? null,
-    usersCount: Number(row.usersCount ?? row.users_count ?? 0),
-    branchesCount: Number(row.branchesCount ?? row.branches_count ?? 0),
-  }));
+  const allTableAddons = await db
+    .query<any>('SELECT * FROM subscription_addon_requests ORDER BY requested_at DESC')
+    .catch(() => []);
+  const addonsByTenant = new Map<string, any[]>();
+  for (const r of allTableAddons) {
+    const tid = String(r.tenantId ?? r.tenant_id ?? '');
+    if (!tid) continue;
+    const arr = addonsByTenant.get(tid) || [];
+    arr.push(r);
+    addonsByTenant.set(tid, arr);
+  }
+
+  let list = rows.map((row) => {
+    const tid = String(row.tenantId ?? row.tenant_id ?? '');
+    row._tableAddonRequests = addonsByTenant.get(tid) || [];
+    return {
+      ...computeSubscriptionInfo(row),
+      businessType: row.businessType ?? row.business_type,
+      phone: row.phone ?? null,
+      gstin: row.gstin ?? null,
+      usersCount: Number(row.usersCount ?? row.users_count ?? 0),
+      branchesCount: Number(row.branchesCount ?? row.branches_count ?? 0),
+    };
+  });
 
   const search = (filters?.q || '').trim().toLowerCase();
   if (search) {
@@ -1473,6 +1545,39 @@ export async function requestCustomerAddonFeature(
       [JSON.stringify(nextList), targetTenantId]
     );
 
+    await q.exec('SAVEPOINT sp_addon_req_ins').catch(() => {});
+    try {
+      await q.exec(
+        `INSERT INTO subscription_addon_requests
+          (id, tenant_id, subscription_id, feature_key, feature_label, billing_cycle, amount_minor, payment_status, payment_ref, notes, requested_by, requested_by_name, requested_at, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?::timestamptz, 'pending')
+         ON CONFLICT (id) DO UPDATE SET
+           billing_cycle = EXCLUDED.billing_cycle,
+           amount_minor = EXCLUDED.amount_minor,
+           payment_ref = EXCLUDED.payment_ref,
+           notes = EXCLUDED.notes,
+           requested_at = EXCLUDED.requested_at,
+           updated_at = now()`,
+        [
+          nextEntry.id,
+          targetTenantId,
+          current.id,
+          featureMeta.key,
+          featureMeta.label,
+          cycle,
+          amountMinor,
+          payload.paymentRef?.trim() || null,
+          payload.notes?.trim() || null,
+          actorId,
+          actorName,
+          nowIso,
+        ]
+      );
+      await q.exec('RELEASE SAVEPOINT sp_addon_req_ins').catch(() => {});
+    } catch {
+      await q.exec('ROLLBACK TO SAVEPOINT sp_addon_req_ins').catch(() => {});
+    }
+
     await q.exec(
       `INSERT INTO subscription_history
         (id, subscription_id, tenant_id, customer_user_id, action, previous_plan_id, new_plan_id, previous_status, new_status, billing_cycle, amount_minor, payment_status, payment_ref, start_date, expiry_date, performed_by, performed_by_name, notes)
@@ -1543,41 +1648,62 @@ export async function decideCustomerAddonRequest(
       [targetTenantId]
     );
     const list = normalizeAddonRequests(subRow?.addonRequests ?? subRow?.addon_requests);
-    const idx = list.findIndex((r) => r.id === requestId);
-    if (idx === -1) {
+    let idx = list.findIndex((r) => r.id === requestId);
+    let targetReq = idx >= 0 ? list[idx] : undefined;
+
+    if (!targetReq) {
+      await q.exec('SAVEPOINT sp_addon_lookup').catch(() => {});
+      try {
+        const tblRow = await q.one<any>(
+          'SELECT * FROM subscription_addon_requests WHERE id = ? AND tenant_id = ? LIMIT 1',
+          [requestId, targetTenantId]
+        );
+        await q.exec('RELEASE SAVEPOINT sp_addon_lookup').catch(() => {});
+        if (tblRow) {
+          targetReq = normalizeAddonRequests([tblRow])[0];
+        }
+      } catch {
+        await q.exec('ROLLBACK TO SAVEPOINT sp_addon_lookup').catch(() => {});
+      }
+    }
+    if (!targetReq) {
       throw notFound('Add-on feature request');
     }
-    const targetReq = list[idx];
     if (targetReq.status !== 'pending') {
       throw bad(`This add-on request has already been ${targetReq.status}.`, 'INVALID_STATE');
     }
 
+    const durationDays = targetReq.billingCycle === 'yearly' ? 365 : 30;
+    const expiryIso = new Date(Date.now() + durationDays * 86400_000).toISOString();
     const updatedReq: AddonFeatureRequest = {
       ...targetReq,
       status: decision === 'approve' ? 'approved' : 'rejected',
+      paymentStatus: decision === 'approve' ? 'paid' : 'failed',
       decidedAt: nowIso,
       decidedByName: actorName,
       rejectionReason: decision === 'reject' ? (rejectionReason?.trim() || 'Rejected by Developer') : null,
+      startDate: decision === 'approve' ? nowIso : null,
+      expiryDate: decision === 'approve' ? expiryIso : null,
     };
     decidedEntry = updatedReq;
-    const nextList = list.map((r, i) => (i === idx ? updatedReq : r));
+    const nextList =
+      idx >= 0
+        ? list.map((r, i) => (i === idx ? updatedReq : r))
+        : [updatedReq, ...list];
 
     const nextOverrides: Record<string, boolean | undefined> = { ...(current.moduleOverrides || {}) };
     const nextLimitOverrides = normalizeLimitOverrides(subRow?.limitOverrides ?? subRow?.limit_overrides ?? current.limitOverrides);
     if (decision === 'approve') {
-      const planDefault = Boolean(current.planFeatures?.[targetReq.featureKey]);
-      if (planDefault) {
-        delete nextOverrides[targetReq.featureKey];
-      } else {
-        nextOverrides[targetReq.featureKey] = true;
+      // Clear from module_overrides so paid time-limited add-on access is governed strictly by expiry_date > now()
+      delete nextOverrides[targetReq.featureKey];
+      if (!current.planFeatures?.[targetReq.featureKey]) {
         const months = targetReq.billingCycle === 'yearly' ? 12 : 1;
-        const expiryDate = computeAddonExpiryIso(nowIso, months);
         nextLimitOverrides.addonValidity = {
           ...(nextLimitOverrides.addonValidity || {}),
           [targetReq.featureKey]: {
             months,
             startDate: nowIso,
-            expiryDate,
+            expiryDate: expiryIso,
           },
         };
       }
@@ -1592,6 +1718,38 @@ export async function decideCustomerAddonRequest(
        WHERE tenant_id = ?`,
       [JSON.stringify(nextList), JSON.stringify(nextOverrides), JSON.stringify(nextLimitOverrides), targetTenantId]
     );
+
+    await q.exec('SAVEPOINT sp_addon_decide_tbl').catch(() => {});
+    try {
+      await q.exec(
+        `UPDATE subscription_addon_requests
+         SET status = ?,
+             payment_status = ?,
+             decided_by = ?,
+             decided_by_name = ?,
+             decided_at = ?::timestamptz,
+             rejection_reason = ?,
+             start_date = ?::timestamptz,
+             expiry_date = ?::timestamptz,
+             updated_at = now()
+         WHERE id = ? AND tenant_id = ?`,
+        [
+          updatedReq.status,
+          updatedReq.paymentStatus || (decision === 'approve' ? 'paid' : 'failed'),
+          actorId,
+          actorName,
+          nowIso,
+          updatedReq.rejectionReason || null,
+          updatedReq.startDate || null,
+          updatedReq.expiryDate || null,
+          requestId,
+          targetTenantId,
+        ]
+      );
+      await q.exec('RELEASE SAVEPOINT sp_addon_decide_tbl').catch(() => {});
+    } catch {
+      await q.exec('ROLLBACK TO SAVEPOINT sp_addon_decide_tbl').catch(() => {});
+    }
 
     const actionLabel = decision === 'approve' ? 'addon_approved' : 'addon_rejected';
     const noteText =
@@ -1643,6 +1801,283 @@ export async function decideCustomerAddonRequest(
   invalidateSubscriptionCache(targetTenantId);
   const subscription = await getTenantSubscription(db, targetTenantId, { skipCache: true, includeHistory: true });
   return { subscription, request: decidedEntry! };
+}
+
+export async function rechargeFeatureAddonByAdmin(
+  db: DB,
+  ctx: Ctx,
+  targetTenantId: string,
+  payload: {
+    requestId?: string;
+    featureKey: FeatureKey;
+    billingCycle?: BillingCycle;
+    startDate?: string;
+    expiryDate?: string;
+    paymentStatus?: 'paid' | 'pending' | 'failed' | 'trial' | 'waived' | 'expired';
+    amountMinor?: number;
+    paymentRef?: string;
+    notes?: string;
+  }
+): Promise<{ subscription: TenantSubscriptionInfo; addon: AddonFeatureRequest }> {
+  if (!targetTenantId || targetTenantId === DEVELOPER_PLATFORM_TENANT_ID) {
+    throw bad('Invalid target customer business', 'VALIDATION');
+  }
+  const featureMeta = PLAN_FEATURES.find((f) => f.key === payload.featureKey);
+  if (!featureMeta) {
+    throw bad(`Unknown add-on feature "${payload.featureKey}"`, 'VALIDATION');
+  }
+
+  await ensureAddonRequestsColumn(db);
+  await ensureTenantSubscriptionRow(db, targetTenantId);
+  const current = await getTenantSubscription(db, targetTenantId, { skipCache: true });
+
+  const cycle: BillingCycle =
+    payload.billingCycle === 'yearly'
+      ? 'yearly'
+      : payload.billingCycle === 'custom'
+      ? 'custom'
+      : 'monthly';
+  const payStatus = (
+    ['paid', 'pending', 'failed', 'trial', 'waived', 'expired'].includes(String(payload.paymentStatus || ''))
+      ? String(payload.paymentStatus)
+      : 'paid'
+  ) as 'paid' | 'pending' | 'failed' | 'trial' | 'waived' | 'expired';
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const startDateObj = payload.startDate && !Number.isNaN(Date.parse(payload.startDate))
+    ? new Date(payload.startDate)
+    : new Date(nowMs);
+  const defaultDays = cycle === 'yearly' ? 365 : 30;
+  const expiryDateObj = payload.expiryDate && !Number.isNaN(Date.parse(payload.expiryDate))
+    ? new Date(payload.expiryDate)
+    : new Date(startDateObj.getTime() + defaultDays * 86400_000);
+
+  const startIso = startDateObj.toISOString();
+  const expiryIso = expiryDateObj.toISOString();
+  const isExpiringOrDisabling =
+    payStatus === 'expired' ||
+    payStatus === 'failed' ||
+    expiryDateObj.getTime() <= nowMs;
+
+  const nextStatus: AddonFeatureRequest['status'] =
+    payStatus === 'failed'
+      ? 'rejected'
+      : payStatus === 'pending'
+      ? 'pending'
+      : 'approved';
+
+  const amountMinor = Math.max(0, Math.round(Number(payload.amountMinor ?? 0)));
+  const actorId = ctx.user?.id || null;
+  const actorName = ctx.user?.name || 'Developer Admin';
+  let savedEntry: AddonFeatureRequest | null = null;
+
+  await db.tx(async (q) => {
+    const subRow = await q.one<{ addonRequests?: unknown; addon_requests?: unknown; moduleOverrides?: unknown; module_overrides?: unknown; limitOverrides?: unknown; limit_overrides?: unknown }>(
+      'SELECT addon_requests, module_overrides, limit_overrides FROM customer_subscriptions WHERE tenant_id = ? FOR UPDATE',
+      [targetTenantId]
+    );
+    const existingJsonList = normalizeAddonRequests(subRow?.addonRequests ?? subRow?.addon_requests);
+    let tableList: AddonFeatureRequest[] = [];
+    await q.exec('SAVEPOINT sp_recharge_read').catch(() => {});
+    try {
+      const tblRows = await q.query<any>(
+        'SELECT * FROM subscription_addon_requests WHERE tenant_id = ? ORDER BY requested_at DESC',
+        [targetTenantId]
+      );
+      await q.exec('RELEASE SAVEPOINT sp_recharge_read').catch(() => {});
+      tableList = normalizeAddonRequests(tblRows);
+    } catch {
+      await q.exec('ROLLBACK TO SAVEPOINT sp_recharge_read').catch(() => {});
+    }
+
+    const mergedMap = new Map<string, AddonFeatureRequest>();
+    for (const r of existingJsonList) mergedMap.set(r.id, r);
+    for (const r of tableList) mergedMap.set(r.id, r);
+
+    const existingTarget = payload.requestId ? mergedMap.get(payload.requestId) : undefined;
+    const entryId = existingTarget ? existingTarget.id : newId('addon');
+    const updatedEntry: AddonFeatureRequest = {
+      id: entryId,
+      featureKey: featureMeta.key,
+      featureLabel: featureMeta.label,
+      billingCycle: cycle,
+      amountMinor,
+      paymentStatus: payStatus,
+      paymentRef: payload.paymentRef !== undefined ? (payload.paymentRef?.trim() || null) : (existingTarget?.paymentRef ?? null),
+      notes: payload.notes !== undefined ? (payload.notes?.trim() || null) : (existingTarget?.notes ?? null),
+      requestedAt: existingTarget?.requestedAt || nowIso,
+      requestedByName: existingTarget?.requestedByName || actorName,
+      status: nextStatus,
+      decidedAt: nextStatus === 'pending' ? null : nowIso,
+      decidedByName: nextStatus === 'pending' ? null : actorName,
+      rejectionReason: payStatus === 'failed' ? (payload.notes?.trim() || 'Marked failed by Developer') : null,
+      startDate: startIso,
+      expiryDate: expiryIso,
+    };
+    savedEntry = updatedEntry;
+    mergedMap.set(entryId, updatedEntry);
+
+    // If expiring or disabling, clamp any overlapping active rows for (tenantId, featureKey)
+    const clampedExpiryIso = expiryDateObj.getTime() <= nowMs ? expiryIso : nowIso;
+    if (isExpiringOrDisabling) {
+      for (const [k, item] of mergedMap.entries()) {
+        if (item.featureKey === featureMeta.key && item.status === 'approved' && k !== entryId) {
+          const itemExpMs = item.expiryDate ? new Date(item.expiryDate).getTime() : Infinity;
+          if (itemExpMs > new Date(clampedExpiryIso).getTime()) {
+            mergedMap.set(k, {
+              ...item,
+              expiryDate: clampedExpiryIso,
+              paymentStatus: 'expired',
+            });
+          }
+        }
+      }
+    }
+
+    const nextJsonList = Array.from(mergedMap.values()).sort(
+      (a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime()
+    );
+
+    // Never store paid/recharged/expired time-limited add-on in module_overrides
+    const nextOverrides: Record<string, boolean | undefined> = { ...(current.moduleOverrides || {}) };
+    delete nextOverrides[featureMeta.key];
+
+    const nextLimitOverrides = normalizeLimitOverrides(
+      subRow?.limitOverrides ?? subRow?.limit_overrides ?? current.limitOverrides
+    );
+    if (isExpiringOrDisabling) {
+      if (nextLimitOverrides.addonValidity) {
+        delete nextLimitOverrides.addonValidity[featureMeta.key];
+        if (Object.keys(nextLimitOverrides.addonValidity).length === 0) {
+          delete nextLimitOverrides.addonValidity;
+        }
+      }
+    } else if (nextStatus === 'approved') {
+      const approxMonths = Math.max(
+        1,
+        Math.round((expiryDateObj.getTime() - startDateObj.getTime()) / (30 * 86400_000))
+      );
+      nextLimitOverrides.addonValidity = {
+        ...(nextLimitOverrides.addonValidity || {}),
+        [featureMeta.key]: {
+          months: cycle === 'yearly' ? 12 : approxMonths,
+          startDate: startIso,
+          expiryDate: expiryIso,
+        },
+      };
+    }
+
+    await q.exec(
+      `UPDATE customer_subscriptions
+       SET addon_requests = ?::jsonb,
+           module_overrides = ?::jsonb,
+           limit_overrides = ?::jsonb,
+           updated_at = now()
+       WHERE tenant_id = ?`,
+      [
+        JSON.stringify(nextJsonList),
+        JSON.stringify(nextOverrides),
+        JSON.stringify(nextLimitOverrides),
+        targetTenantId,
+      ]
+    );
+
+    await q.exec('SAVEPOINT sp_recharge_tbl').catch(() => {});
+    try {
+      await q.exec(
+        `INSERT INTO subscription_addon_requests
+          (id, tenant_id, subscription_id, feature_key, feature_label, billing_cycle, amount_minor, payment_status, payment_ref, notes, requested_by, requested_by_name, requested_at, status, decided_by, decided_by_name, decided_at, rejection_reason, start_date, expiry_date)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, ?, ?, ?, ?::timestamptz, ?, ?::timestamptz, ?::timestamptz)
+         ON CONFLICT (id) DO UPDATE SET
+           billing_cycle = EXCLUDED.billing_cycle,
+           amount_minor = EXCLUDED.amount_minor,
+           payment_status = EXCLUDED.payment_status,
+           payment_ref = EXCLUDED.payment_ref,
+           notes = EXCLUDED.notes,
+           status = EXCLUDED.status,
+           decided_by = EXCLUDED.decided_by,
+           decided_by_name = EXCLUDED.decided_by_name,
+           decided_at = EXCLUDED.decided_at,
+           rejection_reason = EXCLUDED.rejection_reason,
+           start_date = EXCLUDED.start_date,
+           expiry_date = EXCLUDED.expiry_date,
+           updated_at = now()`,
+        [
+          updatedEntry.id,
+          targetTenantId,
+          current.id,
+          featureMeta.key,
+          featureMeta.label,
+          cycle,
+          amountMinor,
+          payStatus,
+          updatedEntry.paymentRef || null,
+          updatedEntry.notes || null,
+          actorId,
+          updatedEntry.requestedByName || actorName,
+          updatedEntry.requestedAt,
+          updatedEntry.status,
+          updatedEntry.decidedByName ? actorId : null,
+          updatedEntry.decidedByName || null,
+          updatedEntry.decidedAt || null,
+          updatedEntry.rejectionReason || null,
+          startIso,
+          expiryIso,
+        ]
+      );
+      if (isExpiringOrDisabling) {
+        await q.exec(
+          `UPDATE subscription_addon_requests
+           SET expiry_date = ?::timestamptz,
+               payment_status = 'expired',
+               updated_at = now()
+           WHERE tenant_id = ? AND feature_key = ? AND status = 'approved' AND id <> ? AND (expiry_date IS NULL OR expiry_date > ?::timestamptz)`,
+          [clampedExpiryIso, targetTenantId, featureMeta.key, entryId, clampedExpiryIso]
+        );
+      }
+      await q.exec('RELEASE SAVEPOINT sp_recharge_tbl').catch(() => {});
+    } catch {
+      await q.exec('ROLLBACK TO SAVEPOINT sp_recharge_tbl').catch(() => {});
+    }
+
+    const histAction = isExpiringOrDisabling ? 'addon_expired' : 'addon_purchase_approved';
+    const histNote =
+      payload.notes?.trim() ||
+      (isExpiringOrDisabling
+        ? `Add-on "${featureMeta.label}" marked ${payStatus} / expired as of ${expiryIso.slice(0, 10)}.`
+        : `Add-on "${featureMeta.label}" (${cycle}) recharged/activated until ${expiryIso.slice(0, 10)}.`);
+
+    await q.exec(
+      `INSERT INTO subscription_history
+        (id, subscription_id, tenant_id, customer_user_id, action, previous_plan_id, new_plan_id, previous_status, new_status, billing_cycle, amount_minor, payment_status, payment_ref, start_date, expiry_date, performed_by, performed_by_name, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz, ?, ?, ?)`,
+      [
+        newId('subh'),
+        current.id,
+        targetTenantId,
+        current.customerUserId ?? null,
+        histAction,
+        current.planId,
+        current.planId,
+        current.status,
+        current.status,
+        cycle,
+        amountMinor,
+        payStatus === 'waived' ? 'paid' : payStatus,
+        updatedEntry.paymentRef || null,
+        startIso,
+        expiryIso,
+        actorId,
+        actorName,
+        histNote,
+      ]
+    );
+  });
+
+  invalidateSubscriptionCache(targetTenantId);
+  const subscription = await getTenantSubscription(db, targetTenantId, { skipCache: true, includeHistory: true });
+  return { subscription, addon: savedEntry! };
 }
 
 /**

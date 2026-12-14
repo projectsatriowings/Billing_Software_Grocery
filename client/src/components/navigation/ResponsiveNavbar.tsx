@@ -308,6 +308,7 @@ export const ResponsiveNavbar: React.FC<ResponsiveNavbarProps> = ({
         { id: 'Active Customers', label: 'Active Customers', fullLabel: 'Active Customers', icon: (active: boolean) => <CheckCircle2 size={20} strokeWidth={active ? 2.5 : 2.0} /> },
         { id: 'Plan Management', label: 'Plan Management', fullLabel: 'Plan Management', icon: (active: boolean) => <Crown size={20} strokeWidth={active ? 2.5 : 2.0} /> },
         { id: 'Plan Access Control', label: 'Plan Access Control', fullLabel: 'Plan Access Control', icon: (active: boolean) => <Sliders size={20} strokeWidth={active ? 2.5 : 2.0} /> },
+        { id: 'Add-on Management', label: 'Add-on Management', fullLabel: 'Add-on Management', icon: (active: boolean) => <Layers size={20} strokeWidth={active ? 2.5 : 2.0} /> },
         { id: 'Subscription History', label: 'Subscription History', fullLabel: 'Subscription History', icon: (active: boolean) => <History size={20} strokeWidth={active ? 2.5 : 2.0} /> },
         { id: 'Tenant Databases', label: 'Tenant Databases', fullLabel: 'Tenant Databases', icon: (active: boolean) => <Database size={20} strokeWidth={active ? 2.5 : 2.0} /> },
         { id: 'Module Management', label: 'Module Management', fullLabel: 'Module Management', icon: (active: boolean) => <Layers size={20} strokeWidth={active ? 2.5 : 2.0} /> },

@@ -210,7 +210,7 @@ async function createWindow() {
     height: 900,
     minWidth: 1024,
     minHeight: 700,
-    title: 'A2Z',
+    title: 'Atriowings Billing Software',
     icon: icon,
     show: false, // Show once ready-to-show to prevent blank screen flicker
     autoHideMenuBar: true,

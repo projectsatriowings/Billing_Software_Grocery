@@ -73,11 +73,11 @@ function readManifestEntry(binDir: string | null, type: 'exe' | 'zip' | 'apk'): 
 function ensureReleaseFile(type: 'exe' | 'zip' | 'apk'): { filePath: string; size: number } | null {
   let targetName: string;
   if (type === 'exe') {
-    targetName = 'A2Z Setup 0.1.0.exe';
+    targetName = 'Atriowings Billing Software Setup 0.1.0.exe';
   } else if (type === 'zip') {
-    targetName = 'A2Z-Billing-Windows-Setup.zip';
+    targetName = 'Atriowings-Billing-Windows-Setup.zip';
   } else {
-    targetName = 'A2Z-Billing.apk';
+    targetName = 'Atriowings-Billing.apk';
   }
 
   const binDir = findBinDir();
@@ -233,8 +233,8 @@ export function registerMeta(r: Router) {
       ctx,
       'exe',
       'application/vnd.microsoft.portable-executable',
-      'A2Z Setup 0.1.0.exe',
-      'A2Z Desktop Setup (.exe) is not available on this server.',
+      'Atriowings Billing Software Setup 0.1.0.exe',
+      'Atriowings Billing Software Setup (.exe) is not available on this server.',
     );
   r.get('/api/download/desktop', serveDesktopExe);
   r.add('HEAD', '/api/download/desktop', serveDesktopExe);
@@ -245,8 +245,8 @@ export function registerMeta(r: Router) {
       ctx,
       'zip',
       'application/zip',
-      'A2Z-Billing-Windows-Setup.zip',
-      'A2Z Desktop Setup ZIP is not available on this server.',
+      'Atriowings-Billing-Windows-Setup.zip',
+      'Atriowings Billing Software Windows Setup ZIP is not available on this server.',
     );
   r.get('/api/download/desktop-zip', serveDesktopZip);
   r.add('HEAD', '/api/download/desktop-zip', serveDesktopZip);
@@ -257,8 +257,8 @@ export function registerMeta(r: Router) {
       ctx,
       'apk',
       'application/vnd.android.package-archive',
-      'A2Z-Billing.apk',
-      'A2Z Android App (.apk) is not available on this server.',
+      'Atriowings-Billing.apk',
+      'Atriowings Billing Software Android App (.apk) is not available on this server.',
     );
   r.get('/api/download/android', serveAndroidApk);
   r.add('HEAD', '/api/download/android', serveAndroidApk);
@@ -272,13 +272,13 @@ export function registerMeta(r: Router) {
     const apk = ensureReleaseFile('apk');
     return {
       hasInstaller: Boolean(exe),
-      exeName: 'A2Z Setup 0.1.0.exe',
+      exeName: 'Atriowings Billing Software Setup 0.1.0.exe',
       exeSize: exe ? exe.size : null,
       hasZip: Boolean(zip),
-      zipName: 'A2Z-Billing-Windows-Setup.zip',
+      zipName: 'Atriowings-Billing-Windows-Setup.zip',
       zipSize: zip ? zip.size : null,
       hasApk: Boolean(apk),
-      apkName: 'A2Z-Billing.apk',
+      apkName: 'Atriowings-Billing.apk',
       apkSize: apk ? apk.size : null,
       version: '0.1.0',
     };

@@ -568,7 +568,7 @@ function createInMemoryBillingDb() {
         }
         return undefined;
       }
-      if (s.includes('FROM platform_payment_orders WHERE tenant_id = ? AND (id = ? OR gateway_order_id = ?)')) {
+      if (s.includes('FROM platform_payment_orders WHERE tenant_id = ? AND (id = ? OR gateway_order_id = ?')) {
         for (const o of orders.values()) {
           if (o.tenantId === params[0] && (o.id === params[1] || o.gatewayOrderId === params[2])) return { ...o } as T;
         }

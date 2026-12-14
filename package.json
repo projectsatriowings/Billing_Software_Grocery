@@ -65,9 +65,9 @@
     "wait-on": "^9.5.1"
   },
   "build": {
-    "appId": "com.a2z.billing",
-    "productName": "A2Z",
-    "copyright": "Copyright © 2026 A2Z",
+    "appId": "com.atriowings.billing",
+    "productName": "Atriowings Billing Software",
+    "copyright": "Copyright © 2026 Atriowings",
     "directories": {
       "output": "release"
     },
@@ -90,7 +90,10 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "A2Z"
+      "shortcutName": "Atriowings Billing Software",
+      "installerIcon": "electron/assets/icon.ico",
+      "uninstallerIcon": "electron/assets/icon.ico",
+      "installerHeaderIcon": "electron/assets/icon.ico"
     }
   }
 }

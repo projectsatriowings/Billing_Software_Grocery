@@ -5,14 +5,14 @@ import crypto from 'node:crypto';
 function splitFile(srcPath, outDir, baseName, chunkSize = 60 * 1024 * 1024) {
   if (!fs.existsSync(srcPath)) {
     console.error(`Source file not found: ${srcPath}`);
-    return;
+    return null;
   }
   fs.mkdirSync(outDir, { recursive: true });
   const hash = crypto.createHash('sha256');
   const fd = fs.openSync(srcPath, 'r');
   const stat = fs.fstatSync(fd);
   const totalSize = stat.size;
-  
+
   let offset = 0;
   let partIndex = 1;
   const parts = [];
@@ -39,28 +39,43 @@ function splitFile(srcPath, outDir, baseName, chunkSize = 60 * 1024 * 1024) {
 }
 
 const outDir = path.resolve('release', 'bin');
-const exeSrc = path.resolve('release', 'A2Z Setup 0.1.0.exe');
-const zipSrc = path.resolve('release', 'A2Z-Billing-Windows-Setup.zip');
-const apkSrc = path.resolve('release', 'A2Z-Billing.apk');
+const exeName = 'Atriowings Billing Software Setup 0.1.0.exe';
+const zipName = 'Atriowings-Billing-Windows-Setup.zip';
+const apkName = 'Atriowings-Billing.apk';
+
+const exeSrc = path.resolve('release', exeName);
+const zipSrc = path.resolve('release', zipName);
+const apkSrc = fs.existsSync(path.resolve('release', apkName))
+  ? path.resolve('release', apkName)
+  : path.resolve('release', 'A2Z-Billing.apk');
+
+// Remove stale part files before writing fresh split chunks
+if (fs.existsSync(outDir)) {
+  for (const entry of fs.readdirSync(outDir)) {
+    if (/^(a2z-|atriowings-).+\.part\d+$/.test(entry)) {
+      fs.unlinkSync(path.join(outDir, entry));
+    }
+  }
+}
 
 console.log('Splitting files for Git distribution...');
-const exeMeta = splitFile(exeSrc, outDir, 'a2z-setup');
-const zipMeta = splitFile(zipSrc, outDir, 'a2z-zip');
-const apkMeta = splitFile(apkSrc, outDir, 'a2z-apk');
+const exeMeta = splitFile(exeSrc, outDir, 'atriowings-setup');
+const zipMeta = splitFile(zipSrc, outDir, 'atriowings-zip');
+const apkMeta = splitFile(apkSrc, outDir, 'atriowings-apk');
 
 const manifest = {
   version: '0.1.0',
   exe: {
-    fileName: 'A2Z Setup 0.1.0.exe',
-    ...exeMeta,
+    fileName: exeName,
+    ...(exeMeta || {}),
   },
   zip: {
-    fileName: 'A2Z-Billing-Windows-Setup.zip',
-    ...zipMeta,
+    fileName: zipName,
+    ...(zipMeta || {}),
   },
   apk: {
-    fileName: 'A2Z-Billing.apk',
-    ...apkMeta,
+    fileName: apkName,
+    ...(apkMeta || {}),
   },
 };
 

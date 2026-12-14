@@ -271,6 +271,7 @@ export interface AddonFeatureRequest {
   featureLabel: string;
   billingCycle: BillingCycle;
   amountMinor: number;
+  paymentStatus?: SubscriptionPaymentStatus | 'waived' | 'expired';
   paymentRef?: string | null;
   notes?: string | null;
   requestedAt: string;
@@ -279,6 +280,8 @@ export interface AddonFeatureRequest {
   decidedAt?: string | null;
   decidedByName?: string | null;
   rejectionReason?: string | null;
+  startDate?: string | null;
+  expiryDate?: string | null;
 }
 
 export interface SubscriptionHistoryEntry {

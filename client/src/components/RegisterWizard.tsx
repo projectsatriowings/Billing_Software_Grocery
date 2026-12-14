@@ -243,10 +243,12 @@ export const RegisterWizard: React.FC<RegisterWizardProps> = ({
       <header className="plum-reg-topbar">
         <div className="plum-reg-topbar-inner">
           <button type="button" className="plum-reg-brand" onClick={onBackToHome}>
-            <span className="plum-reg-brand-icon" aria-hidden="true">
-              <Store size={18} strokeWidth={2.2} />
-            </span>
-            <span className="plum-reg-brand-title">A2Z Billing</span>
+            <img
+              src="/logo-transparent.png"
+              alt="Atriowings Billing Software"
+              style={{ width: '46px', height: '46px', objectFit: 'contain', flexShrink: 0 }}
+            />
+            <span className="plum-reg-brand-title">Atriowings Billing Software</span>
             <span className="plum-reg-brand-pill">
               {step === 'payment' ? 'Plan Payment' : 'Quick Setup'}
             </span>

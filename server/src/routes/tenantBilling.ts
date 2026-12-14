@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import { requireUser } from '../auth.ts';
 import { env } from '../env.ts';
-import { bad, forbidden, notFound, type Router } from '../http.ts';
+import { bad, forbidden, notFound, type Ctx, type Router } from '../http.ts';
 import { newId, verifyWebhookSignature } from '../security.ts';
-import { j } from '../db/index.ts';
+import { j, type DB } from '../db/index.ts';
 import { getActiveTenantPoolStats, sanitizeDbErrorMessage } from '../db/tenantManager.ts';
 import {
   getDefaultFeaturePrices,
@@ -140,7 +140,8 @@ async function markTenantPaymentVerifiedAndProvision(
       const rawOverrides = existingSub.moduleOverrides ?? existingSub.module_overrides ?? {};
       const nextOverrides: Record<string, boolean> =
         typeof rawOverrides === 'string' ? JSON.parse(rawOverrides || '{}') : { ...rawOverrides };
-      nextOverrides[featureKey] = true;
+      // Clear paid time-limited add-on from module_overrides so access is governed strictly by expiry_date > now()
+      delete nextOverrides[featureKey];
 
       const rawAddonReqs = existingSub.addonRequests ?? existingSub.addon_requests ?? [];
       const addonList: any[] = Array.isArray(rawAddonReqs)
@@ -149,28 +150,36 @@ async function markTenantPaymentVerifiedAndProvision(
         ? JSON.parse(rawAddonReqs || '[]')
         : [];
       const nowIso = new Date().toISOString();
+      const addonDays = billingCycle === 'yearly' ? 365 : 30;
+      const addonExpIso = new Date(Date.now() + addonDays * 86400_000).toISOString();
       let matchedReq = false;
+      let savedAddonEntry: any = null;
       const nextAddonList = addonList.map((req: any) => {
         if (req?.featureKey === featureKey && req?.status === 'pending') {
           matchedReq = true;
-          return {
+          savedAddonEntry = {
             ...req,
             status: 'approved',
+            paymentStatus: 'paid',
             paymentRef: params.paymentRef || req.paymentRef || null,
             decidedAt: nowIso,
             decidedByName: 'Razorpay Auto-Activation',
             rejectionReason: null,
+            startDate: nowIso,
+            expiryDate: addonExpIso,
           };
+          return savedAddonEntry;
         }
         return req;
       });
       if (!matchedReq) {
-        nextAddonList.unshift({
+        savedAddonEntry = {
           id: newId('addon'),
           featureKey,
           featureLabel,
           billingCycle,
           amountMinor,
+          paymentStatus: 'paid',
           paymentRef: params.paymentRef || null,
           notes: 'Purchased & unlocked online via Razorpay',
           requestedAt: nowIso,
@@ -179,21 +188,22 @@ async function markTenantPaymentVerifiedAndProvision(
           decidedAt: nowIso,
           decidedByName: 'Razorpay Auto-Activation',
           rejectionReason: null,
-        });
+          startDate: nowIso,
+          expiryDate: addonExpIso,
+        };
+        nextAddonList.unshift(savedAddonEntry);
       }
 
       const rawLimits = existingSub.limitOverrides ?? existingSub.limit_overrides ?? {};
       const nextLimits: Record<string, any> =
         typeof rawLimits === 'string' ? JSON.parse(rawLimits || '{}') : { ...rawLimits };
       const addonMonths = billingCycle === 'yearly' ? 12 : 1;
-      const addonExp = new Date(nowIso);
-      addonExp.setMonth(addonExp.getMonth() + addonMonths);
       nextLimits.addonValidity = {
         ...(nextLimits.addonValidity || {}),
         [featureKey]: {
           months: addonMonths,
           startDate: nowIso,
-          expiryDate: addonExp.toISOString(),
+          expiryDate: addonExpIso,
         },
       };
 
@@ -206,6 +216,46 @@ async function markTenantPaymentVerifiedAndProvision(
          WHERE tenant_id = ?`,
         [JSON.stringify(nextOverrides), JSON.stringify(nextAddonList), JSON.stringify(nextLimits), params.tenantId]
       );
+
+      await q.exec('SAVEPOINT sp_addon_rzp_tbl').catch(() => {});
+      try {
+        await q.exec(
+          `INSERT INTO subscription_addon_requests
+            (id, tenant_id, subscription_id, feature_key, feature_label, billing_cycle, amount_minor, payment_status, payment_ref, notes, requested_by, requested_by_name, requested_at, status, decided_by, decided_by_name, decided_at, start_date, expiry_date)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?, ?, ?, ?::timestamptz, 'approved', ?, ?, ?::timestamptz, ?::timestamptz, ?::timestamptz)
+           ON CONFLICT (id) DO UPDATE SET
+             payment_status = 'paid',
+             payment_ref = EXCLUDED.payment_ref,
+             status = 'approved',
+             decided_at = EXCLUDED.decided_at,
+             decided_by_name = EXCLUDED.decided_by_name,
+             start_date = EXCLUDED.start_date,
+             expiry_date = EXCLUDED.expiry_date,
+             updated_at = now()`,
+          [
+            savedAddonEntry.id,
+            params.tenantId,
+            existingSub.id,
+            featureKey,
+            featureLabel,
+            billingCycle,
+            amountMinor,
+            params.paymentRef || null,
+            savedAddonEntry.notes || null,
+            params.actorId || null,
+            savedAddonEntry.requestedByName || 'Business Owner',
+            savedAddonEntry.requestedAt || nowIso,
+            params.actorId || null,
+            'Razorpay Auto-Activation',
+            nowIso,
+            nowIso,
+            addonExpIso,
+          ]
+        );
+        await q.exec('RELEASE SAVEPOINT sp_addon_rzp_tbl').catch(() => {});
+      } catch {
+        await q.exec('ROLLBACK TO SAVEPOINT sp_addon_rzp_tbl').catch(() => {});
+      }
 
       await q.exec(
         `INSERT INTO subscription_history

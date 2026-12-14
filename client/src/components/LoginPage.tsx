@@ -152,10 +152,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       }
     } else {
       alert(
-        "To install A2Z as a Desktop App on your PC:\n\n" +
+        "To install Atriowings Billing Software as a Desktop App on your PC:\n\n" +
         "1. In Chrome or Edge, look at the URL address bar at the top.\n" +
-        "2. Click the 'Install App' icon (or click Menu ⋮ → 'Install A2Z Billing').\n" +
-        "3. Click 'Install' — A2Z will be added directly to your Desktop and Start Menu with zero Windows warnings!"
+        "2. Click the 'Install App' icon (or click Menu ⋮ → 'Install Atriowings Billing Software').\n" +
+        "3. Click 'Install' — Atriowings Billing Software will be added directly to your Desktop and Start Menu with zero Windows warnings!"
       );
     }
   };
@@ -250,7 +250,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         </button>
       )}
 
-      {/* LEFT HALF: A2Z Billing Brand + Sign In Card + App Download */}
+      {/* LEFT HALF: Atriowings Billing Software Brand + Sign In Card + App Download */}
       <div className="a2z-login-left">
         <button
           type="button"
@@ -258,10 +258,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({
           onClick={onBackToHome}
           style={{ cursor: onBackToHome ? 'pointer' : 'default' }}
         >
-          <span className="a2z-brand-badge" aria-hidden="true">
-            <StoreIcon size={16} />
-          </span>
-          <span className="a2z-brand-name">A2Z Billing</span>
+          <img
+            src="/logo-transparent.png"
+            alt="Atriowings Billing Software"
+            style={{ width: '48px', height: '48px', objectFit: 'contain', flexShrink: 0 }}
+          />
+          <span className="a2z-brand-name">Atriowings Billing Software</span>
         </button>
 
         <div className="a2z-left-center">
@@ -394,14 +396,24 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         <div className="a2z-quote-card">
           <div className="a2z-quote-mark-open" aria-hidden="true">“</div>
           <p className="a2z-quote-text">
-            Fast barcode POS billing, GST retail &amp; wholesale invoices, live multi-branch stock tracking, and effortless daily register closing—built for A2Z Billing.
+            Fast barcode POS billing, GST retail &amp; wholesale invoices, live multi-branch stock tracking, and effortless daily register closing—built for Atriowings Billing Software.
           </p>
           <div className="a2z-quote-mark-close" aria-hidden="true">”</div>
 
           <div className="a2z-quote-author-row">
-            <div className="a2z-quote-avatar" aria-hidden="true">A</div>
+            <div
+              className="a2z-quote-avatar"
+              aria-hidden="true"
+              style={{ background: '#ffffff', padding: '5px', width: '48px', height: '48px' }}
+            >
+              <img
+                src="/logo-transparent.png"
+                alt="Atriowings Billing Software"
+                style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+              />
+            </div>
             <div>
-              <div className="a2z-quote-author-title">A2Z Billing Software</div>
+              <div className="a2z-quote-author-title">Atriowings Billing Software</div>
               <div className="a2z-quote-author-sub">POS Counter, GST Invoicing &amp; Inventory Hub</div>
             </div>
           </div>
@@ -623,10 +635,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
                 <img
                   src="/icon.png"
-                  alt="A2Z Billing Software"
+                  alt="Atriowings Billing Software"
                   style={{
-                    width: '46px',
-                    height: '46px',
+                    width: '48px',
+                    height: '48px',
                     borderRadius: '12px',
                     boxShadow: '0 4px 12px rgba(109, 40, 217, 0.3)',
                     objectFit: 'contain',
@@ -634,7 +646,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 />
                 <div>
                   <h3 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 800, color: '#0F172A', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                    A2Z Software Download
+                    Atriowings Billing Software Download
                     <span style={{ fontSize: '0.7rem', background: '#EDE9FE', color: '#352737', padding: '2px 8px', borderRadius: '9999px', fontWeight: 700 }}>
                       v0.1.0
                     </span>
@@ -746,15 +758,15 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               </div>
               <div style={{ display: 'flex', gap: '0.65rem', alignItems: 'flex-start', fontSize: '0.82rem', color: '#475569', lineHeight: 1.45 }}>
                 <span style={{ width: '20px', height: '20px', borderRadius: '50%', background: '#352737', color: '#FFF', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.72rem', fontWeight: 800, flexShrink: 0, marginTop: '1px' }}>1</span>
-                <div><strong>Windows (.exe):</strong> Double-click <strong>A2Z Setup 0.1.0.exe</strong> after download completes and follow the setup wizard.</div>
+                <div><strong>Windows (.exe):</strong> Double-click <strong>Atriowings Billing Software Setup 0.1.0.exe</strong> after download completes and follow the setup wizard.</div>
               </div>
               <div style={{ display: 'flex', gap: '0.65rem', alignItems: 'flex-start', fontSize: '0.82rem', color: '#475569', lineHeight: 1.45 }}>
                 <span style={{ width: '20px', height: '20px', borderRadius: '50%', background: '#352737', color: '#FFF', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.72rem', fontWeight: 800, flexShrink: 0, marginTop: '1px' }}>2</span>
-                <div><strong>Android (.apk):</strong> Open <strong>A2Z-Billing.apk</strong> on your device, enable <em>"Install unknown apps"</em> when prompted, and tap <strong>Install</strong>.</div>
+                <div><strong>Android (.apk):</strong> Open <strong>Atriowings-Billing.apk</strong> on your device, enable <em>"Install unknown apps"</em> when prompted, and tap <strong>Install</strong>.</div>
               </div>
               <div style={{ display: 'flex', gap: '0.65rem', alignItems: 'flex-start', fontSize: '0.82rem', color: '#475569', lineHeight: 1.45 }}>
                 <span style={{ width: '20px', height: '20px', borderRadius: '50%', background: '#352737', color: '#FFF', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.72rem', fontWeight: 800, flexShrink: 0, marginTop: '1px' }}>3</span>
-                <div>Launch the official <strong>A2Z shortcut</strong> on your Desktop or Android Home Screen to begin billing!</div>
+                <div>Launch the official <strong>Atriowings Billing Software shortcut</strong> on your Desktop or Android Home Screen to begin billing!</div>
               </div>
             </div>
 
