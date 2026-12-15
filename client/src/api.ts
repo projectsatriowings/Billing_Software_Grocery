@@ -4456,6 +4456,31 @@ export async function fetchSubscriptionOrderStatus(orderId: string) {
   }>(`/api/billing/subscription/order/${encodeURIComponent(orderId)}`);
 }
 
+export async function rechargeAdminCustomerAddon(
+  tenantId: string,
+  payload: {
+    requestId?: string;
+    featureKey: FeatureKey;
+    billingCycle?: BillingCycle;
+    startDate?: string;
+    expiryDate?: string;
+    paymentStatus?: 'paid' | 'pending' | 'failed' | 'trial' | 'waived' | 'expired';
+    amountMinor?: number;
+    paymentRef?: string;
+    notes?: string;
+  }
+) {
+  return api<{
+    success: boolean;
+    subscription: AdminCustomerSubscriptionRow;
+    addon: AddonFeatureRequest;
+    message?: string;
+  }>(`/api/admin/subscriptions/${encodeURIComponent(tenantId)}/addons/recharge`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function fetchProvisioningStatus() {
   return api<{
     success: boolean;

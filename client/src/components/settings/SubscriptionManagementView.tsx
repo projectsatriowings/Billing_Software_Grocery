@@ -638,7 +638,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                         </span>
                         <span className="sub-feat-name">{f.label}</span>
                       </div>
-                      <span className="sub-feat-status-active">
+                      <span className="sub-feat-status-active" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
                         {addonVal?.expiryDate
                           ? `Active • Exp ${fmtDate(addonVal.expiryDate)}`
                           : 'Active'}
@@ -777,7 +777,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                           style={{
                             cursor: 'pointer',
                             ...(isSelected && !isCurrent
-                              ? { borderColor: '#6d28d9', boxShadow: '0 0 0 1px #6d28d9' }
+                              ? { borderColor: '#3b1e36', boxShadow: '0 0 0 1px #3b1e36' }
                               : {}),
                           }}
                         >
@@ -791,9 +791,9 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                                       fontSize: '0.68rem',
                                       padding: '2px 8px',
                                       borderRadius: '999px',
-                                      background: '#eef2ff',
-                                      color: '#4338ca',
-                                      border: '1px solid #c7d2fe',
+                                      background: '#faf5fa',
+                                      color: '#3b1e36',
+                                      border: '1px solid #d8cbd8',
                                       fontWeight: 700,
                                     }}
                                   >
@@ -871,14 +871,15 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                               disabled={myRenewBusy}
                               onClick={(e) => {
                                 e.stopPropagation();
+                                setSelectedCheckoutPlanCode(codeUpper);
                                 openPlanRequestModal(p.code);
                               }}
                             >
                               {isCurrent
-                                ? 'Renew This Plan'
+                                ? `Renew ${p.name}`
                                 : targetRank > currentRank
-                                ? `Upgrade to ${p.name}`
-                                : `Switch to ${p.name}`}
+                                ? `Upgrade Plan · ${p.name} (${fmtINR(primaryPrice)})`
+                                : `Downgrade Plan · ${p.name} (${fmtINR(primaryPrice)})`}
                             </button>
                             <button
                               type="button"
@@ -915,8 +916,8 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                           marginTop: '1.25rem',
                           padding: '1.15rem',
                           borderRadius: '14px',
-                          border: '1.5px solid #e0e7ff',
-                          background: '#f8fafc',
+                          border: '1.5px solid #d8cbd8',
+                          background: '#faf8fa',
                           display: 'flex',
                           flexDirection: 'column',
                           gap: '0.85rem',
@@ -924,7 +925,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
-                            <CreditCard size={18} color="#4f46e5" />
+                            <CreditCard size={18} color="#3b1e36" />
                             <div>
                               <div style={{ fontWeight: 800, fontSize: '0.96rem', color: '#0f172a' }}>
                                 Online Payment (Razorpay): {chosenPlan.name}
@@ -959,7 +960,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                               planCode: chosenPlan.code,
                               billingCycle: myBillingCycle,
                               proStoreOption: chosenPlan.code.toUpperCase() === 'PRO' ? myProStoreOption : undefined,
-                              businessName: mySub.tenantName || 'Atriowings A2Z Billing',
+                              businessName: mySub.tenantName || 'Atriowings Billing Software',
                               description: `${chosenPlan.name} Plan (${myBillingCycle})`,
                               prefill: {
                                 name: mySub.customerName || undefined,
@@ -998,7 +999,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                               background: 'none',
                               border: 'none',
                               padding: 0,
-                              color: '#4f46e5',
+                              color: '#3b1e36',
                               fontSize: '0.8rem',
                               fontWeight: 700,
                               cursor: 'pointer',
@@ -1163,7 +1164,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                       planCode: mySub.planCode,
                       billingCycle: addonCycle,
                       featureKey: addonModalFeature.key,
-                      businessName: mySub.tenantName || 'Atriowings A2Z Billing',
+                      businessName: mySub.tenantName || 'Atriowings Billing Software',
                       description: `Add-on: ${addonModalFeature.label} (${addonCycle})`,
                       prefill: {
                         name: mySub.customerName || undefined,

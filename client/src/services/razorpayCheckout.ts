@@ -405,13 +405,13 @@ export class RazorpayCheckoutController {
             key: activeOrder.keyId!,
             amount: activeOrder.amountMinor,
             currency: activeOrder.currency || 'INR',
-            name: input.businessName || 'Atriowings A2Z Billing',
+            name: input.businessName || 'Atriowings Billing Software',
             description:
               input.description ||
               `${activeOrder.planCode} Plan (${activeOrder.billingCycle === 'yearly' ? 'Yearly' : 'Monthly'})`,
             order_id: activeOrder.gatewayOrderId!,
             prefill: input.prefill,
-            theme: { color: input.themeColor || '#4f46e5' },
+            theme: { color: input.themeColor || '#3b1e36' },
             modal: {
               ondismiss: () => {
                 if (settled || handlerInvoked) return;

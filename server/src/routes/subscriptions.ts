@@ -20,6 +20,7 @@ import {
   listGlobalSubscriptionHistory,
   listPlans,
   manageCustomerSubscription,
+  rechargeFeatureAddonByAdmin,
   requestCustomerAddonFeature,
   requestCustomerPlanChange,
   updateCustomerModuleOverrides,
@@ -370,6 +371,47 @@ export function registerSubscriptions(r: Router) {
         decision === 'approve'
           ? `Approved & enabled "${request.featureLabel}" for ${subscription.tenantName || subscription.tenantId}.`
           : `Rejected add-on request for "${request.featureLabel}".`,
+    };
+  });
+
+  // Recharge, activate, extend, or expire a customer's module add-on (Developer-only)
+  r.post('/api/admin/subscriptions/:tenantId/addons/recharge', requireUser, async (ctx) => {
+    assertDeveloper(ctx.user);
+    const b = (ctx.body ?? {}) as {
+      requestId?: string;
+      featureKey?: FeatureKey;
+      billingCycle?: BillingCycle;
+      startDate?: string;
+      expiryDate?: string;
+      paymentStatus?: 'paid' | 'pending' | 'failed' | 'trial' | 'waived' | 'expired';
+      amountMinor?: number;
+      paymentRef?: string;
+      notes?: string;
+    };
+    if (!b.featureKey) {
+      throw bad('featureKey is required.', 'VALIDATION');
+    }
+    const { subscription, addon } = await rechargeFeatureAddonByAdmin(
+      ctx.masterDb,
+      ctx,
+      ctx.params.tenantId,
+      {
+        requestId: b.requestId,
+        featureKey: b.featureKey,
+        billingCycle: b.billingCycle,
+        startDate: b.startDate,
+        expiryDate: b.expiryDate,
+        paymentStatus: b.paymentStatus,
+        amountMinor: b.amountMinor,
+        paymentRef: b.paymentRef,
+        notes: b.notes,
+      }
+    );
+    return {
+      success: true,
+      subscription,
+      addon,
+      message: `Saved add-on "${addon.featureLabel}" (${addon.paymentStatus || addon.status}) for ${subscription.tenantName || subscription.tenantId}.`,
     };
   });
 

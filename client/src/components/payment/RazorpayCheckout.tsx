@@ -216,7 +216,7 @@ export const RazorpayCheckout: React.FC<RazorpayCheckoutProps> = ({
             padding: '0.85rem 1.25rem',
             borderRadius: '10px',
             border: 'none',
-            background: disabled || isBusy ? '#94a3b8' : '#4f46e5',
+            background: disabled || isBusy ? '#94a3b8' : '#3b1e36',
             color: '#ffffff',
             fontWeight: 600,
             fontSize: '0.95rem',
@@ -256,32 +256,32 @@ export const RazorpayCheckout: React.FC<RazorpayCheckoutProps> = ({
             background: isSuccess
               ? '#ecfdf5'
               : isAutoPolling
-              ? '#eef2ff'
+              ? '#faf5fa'
               : isPending || isCancelled
               ? '#fffbeb'
               : isErrorOrFailed
               ? '#fef2f2'
-              : '#eef2ff',
+              : '#faf5fa',
             border: `1px solid ${
               isSuccess
                 ? '#a7f3d0'
                 : isAutoPolling
-                ? '#c7d2fe'
+                ? '#d8cbd8'
                 : isPending || isCancelled
                 ? '#fde68a'
                 : isErrorOrFailed
                 ? '#fecaca'
-                : '#c7d2fe'
+                : '#d8cbd8'
             }`,
             color: isSuccess
               ? '#065f46'
               : isAutoPolling
-              ? '#3730a3'
+              ? '#3b1e36'
               : isPending || isCancelled
               ? '#92400e'
               : isErrorOrFailed
               ? '#991b1b'
-              : '#3730a3',
+              : '#3b1e36',
           }}
         >
           <span style={{ flexShrink: 0, marginTop: '2px' }}>

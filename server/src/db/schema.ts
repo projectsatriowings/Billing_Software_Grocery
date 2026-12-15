@@ -2980,6 +2980,41 @@ export const MIGRATIONS: Migration[] = [
       `CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_orders_gw_order_uq ON platform_payment_orders (gateway_order_id) WHERE gateway_order_id IS NOT NULL`,
     ],
   },
+  {
+    version: 97,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS subscription_addon_requests (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        subscription_id TEXT NOT NULL,
+        feature_key TEXT NOT NULL,
+        feature_label TEXT NOT NULL,
+        billing_cycle TEXT NOT NULL DEFAULT 'monthly',
+        amount_minor INTEGER NOT NULL DEFAULT 0,
+        payment_status TEXT NOT NULL DEFAULT 'pending',
+        payment_ref TEXT,
+        notes TEXT,
+        requested_by TEXT,
+        requested_by_name TEXT,
+        requested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+        decided_by TEXT,
+        decided_by_name TEXT,
+        decided_at TIMESTAMPTZ,
+        rejection_reason TEXT,
+        start_date TIMESTAMPTZ,
+        expiry_date TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`,
+      `ALTER TABLE subscription_addon_requests ADD COLUMN IF NOT EXISTS start_date TIMESTAMPTZ`,
+      `ALTER TABLE subscription_addon_requests ADD COLUMN IF NOT EXISTS expiry_date TIMESTAMPTZ`,
+      `ALTER TABLE subscription_addon_requests ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'pending'`,
+      `ALTER TABLE subscription_addon_requests DROP CONSTRAINT IF EXISTS subscription_addon_requests_billing_cycle_check`,
+      `ALTER TABLE subscription_addon_requests ADD CONSTRAINT subscription_addon_requests_billing_cycle_check CHECK (billing_cycle IN ('monthly', 'yearly', 'custom'))`,
+      `CREATE INDEX IF NOT EXISTS idx_sub_addon_req_tenant_feat ON subscription_addon_requests (tenant_id, feature_key, status)`,
+    ],
+  },
 ];
 
 /**
