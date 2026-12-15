@@ -3484,41 +3484,29 @@ export function App() {
     }
   }, [user?.id, shop?.id]);
 
-  // Dynamically update website favicon and browser tab title to match store brand
+  // Keep website favicon as Atriowings brand (do not override with shop logo) and update browser tab title
   useEffect(() => {
-    const targetUrl = shop?.logoUrl || '/icon.png?v=20261214';
-
     // Remove any conflicting old icon tags (including shortcut icon so Chrome respects dark-theme favicon)
     try {
       const existingIcons = document.querySelectorAll("link[rel*='icon'], link[type='image/svg+xml']");
       existingIcons.forEach((el) => el.remove());
     } catch { }
 
-    if (shop?.logoUrl) {
-      const newFavicon = document.createElement('link');
-      newFavicon.id = 'app-favicon';
-      newFavicon.rel = 'icon';
-      newFavicon.type = 'image/png';
-      newFavicon.setAttribute('sizes', 'any');
-      newFavicon.href = shop.logoUrl;
-      document.head.appendChild(newFavicon);
-    } else {
-      const lightFav = document.createElement('link');
-      lightFav.id = 'app-favicon-light';
-      lightFav.rel = 'icon';
-      lightFav.type = 'image/png';
-      lightFav.media = '(prefers-color-scheme: light)';
-      lightFav.href = '/logo-transparent.png?v=20261214';
-      document.head.appendChild(lightFav);
+    const lightFav = document.createElement('link');
+    lightFav.id = 'app-favicon-light';
+    lightFav.rel = 'icon';
+    lightFav.type = 'image/png';
+    lightFav.media = '(prefers-color-scheme: light)';
+    lightFav.href = '/logo-transparent.png?v=20261214';
+    document.head.appendChild(lightFav);
 
-      const darkFav = document.createElement('link');
-      darkFav.id = 'app-favicon-dark';
-      darkFav.rel = 'icon';
-      darkFav.type = 'image/png';
-      darkFav.media = '(prefers-color-scheme: dark)';
-      darkFav.href = '/favicon-dark.png?v=20261214';
-      document.head.appendChild(darkFav);
-    }
+    const darkFav = document.createElement('link');
+    darkFav.id = 'app-favicon-dark';
+    darkFav.rel = 'icon';
+    darkFav.type = 'image/png';
+    darkFav.media = '(prefers-color-scheme: dark)';
+    darkFav.href = '/favicon-dark.png?v=20261214';
+    document.head.appendChild(darkFav);
 
     // 2. Apple Touch Icon (mobile homescreen)
     let appleIcon = document.getElementById('app-apple-touch-icon') as HTMLLinkElement | null;
@@ -3528,7 +3516,7 @@ export function App() {
       appleIcon.rel = 'apple-touch-icon';
       document.head.appendChild(appleIcon);
     }
-    appleIcon.href = targetUrl;
+    appleIcon.href = '/icon.png?v=20261214';
 
     // 3. Dynamic Browser Tab Title
     if (shop?.name) {
