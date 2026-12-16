@@ -77,6 +77,7 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
   const [loading, setLoading] = useState(true);
 
   const [mySub, setMySub] = useState<TenantSubscriptionInfo | null>(null);
+  const [scheduledPlan, setScheduledPlan] = useState<any>(null);
   const [usage, setUsage] = useState<SubscriptionUsage>({
     productsCount: 0,
     branchesCount: 1,
@@ -125,13 +126,19 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
     setLoading(true);
     setPlansLoadError(null);
     try {
-      const [myRes, plansRes] = await Promise.all([
+      const [myRes, plansRes, schedRes] = await Promise.all([
         fetchMySubscription(),
         fetchActivePlans().catch((err: any) => {
           setPlansLoadError(err?.message || 'Unable to load subscription plan pricing.');
           return null;
         }),
+        fetch('/api/tenant-billing/scheduled', {
+          headers: {
+            Authorization: `Bearer ${localStorage.getItem('billing_token') || localStorage.getItem('token') || ''}`,
+          },
+        }).then((r) => (r.ok ? r.json() : { scheduled: null })).catch(() => ({ scheduled: null })),
       ]);
+      setScheduledPlan(schedRes?.scheduled || null);
       if (myRes?.subscription) {
         setMySub(myRes.subscription);
         if (myRes.subscription.billingCycle === 'yearly') {
@@ -516,6 +523,69 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                 </span>
               </div>
             </div>
+
+            {(mySub.scheduledUpgrades && mySub.scheduledUpgrades.length > 0
+              ? mySub.scheduledUpgrades
+              : scheduledPlan
+                ? [scheduledPlan]
+                : []
+            ).map((sp: any) => (
+              <div
+                key={sp.id || sp.scheduledPlanCode || sp.planCode}
+                style={{
+                  marginTop: '0.9rem',
+                  padding: '0.7rem 0.95rem',
+                  borderRadius: '10px',
+                  background: 'linear-gradient(90deg, #f5f3ff 0%, #faf5ff 100%)',
+                  border: '1px solid #ddd6fe',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '0.75rem',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.82rem', color: '#4c1d95' }}>
+                  <Clock size={15} color="#6d28d9" />
+                  <span>
+                    <strong>
+                      Scheduled Upgrade:{' '}
+                      {(() => {
+                        const code = String(sp.planCode || sp.scheduledPlanCode || '');
+                        return code.charAt(0).toUpperCase() + code.slice(1).toLowerCase();
+                      })()}
+                    </strong>{' '}
+                    ({String(sp.billingCycle || 'monthly').toUpperCase()}) — Activates automatically on{' '}
+                    <strong>
+                      {sp.scheduledStartDate
+                        ? new Date(sp.scheduledStartDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+                        : '—'}
+                    </strong>{' '}
+                    until{' '}
+                    <strong>
+                      {sp.scheduledExpiryDate
+                        ? new Date(sp.scheduledExpiryDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+                        : '—'}
+                    </strong>
+                    .
+                  </span>
+                </div>
+                <span
+                  style={{
+                    padding: '0.2rem 0.6rem',
+                    borderRadius: '999px',
+                    fontSize: '0.7rem',
+                    fontWeight: 800,
+                    background: '#ffffff',
+                    border: '1px solid #c4b5fd',
+                    color: '#5b21b6',
+                    letterSpacing: '0.03em',
+                  }}
+                >
+                  SCHEDULED
+                </span>
+              </div>
+            ))}
           </section>
 
           {/* 2. PLAN CAPACITY & ACCOUNT LIMITS CARD */}
@@ -801,6 +871,22 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                                   </span>
                                 )}
                                 {isCurrent && <span className="sub-plan-current-badge">Current</span>}
+                      {(mySub.scheduledUpgrades?.some((sp) => String(sp.planCode || '').toUpperCase() === codeUpper) ||
+                        String(scheduledPlan?.scheduledPlanCode || scheduledPlan?.planCode || '').toUpperCase() === codeUpper) && (
+                        <span
+                          style={{
+                            padding: '0.2rem 0.65rem',
+                            borderRadius: '999px',
+                            fontSize: '0.72rem',
+                            fontWeight: 800,
+                            background: '#ede9fe',
+                            border: '1px solid #c4b5fd',
+                            color: '#5b21b6',
+                          }}
+                        >
+                          Upcoming
+                        </span>
+                      )}
                               </div>
                             </div>
 
@@ -868,7 +954,10 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                               type="button"
                               className={isCurrent ? 'sub-btn-outline' : 'sub-btn-plum'}
                               style={{ width: '100%', padding: '0.65rem 1rem' }}
-                              disabled={myRenewBusy}
+                              disabled={
+                                myRenewBusy ||
+                                (!isCurrent && ((mySub.scheduledUpgrades && mySub.scheduledUpgrades.length > 0) || Boolean(scheduledPlan)))
+                              }
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setSelectedCheckoutPlanCode(codeUpper);
@@ -877,6 +966,8 @@ export const SubscriptionManagementView: React.FC<SubscriptionManagementViewProp
                             >
                               {isCurrent
                                 ? `Renew ${p.name}`
+                                : (mySub.scheduledUpgrades && mySub.scheduledUpgrades.length > 0) || Boolean(scheduledPlan)
+                                ? 'Plan Already Scheduled'
                                 : targetRank > currentRank
                                 ? `Upgrade Plan · ${p.name} (${fmtINR(primaryPrice)})`
                                 : `Downgrade Plan · ${p.name} (${fmtINR(primaryPrice)})`}

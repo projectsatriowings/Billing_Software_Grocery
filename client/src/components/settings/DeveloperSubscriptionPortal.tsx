@@ -63,7 +63,8 @@ export type DeveloperSection =
   | 'active_customers'
   | 'plans'
   | 'history'
-  | 'databases';
+  | 'databases'
+  | 'schedule';
 
 interface DeveloperSubscriptionPortalProps {
   section?: DeveloperSection;
@@ -196,6 +197,10 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
   const [plans, setPlans] = useState<SubscriptionPlan[]>([]);
   const [featureCatalog, setFeatureCatalog] = useState<PlanFeatureMeta[]>(PLAN_FEATURES);
   const [historyRows, setHistoryRows] = useState<GlobalSubscriptionHistoryRow[]>([]);
+  const [scheduledRows, setScheduledRows] = useState<any[]>([]);
+  const [manageScheduledCustomer, setManageScheduledCustomer] = useState<AdminCustomerSubscriptionRow | null>(null);
+  const [schedDates, setSchedDates] = useState<Record<string, { start: string; expiry: string }>>({});
+  const [schedActionBusy, setSchedActionBusy] = useState<string | null>(null);
 
   // Tenant Databases Control Plane State
   const [tenantDbs, setTenantDbs] = useState<AdminTenantDbRow[]>([]);
@@ -252,11 +257,16 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [subsRes, plansRes, histRes, tenantsRes] = await Promise.all([
+      const [subsRes, plansRes, histRes, tenantsRes, schedRes] = await Promise.all([
         fetchAdminSubscriptions(),
         fetchAdminPlans(),
         fetchAdminSubscriptionHistory({ limit: 120 }),
         fetchAdminTenants().catch(() => null),
+        fetch('/api/developer/scheduled-subscriptions', {
+          headers: {
+            Authorization: `Bearer ${localStorage.getItem('billing_token') || localStorage.getItem('token') || ''}`,
+          },
+        }).then((r) => (r.ok ? r.json() : { scheduled: [] })).catch(() => ({ scheduled: [] })),
       ]);
       setCustomers(subsRes.subscriptions || []);
       setPlans(plansRes.plans || []);
@@ -264,6 +274,7 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
         setFeatureCatalog(subsRes.featureCatalog || plansRes.featureCatalog);
       }
       setHistoryRows(histRes.history || []);
+      setScheduledRows(schedRes?.scheduled || []);
       if (tenantsRes) {
         setTenantDbs(tenantsRes.tenants || []);
         setActivePools(tenantsRes.activePools || []);
@@ -1022,6 +1033,28 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                               variant: 'plum',
                               icon: <Sliders size={15} strokeWidth={2.1} />,
                               onClick: () => openManageModal(c, 'subscription'),
+                            })}
+
+                          {((c.scheduledUpgrades && c.scheduledUpgrades.length > 0) ||
+                            scheduledRows.some((s: any) => s.tenantId === c.tenantId && s.status === 'scheduled')) &&
+                            renderDevActionBtn({
+                              label: `Scheduled (${(c.scheduledUpgrades?.length || scheduledRows.filter((s: any) => s.tenantId === c.tenantId && s.status === 'scheduled').length)})`,
+                              variant: 'plum',
+                              icon: <Clock size={15} strokeWidth={2.1} />,
+                              onClick: () => {
+                                const list = c.scheduledUpgrades?.length
+                                  ? c.scheduledUpgrades
+                                  : scheduledRows.filter((s: any) => s.tenantId === c.tenantId && s.status === 'scheduled');
+                                const init: Record<string, { start: string; expiry: string }> = {};
+                                list.forEach((s: any) => {
+                                  init[s.id] = {
+                                    start: s.scheduledStartDate ? new Date(s.scheduledStartDate).toISOString().slice(0, 10) : '',
+                                    expiry: s.scheduledExpiryDate ? new Date(s.scheduledExpiryDate).toISOString().slice(0, 10) : '',
+                                  };
+                                });
+                                setSchedDates(init);
+                                setManageScheduledCustomer({ ...c, scheduledUpgrades: list });
+                              },
                             })}
 
                           {renderDevActionBtn({
@@ -2296,6 +2329,277 @@ export const DeveloperSubscriptionPortal: React.FC<DeveloperSubscriptionPortalPr
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {/* SCHEDULED PLANS MODULE (RENEWALS & UPGRADES QUEUED AFTER CURRENT PLAN) */}
+      {(controlledSection || internalSection) === 'schedule' && (
+        <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '1.25rem', marginBottom: '1.25rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1rem' }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 800, color: '#0f172a' }}>
+                Scheduled Plan Renewals &amp; Upgrades
+              </h3>
+              <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.82rem', color: '#64748b' }}>
+                Paid renewals and upgrades queued to activate automatically after the customer&apos;s current active plan expires.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={loadAll}
+              style={{
+                padding: '0.45rem 0.85rem',
+                borderRadius: '8px',
+                border: '1px solid #cbd5e1',
+                background: '#f8fafc',
+                color: '#0f172a',
+                fontSize: '0.8rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              Refresh
+            </button>
+          </div>
+
+          {scheduledRows.length === 0 ? (
+            <div style={{ padding: '2rem', textAlign: 'center', color: '#64748b', fontSize: '0.88rem', background: '#f8fafc', borderRadius: '10px' }}>
+              No scheduled renewals or upgrades found.
+            </div>
+          ) : (
+            <div style={{ overflowX: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
+                <thead>
+                  <tr style={{ borderBottom: '1px solid #e2e8f0', textAlign: 'left', color: '#475569' }}>
+                    <th style={{ padding: '0.6rem 0.75rem' }}>Store / Customer</th>
+                    <th style={{ padding: '0.6rem 0.75rem' }}>Current Plan</th>
+                    <th style={{ padding: '0.6rem 0.75rem' }}>Scheduled Plan</th>
+                    <th style={{ padding: '0.6rem 0.75rem' }}>Type</th>
+                    <th style={{ padding: '0.6rem 0.75rem' }}>Cycle &amp; Amount</th>
+                    <th style={{ padding: '0.6rem 0.75rem' }}>Activates On</th>
+                    <th style={{ padding: '0.6rem 0.75rem' }}>New Expiry</th>
+                    <th style={{ padding: '0.6rem 0.75rem' }}>Status</th>
+                    <th style={{ padding: '0.6rem 0.75rem', textAlign: 'right' }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {scheduledRows.map((row: any) => (
+                    <tr key={row.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                      <td style={{ padding: '0.65rem 0.75rem', fontWeight: 700, color: '#0f172a' }}>
+                        {row.tenantName}
+                        {row.tenantPhone && <div style={{ fontSize: '0.74rem', fontWeight: 500, color: '#64748b' }}>{row.tenantPhone}</div>}
+                      </td>
+                      <td style={{ padding: '0.65rem 0.75rem', fontWeight: 600, color: '#334155' }}>
+                        {row.currentPlanCode || row.activePlanCode || 'STANDARD'}
+                      </td>
+                      <td style={{ padding: '0.65rem 0.75rem', fontWeight: 700, color: '#4f46e5' }}>
+                        {row.scheduledPlanCode}
+                        {row.proStoreOption ? ` (${row.proStoreOption} Stores)` : ''}
+                      </td>
+                      <td style={{ padding: '0.65rem 0.75rem' }}>
+                        <span style={{
+                          padding: '0.2rem 0.55rem',
+                          borderRadius: '999px',
+                          fontSize: '0.72rem',
+                          fontWeight: 700,
+                          background: row.actionType === 'renew' ? '#e0f2fe' : '#ede9fe',
+                          color: row.actionType === 'renew' ? '#0369a1' : '#6d28d9',
+                          textTransform: 'uppercase',
+                        }}>
+                          {row.actionType}
+                        </span>
+                      </td>
+                      <td style={{ padding: '0.65rem 0.75rem' }}>
+                        <span style={{ textTransform: 'capitalize', fontWeight: 600 }}>{row.billingCycle}</span>
+                        <div style={{ fontSize: '0.75rem', color: '#64748b' }}>{fmtINR(row.amountMinor)}</div>
+                      </td>
+                      <td style={{ padding: '0.65rem 0.75rem', color: '#334155' }}>
+                        {row.scheduledStartDate ? new Date(row.scheduledStartDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}
+                      </td>
+                      <td style={{ padding: '0.65rem 0.75rem', color: '#334155' }}>
+                        {row.scheduledExpiryDate ? new Date(row.scheduledExpiryDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}
+                      </td>
+                      <td style={{ padding: '0.65rem 0.75rem' }}>
+                        <span style={{
+                          padding: '0.2rem 0.55rem',
+                          borderRadius: '999px',
+                          fontSize: '0.72rem',
+                          fontWeight: 700,
+                          background: row.status === 'activated' || row.status === 'active' ? '#dcfce7' : '#fef3c7',
+                          color: row.status === 'activated' || row.status === 'active' ? '#15803d' : '#b45309',
+                          textTransform: 'uppercase',
+                        }}>
+                          {row.status}
+                        </span>
+                      </td>
+                      <td style={{ padding: '0.65rem 0.75rem', textAlign: 'right' }}>
+                        {row.status === 'scheduled' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSchedDates({
+                                [row.id]: {
+                                  start: row.scheduledStartDate ? new Date(row.scheduledStartDate).toISOString().slice(0, 10) : '',
+                                  expiry: row.scheduledExpiryDate ? new Date(row.scheduledExpiryDate).toISOString().slice(0, 10) : '',
+                                },
+                              });
+                              setManageScheduledCustomer({
+                                tenantId: row.tenantId,
+                                tenantName: row.tenantName,
+                                scheduledUpgrades: [row],
+                              } as any);
+                            }}
+                            style={{
+                              padding: '0.35rem 0.75rem',
+                              borderRadius: '8px',
+                              border: '1px solid #D5C3D6',
+                              background: '#F3EDF3',
+                              color: '#49364A',
+                              fontSize: '0.76rem',
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Manage
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+      {/* MANAGE SCHEDULED PLANS MODAL */}
+      {manageScheduledCustomer && (
+        <div className="modal-overlay" style={{ zIndex: 1200 }}>
+          <div className="modal-content" style={{ maxWidth: '680px', width: '94%', padding: '1.5rem', borderRadius: '16px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.08rem', fontWeight: 800, color: '#49364A' }}>
+                  Manage Scheduled Plans — {manageScheduledCustomer.tenantName}
+                </h3>
+                <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.8rem', color: '#64748b' }}>
+                  Reschedule dates, activate immediately, or cancel queued plan upgrades.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setManageScheduledCustomer(null)}
+                style={{ border: '1px solid #D5C3D6', background: '#F3EDF3', color: '#49364A', borderRadius: '8px', padding: '0.35rem 0.7rem', fontWeight: 700, cursor: 'pointer' }}
+              >
+                Close
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem', maxHeight: '65vh', overflowY: 'auto' }}>
+              {(manageScheduledCustomer.scheduledUpgrades || []).map((sp: any) => {
+                const d = schedDates[sp.id] || {
+                  start: sp.scheduledStartDate ? new Date(sp.scheduledStartDate).toISOString().slice(0, 10) : '',
+                  expiry: sp.scheduledExpiryDate ? new Date(sp.scheduledExpiryDate).toISOString().slice(0, 10) : '',
+                };
+                const runAction = async (action: 'reschedule' | 'activate_now' | 'cancel') => {
+                  setSchedActionBusy(`${sp.id}:${action}`);
+                  try {
+                    const res = await fetch(
+                      `/api/admin/subscriptions/${encodeURIComponent(manageScheduledCustomer.tenantId)}/scheduled/${encodeURIComponent(sp.id)}`,
+                      {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          Authorization: `Bearer ${localStorage.getItem('billing_token') || localStorage.getItem('token') || ''}`,
+                        },
+                        body: JSON.stringify({
+                          action,
+                          scheduledStartDate: d.start,
+                          scheduledExpiryDate: d.expiry,
+                        }),
+                      }
+                    );
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) throw new Error(data?.error || data?.message || 'Action failed');
+                    showToastRef.current(
+                      action === 'activate_now'
+                        ? 'Scheduled plan activated immediately.'
+                        : action === 'cancel'
+                          ? 'Scheduled plan cancelled.'
+                          : 'Scheduled dates updated.',
+                      'success'
+                    );
+                    setManageScheduledCustomer(null);
+                    await loadAll();
+                  } catch (err: any) {
+                    showToastRef.current(err?.message || 'Failed to update scheduled plan', 'error');
+                  } finally {
+                    setSchedActionBusy(null);
+                  }
+                };
+                return (
+                  <div key={sp.id} style={{ border: '1px solid #D5C3D6', background: '#F3EDF3', borderRadius: '12px', padding: '0.95rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.65rem' }}>
+                      <div style={{ fontWeight: 800, color: '#49364A', fontSize: '0.92rem' }}>
+                        {sp.planCode || sp.scheduledPlanCode} • {String(sp.billingCycle || 'monthly').toUpperCase()} • {fmtINR(sp.amountMinor)}
+                      </div>
+                      {sp.paymentRef && (
+                        <span style={{ fontSize: '0.75rem', color: '#475569', fontFamily: 'monospace' }}>Ref: {sp.paymentRef}</span>
+                      )}
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem', marginBottom: '0.75rem' }}>
+                      <div>
+                        <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: 700, color: '#49364A', marginBottom: '0.25rem' }}>
+                          Scheduled Start Date
+                        </label>
+                        <input
+                          type="date"
+                          value={d.start}
+                          onChange={(e) => setSchedDates((prev) => ({ ...prev, [sp.id]: { ...d, start: e.target.value } }))}
+                          style={{ width: '100%', padding: '0.45rem 0.6rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.82rem' }}
+                        />
+                      </div>
+                      <div>
+                        <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: 700, color: '#49364A', marginBottom: '0.25rem' }}>
+                          Scheduled Expiry Date
+                        </label>
+                        <input
+                          type="date"
+                          value={d.expiry}
+                          onChange={(e) => setSchedDates((prev) => ({ ...prev, [sp.id]: { ...d, expiry: e.target.value } }))}
+                          style={{ width: '100%', padding: '0.45rem 0.6rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.82rem' }}
+                        />
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        disabled={Boolean(schedActionBusy)}
+                        onClick={() => runAction('reschedule')}
+                        style={{ padding: '0.42rem 0.85rem', borderRadius: '8px', border: '1px solid #49364A', background: '#ffffff', color: '#49364A', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        {schedActionBusy === `${sp.id}:reschedule` ? 'Saving...' : 'Save Dates'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(schedActionBusy)}
+                        onClick={() => runAction('activate_now')}
+                        style={{ padding: '0.42rem 0.85rem', borderRadius: '8px', border: 'none', background: '#49364A', color: '#ffffff', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        {schedActionBusy === `${sp.id}:activate_now` ? 'Activating...' : 'Activate Now'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(schedActionBusy)}
+                        onClick={() => runAction('cancel')}
+                        style={{ padding: '0.42rem 0.85rem', borderRadius: '8px', border: '1px solid #fca5a5', background: '#fef2f2', color: '#dc2626', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        {schedActionBusy === `${sp.id}:cancel` ? 'Cancelling...' : 'Cancel Plan'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         </div>
       )}

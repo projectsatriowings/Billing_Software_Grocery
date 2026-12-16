@@ -77,7 +77,7 @@ export interface PrintableBill {
 }
 
 export const LABELS: Record<Lang, Record<string, string>> = {
-  en: { invoice: 'Invoice', credit_note: 'Credit Note', billNo: 'Bill No', date: 'Date', customer: 'Customer', item: 'Item', qty: 'Qty', rate: 'Rate', disc: 'Disc', taxable: 'Taxable', gst: 'GST', amount: 'Amount', subtotal: 'Subtotal', discount: 'Discount', cgst: 'CGST', sgst: 'SGST', igst: 'IGST', roundOff: 'Round off', total: 'TOTAL', paid: 'Paid', balance: 'Balance due', thanks: 'Thank you! Visit again.', duplicate: 'DUPLICATE COPY', gstin: 'GSTIN', hsn: 'HSN', scanPay: 'Scan to pay', viewBill: 'View bill online', original: 'Original', copy2: 'Duplicate', copy3: 'Triplicate', cancelled: 'CANCELLED', against: 'Against bill', cash: 'Cash', upi: 'UPI', card: 'Card', bank: 'Bank', credit: 'On credit', payment: 'Payment', taxSummary: 'Tax summary', phone: 'Ph', cashReceived: 'Cash Paid', changeReturn: 'Change Return' },
+  en: { invoice: 'Invoice', credit_note: 'Credit Note', billNo: 'Bill No', date: 'Date', customer: 'Customer', item: 'Item', qty: 'Qty', rate: 'Rate', disc: 'Disc', taxable: 'Taxable', gst: 'GST', amount: 'Amount', subtotal: 'Subtotal', discount: 'Discount', cgst: 'CGST', sgst: 'SGST', igst: 'IGST', roundOff: 'Round off', total: 'TOTAL', paid: 'Paid', balance: 'Balance due', thanks: 'Thank you! Visit again.', duplicate: 'DUPLICATE COPY', gstin: 'GSTIN', hsn: 'HSN', scanPay: 'Scan to pay', viewBill: 'View bill online', original: 'Original', copy2: 'Duplicate', copy3: 'Triplicate', cancelled: 'CANCELLED', against: 'Against bill', cash: 'Cash', upi: 'UPI', card: 'Card', bank: 'Bank', credit: 'On credit', payment: 'Payment', taxSummary: 'Tax summary', phone: 'Ph', cashReceived: 'Cash Tendered', changeReturn: 'Change Return' },
   ta: { invoice: 'பில்', credit_note: 'கிரெடிட் நோட்', billNo: 'பில் எண்', date: 'தேதி', customer: 'வாடிக்கையாளர்', item: 'பொருள்', qty: 'எண்', rate: 'விலை', disc: 'தள்ளுபடி', taxable: 'வரிக்குட்பட்ட தொகை', gst: 'ஜிஎஸ்டி', amount: 'தொகை', subtotal: 'துணை மொத்தம்', discount: 'தள்ளுபடி', cgst: 'சிஜிஎஸ்டி', sgst: 'எஸ்ஜிஎஸ்டி', igst: 'ஐஜிஎஸ்டி', roundOff: 'முழுமைப்படுத்தல்', total: 'மொத்தம்', paid: 'செலுத்தியது', balance: 'நிலுவை', thanks: 'நன்றி! மீண்டும் வருக.', duplicate: 'நகல்', gstin: 'ஜிஎஸ்டிஎன்', hsn: 'எச்எஸ்என்', scanPay: 'செலுத்த ஸ்கேன் செய்யவும்', viewBill: 'பில்லை ஆன்லைனில் பார்க்க', original: 'அசல்', copy2: 'நகல்', copy3: 'மூன்றாம் நகல்', cancelled: 'ரத்து செய்யப்பட்டது', against: 'பில் எண்', cash: 'ரொக்கம்', upi: 'யுபிஐ', card: 'கார்டு', bank: 'வங்கி', credit: 'கடன்', payment: 'கட்டணம்', taxSummary: 'வரி சுருக்கம்', phone: 'தொ.பே', cashReceived: 'ரொக்கம் பெறப்பட்டது', changeReturn: 'மீதி தொகை' },
   hi: { invoice: 'बिल', credit_note: 'क्रेडिट नोट', billNo: 'बिल नं.', date: 'दिनांक', customer: 'ग्राहक', item: 'सामान', qty: 'मात्रा', rate: 'दर', disc: 'छूट', taxable: 'कर योग्य', gst: 'जीएसटी', amount: 'राशि', subtotal: 'उप-योग', discount: 'छूट', cgst: 'सीजीएसटी', sgst: 'एसजीएसटी', igst: 'आईजीएसटी', roundOff: 'पूर्णांकन', total: 'कुल', paid: 'भुगतान', balance: 'बकाया', thanks: 'धन्यवाद! फिर पधारें।', duplicate: 'डुप्लिकेट कॉपी', gstin: 'जीएसटीआईएन', hsn: 'एचएसएन', scanPay: 'भुगतान के लिए स्कैन करें', viewBill: 'बिल ऑनलाइन देखें', original: 'मूल', copy2: 'डुप्लिकेट', copy3: 'ट्रिप्लिकेट', cancelled: 'रद्द', against: 'बिल नं.', cash: 'नकद', upi: 'यूपीआई', card: 'कार्ड', bank: 'बैंक', credit: 'उधार', payment: 'भुगतान', taxSummary: 'कर सारांश', phone: 'फ़ोन', cashReceived: 'नकद प्राप्त', changeReturn: 'वापसी शेष' },
 };
@@ -369,7 +369,7 @@ function thermalCopy(bill: PrintableBill, tpl: PrintTemplate, L: Record<string, 
   <!-- PAYMENTS & TENDER CASH SECTION -->
   <div class="th-payment-section">
     <div class="rw th-tender-head">
-      <span>Payment Type</span>
+      <span>TenderType</span>
       <span>Amount</span>
     </div>
     ${paymentRows}
@@ -833,7 +833,7 @@ const CSS = (paper: PrintTemplate['paper']) => {
 /* Tender & Payment */
 .th-payment-section{margin-top:4px;font-size:${fs}px}
 .th-tender-head{font-weight:800;font-size:${fs - 1}px;border-bottom:1px dashed #aaa;padding-bottom:1px;margin-bottom:2px}
-.th-tender-details{padding:2px 0;margin:2px 0;font-size:${fs - 0.5}px}
+.th-tender-details{background:#f8fafc;border:1px solid #cbd5e1;border-radius:4px;padding:3px 6px;margin:4px 0;font-size:${fs - 0.5}px}
 .th-change-row{color:#047857;border-top:1px dashed #a7f3d0;padding-top:2px;margin-top:2px;font-size:${fs + 0.5}px}
 .th-due-banner{background:#fef2f2;border:1.5px solid #dc2626;border-radius:4px;padding:3px 6px;margin:4px 0;color:#b91c1c;font-size:${fs + 0.5}px}
 .th-settled-badge{text-align:center;font-size:${fs - 1.5}px;font-weight:700;color:#166534;margin:4px 0 14px 0;letter-spacing:0.5px}

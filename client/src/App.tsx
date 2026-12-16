@@ -1547,6 +1547,7 @@ export function App() {
       'Add-on Management',
       'Subscription History',
       'Tenant Databases',
+  'Schedule',
       'Module Management',
     ]);
     if (!isDeveloperUser && devOnlyTabs.has(activeSettingsTab)) {
@@ -9394,6 +9395,7 @@ export function App() {
                       { tab: 'Default Feature Pricing', label: 'Default Feature Pricing', icon: IndianRupee },
                       { tab: 'Subscription History', label: 'Subscription History', icon: History },
                       { tab: 'Tenant Databases', label: 'Tenant Databases', icon: Database },
+                      { tab: 'Schedule', label: 'Schedule', icon: History },
                       { tab: 'Module Management', label: 'Module Management', icon: Layers },
                     ] as const
                   ).map((item) => {
@@ -10364,18 +10366,6 @@ export function App() {
                     canAccessOverall={user.role === 'owner' || user.role === 'admin' || String(user.role).toUpperCase() === 'SUPER_ADMIN'}
                   />
                 )}
-
-              {/* Developer Mode Header Indicator */}
-              <DeveloperModeIndicator
-                isDeveloperMode={isDeveloperMode}
-                onLock={() => {
-                  setIsDeveloperMode(false);
-                  if (activeSettingsTab === 'Module Management' || activeSettingsTab === 'Plan Access Control' || activeSettingsTab === 'Add-on Management' || activeSettingsTab === 'Default Feature Pricing') {
-                    setActiveSettingsTab('General');
-                  }
-                }}
-                showToast={(msg, type) => showToast(msg, type)}
-              />
               {!isDeveloperUser && user?.role !== 'cashier' && (
                 <div className="top-notif-wrapper" ref={notifPopoverRef}>
                   <button
@@ -17314,6 +17304,7 @@ export function App() {
                         'Plan Management',
                         'Subscription History',
                         'Tenant Databases',
+  'Schedule',
                       ].includes(activeSettingsTab) ? (
                       <DeveloperSubscriptionPortal
                         section={
@@ -17329,7 +17320,9 @@ export function App() {
                                     ? 'history'
                                     : activeSettingsTab === 'Tenant Databases'
                                       ? 'databases'
-                                      : 'dashboard'
+                                      : activeSettingsTab === 'Schedule'
+                                        ? 'schedule'
+                                        : 'dashboard'
                         }
                         onChangeSection={(sec: DeveloperSection) => {
                           const map: Record<DeveloperSection, string> = {
@@ -17340,6 +17333,7 @@ export function App() {
                             plans: 'Plan Management',
                             history: 'Subscription History',
                             databases: 'Tenant Databases',
+                            schedule: 'Schedule',
                           };
                           setActiveSettingsTab(map[sec]);
                         }}

@@ -507,6 +507,29 @@ export function getPlanLimits(
   };
 }
 
+export interface ScheduledSubscription {
+  id: string;
+  tenantId: string;
+  subscriptionId: string;
+  planId: string;
+  planCode: string;
+  proStoreOption?: ProStoreOption | null;
+  billingCycle: BillingCycle;
+  durationDays: number;
+  amountMinor: number;
+  paymentRef?: string | null;
+  paymentOrderId?: string | null;
+  purchaseDate: string;
+  scheduledStartDate: string;
+  scheduledExpiryDate: string;
+  status: 'scheduled' | 'active' | 'cancelled';
+  activatedAt?: string | null;
+  cancelledAt?: string | null;
+  metadata?: Record<string, any> | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface TenantSubscriptionInfo {
   id: string;
   tenantId: string;
@@ -543,6 +566,7 @@ export interface TenantSubscriptionInfo {
   planFeatures: PlanFeatureMap;
   moduleOverrides?: Partial<PlanFeatureMap>;
   limitOverrides?: PlanLimitOverrides;
+  scheduledUpgrades?: ScheduledSubscription[];
   featurePriceOverrides?: FeaturePriceMap;
   addonValidity?: AddonValidityMap;
   addonRequests?: AddonFeatureRequest[];
